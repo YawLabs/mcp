@@ -1376,6 +1376,9 @@ describe("rewriteForOam", () => {
       "--throw-deprecation",
       "--trace-uncaught",
       "--expose-gc",
+      "--title=sidecar",
+      "--env-file=.env",
+      "--env-file-if-exists=.env",
     ];
     it("lists exactly the allowlist, so adding an unverified flag fails here", () => {
       // An addition must land in `hostable` (and so in the real-oam contract
@@ -1432,8 +1435,6 @@ describe("rewriteForOam", () => {
       { what: "a flag off the allowlist", args: ["--require=./hook.js", "/srv/index.js"] },
       { what: "--inspect", args: ["--inspect", "/srv/index.js"] },
       { what: "--pending-deprecation (diverges: no DEP0111 on oam)", args: ["--pending-deprecation", "/srv/index.js"] },
-      { what: "--title (oam drops it from execArgv)", args: ["--title=x", "/srv/index.js"] },
-      { what: "--env-file (oam drops it from execArgv)", args: ["--env-file=.env", "/srv/index.js"] },
       { what: "a short flag", args: ["-r", "./hook.js", "/srv/index.js"] },
       { what: "a value flag given spaced", args: ["--max-old-space-size", "4096", "/srv/index.js"] },
       { what: "a value flag with a non-numeric size", args: ["--max-old-space-size=abc", "/srv/index.js"] },
@@ -3584,7 +3585,7 @@ describe("MIN_OAM_VERSION freshness floor", () => {
   /** The ratchet. ONE literal, and the title is built from it, so the two
    *  cannot say different numbers -- the title used to name 0.13.0 while the
    *  body asserted 0.13.1. */
-  const FLOOR = "0.21.1";
+  const FLOOR = "0.22.0";
 
   it(`is at least ${FLOOR} (bump this literal when you bump the floor)`, () => {
     // POLICY (see the constant's doc): the floor is the last oam release the

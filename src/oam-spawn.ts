@@ -314,7 +314,7 @@ export function npxSpec(args: readonly string[]): string | null {
  * floor that is too high costs a fallback, while one that is too low hosts
  * production sidecars on a build the check never ran on.
  */
-export const MIN_OAM_VERSION = "0.21.1";
+export const MIN_OAM_VERSION = "0.22.0";
 
 /** The oam installer one-liners, as oamjs.org publishes them. Both install the
  *  current release, which always satisfies MIN_OAM_VERSION. */
@@ -1612,13 +1612,14 @@ const HEAP_MB = POSITIVE_INT;
 
 /**
  * Node runtime flags yaw-mcp carries from a `node` launch onto `oam run`, each
- * VERIFIED against the real oam 0.19.5 (then the floor) by running
- * `oam run <flag> probe.js` beside `node <flag> probe.js` on 2026-11-09 and
- * comparing what the flag changed. On every oam at or above the floor the
+ * VERIFIED against a real oam by running `oam run <flag> probe.js` beside
+ * `node <flag> probe.js` and comparing what the flag changed. First against
+ * oam 0.19.5 (then the floor) on 2026-11-09; re-measured against 0.22.0 (the
+ * current floor, its Node-26-target work having reworked both execArgv and
+ * the flag tables) on 2026-11-28, with the local node at v26.13.1 -- the
+ * parity target oam 0.22.0 pins. On every oam at or above the floor the
  * oam-runtime-contract test confirms each one is accepted and kept in
- * execArgv, and --max-old-space-size's cap, banner label and value
- * validation were re-measured on 0.20.0 and again on 0.20.1, with the
- * sub-16 MB raise (2026-11-12). oam accepts more (its NODE_STYLE_FLAGS,
+ * execArgv. oam accepts more (its NODE_STYLE_FLAGS,
  * crates/oam_cli/src/main.rs); this list is the subset whose behavior matched
  * node for a sidecar, and it is deliberately conservative -- a flag missing
  * here costs a node launch, a wrong one hosts a server that behaves
@@ -1646,17 +1647,29 @@ const HEAP_MB = POSITIVE_INT;
  *   --dns-result-order=V      dns.getDefaultResultOrder() reads V on both;
  *                             verbatim, ipv4first and ipv6first
  *   --disable-warning=CODE    the named warning is suppressed on both
+ *   --title=NAME              process.title reads NAME on both, and both keep
+ *                             the flag in execArgv (node as given, oam as
+ *                             --title=NAME even when node was given the
+ *                             spaced form -- but the rewrite only emits `=`)
+ *   --env-file=PATH           the file's pairs land in env on both; a missing
+ *                             file exits 9 with node's message on both
+ *                             (oam prints its notice on stderr)
+ *   --env-file-if-exists=PATH same, and a missing file is a stderr notice and
+ *                             exit 0 on both
  *
- * Left off, and why (each measured unless noted):
+ * Left off, and why (each measured on 0.22.0 unless noted):
  *   --pending-deprecation      process.binding() emits DEP0111 on node, not
  *                              on oam
- *   --title, --env-file, --env-file-if-exists
- *                              the effect matches, but oam drops the flag from
- *                              process.execArgv, so a server that forks a
- *                              worker with its own execArgv loses it
  *   --enable-source-maps       oam refuses it (an unexpected argument)
  *   --inspect*                 a debugger port is not a sidecar launch; also
  *                              an oam run option, not a node-style flag
+ *   --process-timeout=<n><ms|s|m|h>   oam 0.22.0 accepts and enforces it, but
+ *                              leaves it out of process.execArgv where node 26
+ *                              reflects it (node ["--process-timeout=30s"],
+ *                              oam [], measured) -- a server that forks a
+ *                              worker with its own execArgv would lose the
+ *                              deadline; node refuses it in NODE_OPTIONS too,
+ *                              as oam does
  *   --permission, --allow-*, --expose-internals, --allow-natives-syntax,
  *   --experimental-vm-modules, --insecure-http-parser, and everything else
  *                              not verified here (not run)
@@ -1680,6 +1693,19 @@ export const OAM_HOSTABLE_NODE_VALUE_FLAGS: ReadonlyMap<string, RegExp> = new Ma
   ["--max-http-header-size", POSITIVE_INT],
   ["--dns-result-order", /^(?:verbatim|ipv4first|ipv6first)$/],
   ["--disable-warning", /^[A-Za-z0-9_]+$/],
+  // Excluded since the 0.19.5-era measurement, which found oam dropping
+  // these from execArgv; re-measured 2026-11-28 against oam 0.22.0 beside
+  // node 26.13.1, all three take effect and stay in execArgv in the = form
+  // (--title=abc -> ["--title=abc"] on both; --env-file's missing file exits
+  // 9 on both, -if-exists' exits 0 with a stderr notice on both). The =
+  // forms already behaved this way on 0.21.1 (measured the same day) -- what
+  // 0.22.0 itself adds is --title's spaced-value form, which 0.21.1 refused
+  // with a clap error. The path is arbitrary (node validates it at parse
+  // time), so the check is only "non-empty"; the = spelling alone is not
+  // the flag.
+  ["--title", /^.+$/],
+  ["--env-file", /^.+$/],
+  ["--env-file-if-exists", /^.+$/],
 ]);
 
 /** Why {@link scanNodeLaunchFlags} kept a node launch on node:
@@ -1747,12 +1773,18 @@ export function describeNodeFlagRefusal(flag: string, why: NodeFlagRefusal): str
 /**
  * `oam run` options that take their value as the NEXT argv token when given
  * without `=`: oam's own clap options (--check, --record, --replay) and the
- * node-style flags oam 0.19.5 lifts with a spaced value
- * (lift_node_flags_after_subcommand in crates/oam_cli/src/main.rs, tag
- * v0.19.5). A parser looking for the entry in an `oam [flags] run [flags]
+ * node-style flags oam lifts with a spaced value
+ * (lift_node_flags_after_subcommand and SPACED_VALUE_FLAGS in
+ * crates/oam_cli/src/main.rs, tag v0.22.0; --title joined the spaced set in
+ * 0.22.0). A parser looking for the entry in an `oam [flags] run [flags]
  * <entry>` argv has to skip the value too, or `run --check warn x.ts` reads
- * `warn` as the entry. oam consumes the next token only when it does not
- * start with "-"; callers mirror that.
+ * `warn` as the entry. From 0.22.0 oam takes a dash-led next token as the
+ * value of --env-file, --env-file-if-exists and --max-old-space-size only
+ * (spaced_value_may_start_with_dash) and refuses it for every other flag
+ * here (exit 9, node's "requires an argument"); the mirrors keep the older
+ * "only a non-dash-led token is a value" rule, which agrees with oam on
+ * every entry that says which file to run and diverges only on an argv oam
+ * itself refuses to run.
  */
 export const OAM_SPACED_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "--check",
@@ -1770,6 +1802,7 @@ export const OAM_SPACED_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "--redirect-warnings",
   "--allow-fs-read",
   "--allow-fs-write",
+  "--title",
 ]);
 
 /**

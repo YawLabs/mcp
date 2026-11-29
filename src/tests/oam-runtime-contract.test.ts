@@ -51,6 +51,12 @@ describe.skipIf(OAM === null)(`oam runtime contracts (oam ${probe.version ?? "ab
 
   beforeAll(() => {
     dir = mkdtempSync(nodePath.join(tmpdir(), "yaw-oam-contract-"));
+    // A real env file, for the --env-file hostable-flag cases below: the flag
+    // names a PATH, so the case runs it against a file that exists. The two
+    // runtimes agree that a missing file exits 9 (--env-file) or exits 0 with
+    // a stderr notice (--env-file-if-exists) -- measured on node 26.13.1 and
+    // oam 0.22.0 -- but this case is about execArgv retention, not that.
+    writeFileSync(nodePath.join(dir, ".env"), "OAM_CONTRACT_ENV_FILE=1\n");
   });
 
   afterAll(() => {
@@ -223,9 +229,21 @@ describe.skipIf(OAM === null)(`oam runtime contracts (oam ${probe.version ?? "ab
     "--throw-deprecation",
     "--trace-uncaught",
     "--expose-gc",
+    "--title=sidecar",
+    // The env-file entries name a FILE: the <env> placeholder becomes the
+    // absolute path of the .env beforeAll wrote, because oam resolves the
+    // value against the spawn's cwd -- the repo, where a bare `.env` exits 9
+    // before the entry runs. --title takes any non-empty value.
+    "--env-file=<env>",
+    "--env-file-if-exists=<env>",
   ];
-  for (const flag of hostable) {
-    it(`oam takes ${flag} in the rewrite's shape, keeps it in execArgv, and hands the script its own args`, async () => {
+  for (const entry of hostable) {
+    // The env-file entries carry an `<env>` placeholder standing for the
+    // .env beforeAll wrote. The substitution runs INSIDE the it() callback:
+    // the loop body executes at describe-collection time, before beforeAll
+    // has assigned dir, so a flag computed here would name undefined.
+    it(`oam takes ${entry} in the rewrite's shape, keeps it in execArgv, and hands the script its own args`, async () => {
+      const flag = entry.replace("<env>", nodePath.join(dir, ".env"));
       const script = nodePath.join(dir, "flags.ts");
       writeFileSync(
         script,

@@ -4,6 +4,12 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Changed -- the oam floor moves to 0.22.0, and the hostable node flags gain --title and --env-file**
+
+`npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.22.0 through `oam run` on 2026-11-28 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.21.1. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.
+
+0.22.0 also fixed the stale exclusion that kept three node flags off the oam allowlist: `--title=NAME`, `--env-file=PATH` and `--env-file-if-exists=PATH` take effect on oam and stay in `process.execArgv`, exactly as on node -- measured beside node 26.13.1 on oam 0.22.0, and again on oam 0.21.1, where the `=` forms already behaved this way (the exclusion dates from the 0.19.5-era measurement and had gone stale). The rewrite now carries all three onto `oam run` instead of leaving the launch on node, and the real-oam contract test exercises them. What 0.22.0 itself adds, the mirror in `OAM_SPACED_VALUE_OPTIONS` learns: `--title` accepts a spaced value there (`oam run --title T entry`), which 0.21.1 refused with a clap error. `--process-timeout=<n><ms|s|m|h>`, new in both node 26 and oam 0.22.0, stays off the allowlist: oam enforces it but leaves it out of execArgv where node reflects it, so a server forking a worker with its own execArgv would lose the deadline.
+
 ## 1.1.17
 
 **Fixed -- the consent screen is no longer hidden behind a "package manager not installed" refusal**
