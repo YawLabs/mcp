@@ -1823,13 +1823,14 @@ export function describeNodeFlagRefusal(flag: string, why: NodeFlagRefusal): str
  * crates/oam_cli/src/main.rs, tag v0.22.0; --title joined the spaced set in
  * 0.22.0). A parser looking for the entry in an `oam [flags] run [flags]
  * <entry>` argv has to skip the value too, or `run --check warn x.ts` reads
- * `warn` as the entry. From 0.22.0 oam takes a dash-led next token as the
- * value of --env-file, --env-file-if-exists and --max-old-space-size only
- * (spaced_value_may_start_with_dash) and refuses it for every other flag
- * here (exit 9, node's "requires an argument"); the mirrors keep the older
- * "only a non-dash-led token is a value" rule, which agrees with oam on
- * every entry that says which file to run and diverges only on an argv oam
- * itself refuses to run.
+ * `warn` as the entry. One asymmetry, measured on 0.22.0 (2026-11-28):
+ * oam's spaced_value_may_start_with_dash names three flags, but only
+ * --max-old-space-size actually consumes a dash-led next token (a -5 cap is
+ * node's own shape); --env-file and --env-file-if-exists refuse one with a
+ * clap "unexpected argument" error (exit 2) before the lift. The mirrors
+ * keep the "only a non-dash-led token is a value" rule for every flag here,
+ * which agrees with oam on every entry that says which file to run and
+ * diverges only on an argv oam itself refuses to run.
  */
 export const OAM_SPACED_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "--check",

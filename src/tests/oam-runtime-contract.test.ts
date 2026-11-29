@@ -230,10 +230,11 @@ describe.skipIf(OAM === null)(`oam runtime contracts (oam ${probe.version ?? "ab
     "--trace-uncaught",
     "--expose-gc",
     "--title=sidecar",
-    // The env-file entries name a FILE: the <env> placeholder becomes the
-    // absolute path of the .env beforeAll wrote, because oam resolves the
-    // value against the spawn's cwd -- the repo, where a bare `.env` exits 9
-    // before the entry runs. --title takes any non-empty value.
+    // The env-file entries name a FILE. Both runtimes resolve a relative
+    // value against the spawn's cwd (measured identical on node 26.13.1 and
+    // oam 0.22.0), and that cwd is whatever machine the suite runs on -- so
+    // the <env> placeholder pins the ABSOLUTE path of the .env beforeAll
+    // wrote. --title takes any non-empty value.
     "--env-file=<env>",
     "--env-file-if-exists=<env>",
   ];
@@ -288,10 +289,15 @@ describe.skipIf(OAM === null)(`oam exclusion re-measurement (oam ${probe.version
 
   /** The LOCAL node, because `runOam` pins its first argument to the oam
    *  binary and the exclusion claims are about the PAIR -- a reason goes
-   *  stale when either side moves. */
-  function runNode(args: string[]): Promise<Run> {
+   *  stale when either side moves. Takes the same stripped env runBoth
+   *  builds for the oam side: without it the control would inherit the
+   *  live NODE_OPTIONS (measured: with NODE_OPTIONS=--no-warnings set, the
+   *  --pending-deprecation control prints no DEP0111 and the case
+   *  false-fails), and an outer knob must not decide a case that is about
+   *  another flag. */
+  function runNode(args: string[], env: NodeJS.ProcessEnv): Promise<Run> {
     return new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       let stdout = "";
       let stderr = "";
       child.stdout.setEncoding("utf8").on("data", (d: string) => {
@@ -314,7 +320,7 @@ describe.skipIf(OAM === null)(`oam exclusion re-measurement (oam ${probe.version
     delete env.NODE_OPTIONS;
     const [oamRun, nodeRun] = await Promise.all([
       runOam(["run", flagArg, probePath], env),
-      runNode([flagArg, probePath]),
+      runNode([flagArg, probePath], env),
     ]);
     return { oam: oamRun, node: nodeRun };
   }
@@ -334,10 +340,14 @@ describe.skipIf(OAM === null)(`oam exclusion re-measurement (oam ${probe.version
   it("--enable-source-maps: oam refuses it without running the entry, node runs it", async () => {
     const probe = writeProbe("esm.mjs");
     const { oam, node } = await runBoth("--enable-source-maps", probe);
-    // The reason is "refused-by-oam": a non-zero exit and NOTHING on stdout
-    // -- the entry never ran (a refusal must not half-run a sidecar's entry).
+    // The reason is "refused-by-oam": a non-zero exit and the entry's report
+    // line ABSENT from stdout -- the entry never ran. The sentinel, not
+    // stdout === "", is the property that matters: a refusal must not
+    // half-run a sidecar's entry, while an oam notice printed to stdout on
+    // some other platform would be fine. (Same shape as the execArgv-drop
+    // case's not.toContain("ran"), line ~195.)
     expect(oam.code, `oam stderr: ${oam.stderr}`).not.toBe(0);
-    expect(oam.stdout).toBe("");
+    expect(oam.stdout).not.toContain("execArgv");
     // The node control keeps the case honest: if node ever refuses the flag
     // too, it no longer belongs to a node launch and the reason needs
     // re-wording -- fail loudly here rather than let the pair drift.
