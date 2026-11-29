@@ -371,20 +371,34 @@ describe.skipIf(OAM === null)(`oam exclusion re-measurement (oam ${probe.version
     expect(oam.stderr).not.toContain("DEP0111");
   });
 
+  it("--process-timeout: oam enforces it but leaves it out of execArgv", async () => {
+    // The oam half of the claim is node-independent -- the exclusion's whole
+    // reason lives here, and the suite's engines floor is node 20, so this
+    // case must NOT be gated on the local node's version: gated, a node-20
+    // runner silently stops re-measuring the exclusion (the gap the
+    // coverage pass found).
+    const probe = writeProbe("pt.mjs");
+    const { oam } = await runBoth("--process-timeout=30s", probe);
+    // oam accepts and runs the entry (the watchdog itself is oam's behavior;
+    // this case is only about the reflection).
+    expect(oam.code, `oam stderr: ${oam.stderr}`).toBe(0);
+    const oamSeen = JSON.parse(oam.stdout) as { execArgv: string[] };
+    // The reason is "execArgv-dropped": oam runs the launch but the flag is
+    // absent from execArgv, where node puts what it parsed. Stale when oam
+    // starts reflecting it -- then the flag belongs on the allowlist, after
+    // its effect is verified by hand.
+    expect(oamSeen.execArgv).not.toContain("--process-timeout=30s");
+  });
+
   it.skipIf(NODE_MAJOR < 26)(
-    "--process-timeout: oam enforces it but leaves it out of execArgv, node 26 reflects it",
+    "--process-timeout: node 26 reflects it in execArgv (the divergence's other half)",
     async () => {
-      const probe = writeProbe("pt.mjs");
-      const { oam, node } = await runBoth("--process-timeout=30s", probe);
-      // oam accepts and runs the entry (the watchdog itself is oam's
-      // behavior; this case is only about the reflection).
-      expect(oam.code, `oam stderr: ${oam.stderr}`).toBe(0);
-      const oamSeen = JSON.parse(oam.stdout) as { execArgv: string[] };
-      // The reason is "execArgv-dropped": oam runs the launch but the flag is
-      // absent from execArgv, where node puts what it parsed. Stale when oam
-      // starts reflecting it -- then the flag belongs on the allowlist, after
-      // its effect is verified by hand.
-      expect(oamSeen.execArgv).not.toContain("--process-timeout=30s");
+      // The node half needs node 26 -- the flag does not exist below it, and
+      // an older node's parse-time refusal is a launcher the claim is not
+      // about. Split from the oam half above so only THIS case is skipped on
+      // a node-20 runner, never the exclusion's own re-measurement.
+      const probe = writeProbe("pt-node.mjs");
+      const { node } = await runBoth("--process-timeout=30s", probe);
       expect(node.code, `node stderr: ${node.stderr}`).toBe(0);
       const nodeSeen = JSON.parse(node.stdout) as { execArgv: string[] };
       expect(nodeSeen.execArgv).toContain("--process-timeout=30s");

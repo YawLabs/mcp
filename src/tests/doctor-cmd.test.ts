@@ -3690,6 +3690,17 @@ describe("oamRunEntryPath", () => {
     expect(oamRunEntryPath("oam", ["run", "--no-warnings", "/b/index.js"])).toBe("/b/index.js");
   });
 
+  it("skips the spaced --title value -- the 0.22.0 addition to the spaced set", () => {
+    // --title joined oam's spaced-value set in 0.22.0 (OAM_SPACED_VALUE_OPTIONS
+    // mirrors it); a hand-written `oam run --title My Server server.js` must
+    // read server.js as the entry, not "Server".
+    expect(oamRunEntryPath("oam", ["run", "--title", "My Server", "/b/index.js"])).toBe("/b/index.js");
+    // Before the subcommand too -- oam lifts it from there.
+    expect(oamRunEntryPath("oam", ["--title", "My Server", "run", "/b/index.js"])).toBe("/b/index.js");
+    // The = form is one token and consumes nothing.
+    expect(oamRunEntryPath("oam", ["run", "--title=My Server", "/b/index.js"])).toBe("/b/index.js");
+  });
+
   it("returns null for shapes that carry no readable `run` entry", () => {
     // Not oam at all.
     expect(oamRunEntryPath("npx", ["-y", "@yawlabs/mcp@latest"])).toBeNull();

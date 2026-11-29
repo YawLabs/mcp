@@ -1399,6 +1399,32 @@ describe("rewriteForOam", () => {
       });
     }
 
+    it("carries the new flags' real-world values -- spaces, backslashes, windows paths", () => {
+      // A title is prose; an env file lives where the user put it. The value
+      // rides inside ONE argv token, so both survive the rewrite verbatim
+      // (spawn hands the token whole to oam; no shell re-splits it).
+      expect(rewriteForOam("node", ["--title=My Sidecar Server", "/srv/index.js"], oam)).toEqual({
+        command: "oam",
+        args: ["run", "--title=My Sidecar Server", "/srv/index.js"],
+      });
+      expect(rewriteForOam("node", [String.raw`--env-file=C:\Users\My Name\.env`, "/srv/index.js"], oam)).toEqual({
+        command: "oam",
+        args: ["run", String.raw`--env-file=C:\Users\My Name\.env`, "/srv/index.js"],
+      });
+    });
+
+    it("stays on node for --title= -- oam accepts it but node refuses it, and node's answer wins", () => {
+      // Measured 2026-11-28: `oam run --title=` exits 0 (empty title), node 26
+      // refuses `node --title=` at parse (exit 9). The regex `^.+$` keeps the
+      // launch on node -- hosting a launch node itself refuses would change
+      // which runtime a broken config dies on. Loosening the regex must
+      // re-measure that pair first.
+      expect(rewriteForOam("node", ["--title=", "/srv/index.js"], oam)).toEqual({
+        command: "node",
+        args: ["--title=", "/srv/index.js"],
+      });
+    });
+
     it("excludes exactly the flags whose off-reasons are runtime claims, so a removal or rename fails here", () => {
       // The exclusion map is the machine-readable half of the "Left off, and
       // why" list in oam-spawn.ts: an entry added or removed there must land
