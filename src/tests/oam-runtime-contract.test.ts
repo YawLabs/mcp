@@ -262,3 +262,122 @@ describe.skipIf(OAM === null)(`oam runtime contracts (oam ${probe.version ?? "ab
     });
   }
 });
+
+describe.skipIf(OAM === null)(`oam exclusion re-measurement (oam ${probe.version ?? "absent"})`, () => {
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(nodePath.join(tmpdir(), "yaw-oam-excl-"));
+  });
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** One probe shape for every case: run any caller-supplied statements, then
+   *  print execArgv as the ONLY stdout line, so every case can parse stdout
+   *  and read stderr for what the runtime itself printed (a deprecation
+   *  warning, a refusal). stdout stays the report channel, as it is for a
+   *  hosted sidecar. */
+  function writeProbe(name: string, statements = ""): string {
+    const p = nodePath.join(dir, name);
+    writeFileSync(
+      p,
+      [statements, "process.stdout.write(JSON.stringify({ execArgv: process.execArgv }) + '\\n');"].join("\n"),
+    );
+    return p;
+  }
+
+  /** The LOCAL node, because `runOam` pins its first argument to the oam
+   *  binary and the exclusion claims are about the PAIR -- a reason goes
+   *  stale when either side moves. */
+  function runNode(args: string[]): Promise<Run> {
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (d: string) => {
+        stdout += d;
+      });
+      child.stderr.setEncoding("utf8").on("data", (d: string) => {
+        stderr += d;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+    });
+  }
+
+  /** The flag on OAM the way the rewrite would carry it (after `run`, `=`
+   *  form) and on the local node the same way, both without NODE_OPTIONS:
+   *  an outer --max-old-space-size or similar must not decide a case that is
+   *  about another flag. */
+  async function runBoth(flagArg: string, probePath: string): Promise<{ oam: Run; node: Run }> {
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+    const [oamRun, nodeRun] = await Promise.all([
+      runOam(["run", flagArg, probePath], env),
+      runNode([flagArg, probePath]),
+    ]);
+    return { oam: oamRun, node: nodeRun };
+  }
+
+  /** The local node's major, for the one case whose node half needs node 26
+   *  (--process-timeout is a node 26 flag; an older node refuses it at parse,
+   *  which is not a divergence to catch but a launcher the claim is not
+   *  about). */
+  const NODE_MAJOR = Number(process.versions.node.split(".")[0]);
+
+  // The documented exclusions, re-measured. Each case asserts the observation
+  // its reason in OAM_NODE_FLAG_EXCLUSIONS (oam-spawn.ts) rests on, against
+  // BOTH runtimes -- a floor raise that changes oam's behavior under a reason
+  // fails here with the flag named, instead of leaving the exclusion silently
+  // stale the way --title's was (it survived three floor raises unexamined).
+
+  it("--enable-source-maps: oam refuses it without running the entry, node runs it", async () => {
+    const probe = writeProbe("esm.mjs");
+    const { oam, node } = await runBoth("--enable-source-maps", probe);
+    // The reason is "refused-by-oam": a non-zero exit and NOTHING on stdout
+    // -- the entry never ran (a refusal must not half-run a sidecar's entry).
+    expect(oam.code, `oam stderr: ${oam.stderr}`).not.toBe(0);
+    expect(oam.stdout).toBe("");
+    // The node control keeps the case honest: if node ever refuses the flag
+    // too, it no longer belongs to a node launch and the reason needs
+    // re-wording -- fail loudly here rather than let the pair drift.
+    expect(node.code, `node stderr: ${node.stderr}`).toBe(0);
+    JSON.parse(node.stdout);
+  });
+
+  it("--pending-deprecation: both run the entry, node emits DEP0111 and oam does not", async () => {
+    const probe = writeProbe("pd.mjs", "try { process.binding('util'); } catch {}");
+    const { oam, node } = await runBoth("--pending-deprecation", probe);
+    expect(oam.code, `oam stderr: ${oam.stderr}`).toBe(0);
+    expect(node.code, `node stderr: ${node.stderr}`).toBe(0);
+    JSON.parse(oam.stdout);
+    JSON.parse(node.stdout);
+    // The reason is "effect-diverges": node's flag turns process.binding()
+    // into a printed DEP0111; oam's copy does not. A floor raise that makes
+    // oam emit it (or node drop it) converges the effects and voids the
+    // reason -- the flag then needs a fresh by-hand measurement before it
+    // could move to the allowlist.
+    expect(node.stderr).toContain("DEP0111");
+    expect(oam.stderr).not.toContain("DEP0111");
+  });
+
+  it.skipIf(NODE_MAJOR < 26)(
+    "--process-timeout: oam enforces it but leaves it out of execArgv, node 26 reflects it",
+    async () => {
+      const probe = writeProbe("pt.mjs");
+      const { oam, node } = await runBoth("--process-timeout=30s", probe);
+      // oam accepts and runs the entry (the watchdog itself is oam's
+      // behavior; this case is only about the reflection).
+      expect(oam.code, `oam stderr: ${oam.stderr}`).toBe(0);
+      const oamSeen = JSON.parse(oam.stdout) as { execArgv: string[] };
+      // The reason is "execArgv-dropped": oam runs the launch but the flag is
+      // absent from execArgv, where node puts what it parsed. Stale when oam
+      // starts reflecting it -- then the flag belongs on the allowlist, after
+      // its effect is verified by hand.
+      expect(oamSeen.execArgv).not.toContain("--process-timeout=30s");
+      expect(node.code, `node stderr: ${node.stderr}`).toBe(0);
+      const nodeSeen = JSON.parse(node.stdout) as { execArgv: string[] };
+      expect(nodeSeen.execArgv).toContain("--process-timeout=30s");
+    },
+  );
+});

@@ -1657,7 +1657,9 @@ const HEAP_MB = POSITIVE_INT;
  *   --env-file-if-exists=PATH same, and a missing file is a stderr notice and
  *                             exit 0 on both
  *
- * Left off, and why (each measured on 0.22.0 unless noted):
+ * Left off, and why (each measured on 0.22.0 unless noted) -- the
+ * individually-reasoned ones are OAM_NODE_FLAG_EXCLUSIONS below, which the
+ * real-oam contract test re-measures on every run:
  *   --pending-deprecation      process.binding() emits DEP0111 on node, not
  *                              on oam
  *   --enable-source-maps       oam refuses it (an unexpected argument)
@@ -1706,6 +1708,49 @@ export const OAM_HOSTABLE_NODE_VALUE_FLAGS: ReadonlyMap<string, RegExp> = new Ma
   ["--title", /^.+$/],
   ["--env-file", /^.+$/],
   ["--env-file-if-exists", /^.+$/],
+]);
+
+/**
+ * Node flags that stay OFF the allowlist with a reason that is a CLAIM ABOUT
+ * THE RUNTIMES -- one the oam-runtime-contract test re-measures against the
+ * real oam (and, for the node side, the local node) on every run, so a floor
+ * raise that changes the behavior under a reason FAILS THE SUITE instead of
+ * leaving the exclusion silently stale -- which is how --title's was: it
+ * dated from the 0.19.5-era measurement and survived three floor raises
+ * unexamined, until a hand re-measure found oam had stopped dropping these
+ * flags from execArgv.
+ *
+ * One entry per flag, with the observation the reason rests on:
+ *
+ *   refused-by-oam          oam exits non-zero WITHOUT running the entry
+ *                           (e.g. a clap "unexpected argument" error). Stale
+ *                           when oam starts accepting it -- the flag then
+ *                           belongs on the allowlist IF its behavior also
+ *                           matches node, which this check does not measure;
+ *                           the suite output says to re-measure by hand.
+ *   execArgv-dropped        oam runs the entry but leaves the flag out of
+ *                           process.execArgv where node reflects it (node's
+ *                           own contract: what it parsed goes back there).
+ *                           Stale when oam starts retaining it.
+ *   effect-diverges         both runtimes accept and retain the flag, but
+ *                           its effect differs (--pending-deprecation: node
+ *                           emits DEP0111 for process.binding(), oam does
+ *                           not). Stale when the effects converge.
+ *
+ * What is deliberately NOT here: --inspect* (a debugger port is not a
+ * sidecar launch -- policy, not measurement) and the catch-all ("not
+ * verified", the conservative default). Policy cannot go stale; the
+ * catch-all already fails safe in both directions: a flag missing from the
+ * allowlist stays on node (the safe side), and moving oam's flag tables
+ * around it does not change what yaw-mcp passes.
+ */
+export const OAM_NODE_FLAG_EXCLUSIONS: ReadonlyMap<
+  string,
+  { reason: "refused-by-oam" | "execArgv-dropped" | "effect-diverges" }
+> = new Map([
+  ["--enable-source-maps", { reason: "refused-by-oam" }],
+  ["--pending-deprecation", { reason: "effect-diverges" }],
+  ["--process-timeout", { reason: "execArgv-dropped" }],
 ]);
 
 /** Why {@link scanNodeLaunchFlags} kept a node launch on node:

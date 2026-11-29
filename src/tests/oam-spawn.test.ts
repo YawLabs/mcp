@@ -25,6 +25,7 @@ import {
   OAM_HOSTABLE_NODE_VALUE_FLAGS,
   OAM_INSTALL_PS1,
   OAM_INSTALL_SH,
+  OAM_NODE_FLAG_EXCLUSIONS,
   OAM_PROBE_TIMEOUT_MS,
   OAM_PROBE_TIMEOUT_RECHECK_MS,
   oamFailureLabel,
@@ -1397,6 +1398,33 @@ describe("rewriteForOam", () => {
         });
       });
     }
+
+    it("excludes exactly the flags whose off-reasons are runtime claims, so a removal or rename fails here", () => {
+      // The exclusion map is the machine-readable half of the "Left off, and
+      // why" list in oam-spawn.ts: an entry added or removed there must land
+      // here too, and vice versa. The real-oam contract test re-measures
+      // every entry on each run -- that is the check that would have caught
+      // --title's exclusion going stale (it survived three floor raises
+      // unexamined because nothing re-read the reason).
+      expect([...OAM_NODE_FLAG_EXCLUSIONS.keys()].sort()).toEqual([
+        "--enable-source-maps",
+        "--pending-deprecation",
+        "--process-timeout",
+      ]);
+      expect(OAM_NODE_FLAG_EXCLUSIONS.get("--enable-source-maps")).toEqual({ reason: "refused-by-oam" });
+      expect(OAM_NODE_FLAG_EXCLUSIONS.get("--pending-deprecation")).toEqual({ reason: "effect-diverges" });
+      expect(OAM_NODE_FLAG_EXCLUSIONS.get("--process-timeout")).toEqual({ reason: "execArgv-dropped" });
+    });
+
+    it("never excludes a flag the allowlist hosts", () => {
+      // The two tables answer opposite questions about the same flags; an
+      // overlap would make scanNodeLaunchFlags host a launch the "Left off"
+      // list documents as staying on node.
+      for (const excluded of OAM_NODE_FLAG_EXCLUSIONS.keys()) {
+        expect(OAM_HOSTABLE_NODE_BOOLEAN_FLAGS.has(excluded)).toBe(false);
+        expect(OAM_HOSTABLE_NODE_VALUE_FLAGS.has(excluded)).toBe(false);
+      }
+    });
 
     it("puts node flags BEFORE --no-check for a TypeScript entry", () => {
       // oam 0.19.5 lifts node flags only from directly after `run`: `run
