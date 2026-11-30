@@ -35,6 +35,7 @@ import {
   oamNoBinaryReason,
   oamPublishesBinaryFor,
   oamPublishesBinaryForThisMachine,
+  packageDirUnder,
   packageName,
   parseOamVersion,
   probeOam,
@@ -4333,5 +4334,72 @@ describe("isOamLaunch -- fish and PowerShell wrappers", () => {
   it("still declines a wrapper whose payload is not oam", () => {
     expect(isOamLaunch("fish", ["-c", "node /p/index.js"])).toBe(false);
     expect(isOamLaunch("pwsh", ["-Command", "npx -y @yawlabs/mcp@latest"])).toBe(false);
+  });
+});
+
+describe("package lookups stay inside their node_modules root (GHSA-6q77-89wh-mjfr)", () => {
+  // The config-driven callers reject a path spec before it gets here
+  // (isRegistrySpec), so these pin the lookup ITSELF: a caller that skips that
+  // guard must get a miss, not a package.json read from outside the root.
+  function layout(): { root: string; nodeModules: string; fromUrl: string; cleanup: () => void } {
+    const root = mkdtempSync(join(tmpdir(), "contain-"));
+    const nodeModules = join(root, "lib", "node_modules");
+    const self = join(nodeModules, "@yawlabs", "mcp", "dist");
+    mkdirSync(self, { recursive: true });
+    // A real package one level OUTSIDE the root, at <root>/lib/evil and
+    // <root>/evil: what "../evil" and "../../evil" would name.
+    for (const dir of [join(root, "lib", "evil"), join(root, "evil")]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "evil", bin: "pwn.js" }));
+      writeFileSync(join(dir, "pwn.js"), "");
+    }
+    // And a legitimate package inside the root, so a miss is not "nothing works".
+    const ok = join(nodeModules, "@scope", "ok");
+    mkdirSync(ok, { recursive: true });
+    writeFileSync(join(ok, "package.json"), JSON.stringify({ name: "@scope/ok", bin: "cli.js" }));
+    writeFileSync(join(ok, "cli.js"), "");
+    return {
+      root,
+      nodeModules,
+      fromUrl: pathToFileURL(join(self, "index.js")).href,
+      cleanup: () => rmSync(root, { recursive: true, force: true }),
+    };
+  }
+
+  const ESCAPES = ["../evil", "../../evil", "@x/../../evil", "@scope/../../evil", "..", ".", "", "@scope/", "a//b"];
+
+  it("packageDirUnder refuses every name that is not <name> or @scope/<name>", () => {
+    const nm = join(tmpdir(), "nm-root", "node_modules");
+    for (const pkg of [...ESCAPES, "..\\evil", "a\\b", "C:evil", "/abs/evil", "a/b/c"]) {
+      expect(packageDirUnder(nm, pkg), JSON.stringify(pkg)).toBeNull();
+    }
+    expect(packageDirUnder(nm, "plain")).toBe(join(nm, "plain"));
+    expect(packageDirUnder(nm, "@scope/name")).toBe(join(nm, "@scope", "name"));
+    // "@.." is a literal directory name, not a parent reference.
+    expect(packageDirUnder(nm, "@../evil")).toBe(join(nm, "@..", "evil"));
+  });
+
+  it("resolveNpmEntry returns null for a traversal name and still resolves a real package", () => {
+    const { root, fromUrl, cleanup } = layout();
+    try {
+      for (const pkg of ESCAPES) expect(resolveNpmEntry(pkg, fromUrl, null, null), pkg).toBeNull();
+      expect(resolveNpmEntry("@scope/ok", fromUrl, null, null)).toBe(
+        join(root, "lib", "node_modules", "@scope", "ok", "cli.js"),
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("resolveStableNpmEntry returns null for a traversal name and still resolves a real package", () => {
+    const { root, fromUrl, cleanup } = layout();
+    try {
+      for (const pkg of ESCAPES) expect(resolveStableNpmEntry(pkg, fromUrl), pkg).toBeNull();
+      expect(resolveStableNpmEntry("@scope/ok", fromUrl)).toBe(
+        join(root, "lib", "node_modules", "@scope", "ok", "cli.js"),
+      );
+    } finally {
+      cleanup();
+    }
   });
 });

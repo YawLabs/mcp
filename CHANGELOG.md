@@ -4,6 +4,10 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Fixed -- a package lookup can no longer climb out of its `node_modules` root**
+
+`resolveNpmEntry` and `resolveStableNpmEntry` joined a package name onto each `node_modules` root without checking it, so a name such as `../evil` would read a `package.json` outside the root and hand its entry to `oam run`. Every config-driven caller has rejected a path or protocol spec before this lookup since 0.74.2, so a `bundles.json` could not reach it; the lookup itself now refuses anything that is not `<name>` or `@scope/<name>` and anything that would resolve outside the root, so a future caller that skips that check gets a miss instead. Reported privately by @rustytrees (GHSA-6q77-89wh-mjfr).
+
 ## 1.2.1
 
 **Changed -- on a Yaw Terminal machine, the global yaw-mcp follows the version Yaw bundles, not npm's latest**
