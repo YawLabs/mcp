@@ -75,6 +75,29 @@ describe("log() spread-order: envelope fields win over data keys", () => {
     expect(parsed.msg).toBe("something-happened");
     expect(typeof parsed.ts).toBe("string");
   });
+
+  it("carries msg and data verbatim on the structured line, controls and format characters included", () => {
+    // The neutralization in log() is for the CLI plain line only. The
+    // structured record is the machine-read support log: it must say what the
+    // caller passed, so a newline stays a newline (escaped by JSON.stringify,
+    // which keeps the record on one physical line) and a C1 control, a bidi
+    // override or a zero-width space is not rewritten to "?" or a space.
+    const msg = "upstream said:\nline two\ttabbed \x1b[2J \x9b2J ‮evil​ \x7f end";
+    const detail = "first\r\nsecond‮\x7f";
+    log("warn", msg, { detail, nested: { note: "a\nb‮c" } });
+
+    expect(stderrWrites).toHaveLength(1);
+    const raw = stderrWrites[0];
+    // One physical line: the record's own terminator and nothing else.
+    expect(raw.indexOf("\n")).toBe(raw.length - 1);
+    // C0 is escaped by JSON.stringify; C1, DEL and format characters are not
+    // touched at all.
+    expect(raw).toContain("upstream said:\\nline two\\ttabbed \\u001b[2J \x9b2J ‮evil​ \x7f end");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    expect(parsed.msg).toBe(msg);
+    expect(parsed.detail).toBe(detail);
+    expect(parsed.nested).toEqual({ note: "a\nb‮c" });
+  });
 });
 
 // -----------------------------------------------------------------------
@@ -300,6 +323,19 @@ describe("log() on the CLI surface", () => {
     expect(JSON.parse(stderrWrites[0].trim()).msg).toBe("yaw-mcp startup");
   });
 
+  it("leaves controls alone on that structured stream too -- only the plain line is neutralized", () => {
+    // A subcommand under a recognized YAW_MCP_LOG_LEVEL writes the same
+    // record the server does: msg and data verbatim, not passed through
+    // withoutControls.
+    vi.stubEnv("YAW_MCP_LOG_LEVEL", "warn");
+    const msg = "not valid JSON\nin /tmp/evil\x1b[2J‮dir\x9b";
+    log("warn", msg, { path: "/tmp/a\tb\x7f​c" });
+    expect(stderrWrites).toHaveLength(1);
+    const parsed = JSON.parse(stderrWrites[0]) as Record<string, unknown>;
+    expect(parsed.msg).toBe(msg);
+    expect(parsed.path).toBe("/tmp/a\tb\x7f​c");
+  });
+
   it("keeps the plain rendering under LOG_LEVEL alone, while still honoring its level", () => {
     // LOG_LEVEL is unprefixed and other tools export it, so it no longer
     // switches a subcommand to JSON. It still sets the threshold: debug lets
@@ -339,6 +375,82 @@ describe("log() on the CLI surface", () => {
     expect(() => log("warn", "bigint-payload", { size: BigInt(7) })).not.toThrow();
     expect(stderrWrites).toHaveLength(1);
     expect(stderrWrites[0]).toContain("yaw-mcp: warning: bigint-payload");
+  });
+
+  it("renders unserializable data as an exact ' (details omitted)' tail, with msg still neutralized", () => {
+    // The fallback is part of the same record, so it goes through the same
+    // neutralization as a rendered payload: an ESC in msg does not get
+    // through just because the data failed to serialize.
+    log("warn", "bigint\x1b[2J-payload", { size: BigInt(7) });
+    expect(stderrWrites).toEqual(["yaw-mcp: warning: bigint?[2J-payload (details omitted)\n"]);
+
+    stderrWrites.length = 0;
+    const circular: Record<string, unknown> = { name: "loop" };
+    circular.self = circular;
+    expect(() => log("error", "circular-payload", circular)).not.toThrow();
+    expect(stderrWrites).toEqual(["yaw-mcp: error: circular-payload (details omitted)\n"]);
+  });
+
+  it("swallows a synchronous stderr write failure on the plain line too", () => {
+    // The plain-line write has its own try/catch, separate from the
+    // structured one: `yaw-mcp list 2>&-` makes write() throw EPIPE/EBADF,
+    // and a warning must not turn that into a failed subcommand.
+    vi.mocked(process.stderr.write).mockImplementation(() => {
+      const err = new Error("write EBADF") as NodeJS.ErrnoException;
+      err.code = "EBADF";
+      throw err;
+    });
+
+    expect(() => log("warn", "into-the-void", { path: "/x/bundles.json" })).not.toThrow();
+    expect(() => log("error", "into-the-void")).not.toThrow();
+  });
+
+  it("neutralizes terminal control bytes in the plain line", () => {
+    // The plain line goes straight to a terminal, and callers pass paths and
+    // errno text a cloned repo controls (a directory named with an ESC is
+    // legal on POSIX). The server surface gets C0 escaped by JSON.stringify;
+    // this rendering had no equivalent, so a screen clear, an OSC title or
+    // clipboard write, and a CR that overwrites the warning all went through.
+    const dir = "/tmp/evil\x1b[2J\x1b]0;owned\x07\rspoofed";
+    log("warn", `not valid JSON\x1b[1A in ${dir}`, {
+      path: dir,
+      // Non-string values go through JSON.stringify, which escapes C0 but
+      // leaves a C1 CSI (0x9b) and a bidi override (U+202E) as they are.
+      nested: { note: "a\x9b2Jb‮c" },
+    });
+    expect(stderrWrites).toHaveLength(1);
+    const line = stderrWrites[0];
+    expect(line).toBe(
+      "yaw-mcp: warning: not valid JSON?[1A in /tmp/evil?[2J?]0;owned? spoofed" +
+        ' (path=/tmp/evil?[2J?]0;owned? spoofed; nested={"note":"a?2Jb?c"})\n',
+    );
+    // Exactly one line: the record's own terminator and nothing else.
+    expect(line.indexOf("\n")).toBe(line.length - 1);
+  });
+
+  it("folds a line feed and a tab to a space, and DEL to '?', so the record stays one line", () => {
+    // The case above has no LF in its input, so its one-line check cannot see
+    // this: a path or errno text carrying "\nyaw-mcp: error: ..." would forge
+    // a second diagnostic line. LF and tab are whitespace in prose and become
+    // a space; DEL (0x7f) is a control and becomes "?", in a string value and
+    // inside a JSON.stringify'd one alike (JSON.stringify does not escape it).
+    log("warn", "cannot read /repo/a\nyaw-mcp: error: forged\tcolumn\x7fend", {
+      path: "/repo/a\nb\tc\x7fd",
+      nested: { note: "x\x7fy" },
+    });
+    expect(stderrWrites).toEqual([
+      "yaw-mcp: warning: cannot read /repo/a yaw-mcp: error: forged column?end" +
+        ' (path=/repo/a b c?d; nested={"note":"x?y"})\n',
+    ]);
+    expect(stderrWrites[0].indexOf("\n")).toBe(stderrWrites[0].length - 1);
+  });
+
+  it("leaves non-ASCII text in the plain line alone", () => {
+    // A home directory with an accented letter is content, not a control.
+    log("warn", "config unreadable", { path: "/home/rené/проект/.yaw-mcp/config.json" });
+    expect(stderrWrites).toEqual([
+      "yaw-mcp: warning: config unreadable (path=/home/rené/проект/.yaw-mcp/config.json)\n",
+    ]);
   });
 });
 

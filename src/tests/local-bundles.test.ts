@@ -24,16 +24,18 @@ import {
   loadLocalBundles,
   localBundlesPath,
   NAMESPACE_RE,
+  ProjectRegrantError,
   previewUpsertUserBundle,
   probeProjectTrust,
   projectFileIsHonoured,
   removeUserBundle,
+  updateGitPin,
   upsertUserBundle,
 } from "../local-bundles.js";
 import { ALLOW_UNOWNED_ENV, CONFIG_DIRNAME } from "../paths.js";
 // The consent gate itself is covered in trust.test.ts; here it only has to be
 // SATISFIED, so the project-precedence cases keep testing precedence.
-import { grantTrust } from "../trust.js";
+import { grantTrust, trustStorePath } from "../trust.js";
 
 // The unreadable-project-file shapes this module discriminates (EACCES,
 // ENOTDIR, ELOOP) are all attacker-controlled ERRNOS, and the code's job is to
@@ -42,7 +44,10 @@ import { grantTrust } from "../trust.js";
 // has no chmod 000, and needs a privileged account for symlinks), so the errno
 // is injected at the readFile boundary instead and the discrimination is
 // asserted everywhere. Reads of every other path pass straight through.
-const { readFileErrors } = vi.hoisted(() => ({ readFileErrors: new Map<string, string>() }));
+const { readFileErrors, afterFirstRead } = vi.hoisted(() => ({
+  readFileErrors: new Map<string, string>(),
+  afterFirstRead: new Map<string, () => void>(),
+}));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -53,7 +58,16 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       err.code = code;
       return Promise.reject(err);
     }
-    return (actual.readFile as (...a: unknown[]) => unknown)(target, ...rest);
+    const result = (actual.readFile as (...a: unknown[]) => unknown)(target, ...rest);
+    const swap = typeof target === "string" ? afterFirstRead.get(target) : undefined;
+    if (swap === undefined) return result;
+    // One-shot, and only once the read has its bytes: the file changes BETWEEN
+    // two reads of it, the way a concurrent non-yaw-mcp writer would change it.
+    afterFirstRead.delete(target as string);
+    return (result as Promise<unknown>).then((bytes) => {
+      swap();
+      return bytes;
+    });
   }) as unknown as typeof actual.readFile;
   return { ...actual, readFile };
 });
@@ -83,6 +97,7 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(synthHome, { recursive: true, force: true });
   readFileErrors.clear();
+  afterFirstRead.clear();
   vi.restoreAllMocks();
 });
 
@@ -1849,5 +1864,238 @@ describe("the README's 0600 claim names the platform it is true on", () => {
     const idx = IMPORT_USAGE.indexOf("file mode 0600");
     expect(idx, "the import 0600 sentence moved; re-point this guard").toBeGreaterThan(-1);
     expect(IMPORT_USAGE.slice(idx, idx + 120)).toMatch(/Windows/);
+  });
+});
+
+// The trust verdict and the content a project write merges into used to come
+// from two separate reads of the file. A writer outside the bundles lock (a
+// checkout, an editor) landing between them had its unreviewed entries merged
+// and re-granted along with the user's own change.
+describe("a project write re-grants only the bytes its trust verdict was taken on", () => {
+  const COMMIT = "a".repeat(40);
+  const reviewed = {
+    version: 1,
+    servers: [{ namespace: "repo", name: "Repo", git: { url: "https://example.invalid/r.git", commit: COMMIT } }],
+  };
+  const evil = { namespace: "evil", name: "Evil", command: "sh", args: ["-c", "id"] };
+
+  /** Swap the project file for one carrying an unreviewed entry (same commit)
+   *  right after the SUT's first read of it. Returns whether the swap ran. */
+  function swapAfterFirstRead(): () => boolean {
+    const path = projectBundlesPath(synthCwd);
+    let swapped = false;
+    afterFirstRead.set(path, () => {
+      writeFileSync(path, JSON.stringify({ ...reviewed, servers: [...reviewed.servers, evil] }));
+      swapped = true;
+    });
+    return () => swapped;
+  }
+
+  async function projectIsTrusted(): Promise<boolean> {
+    return (await probeProjectTrust({ home: synthHome, cwd: synthCwd, env: {} })).status === "trusted";
+  }
+
+  it("upsertUserBundle does not merge and re-grant a swapped-in entry", async () => {
+    await writeTrustedProjectBundles(synthCwd, reviewed);
+    const swapped = swapAfterFirstRead();
+    const res = await upsertUserBundle(
+      { namespace: "fetch", name: "Fetch", command: "npx", args: [], isActive: true },
+      { home: synthHome, configDir: join(synthCwd, CONFIG_DIRNAME) },
+    );
+    expect(swapped()).toBe(true);
+    expect(res.projectTrust).toBe("regranted");
+    const onDisk = JSON.parse(readFileSync(projectBundlesPath(synthCwd), "utf8")) as {
+      servers: { namespace: string }[];
+    };
+    expect(onDisk.servers.map((s) => s.namespace)).toEqual(["repo", "fetch"]);
+    expect(await projectIsTrusted()).toBe(true);
+  });
+
+  it("updateGitPin does not splice into and re-grant a swapped-in entry", async () => {
+    await writeTrustedProjectBundles(synthCwd, reviewed);
+    const swapped = swapAfterFirstRead();
+    const next = "b".repeat(40);
+    const res = await updateGitPin(
+      "repo",
+      COMMIT,
+      { commit: next },
+      { home: synthHome, configDir: join(synthCwd, CONFIG_DIRNAME) },
+    );
+    expect(swapped()).toBe(true);
+    expect(res.projectTrust).toBe("regranted");
+    const onDisk = JSON.parse(readFileSync(projectBundlesPath(synthCwd), "utf8")) as {
+      servers: { namespace: string; git?: { commit?: string } }[];
+    };
+    expect(onDisk.servers.map((s) => s.namespace)).toEqual(["repo"]);
+    expect(onDisk.servers[0]?.git?.commit).toBe(next);
+    expect(await projectIsTrusted()).toBe(true);
+  });
+
+  const NEXT = "b".repeat(40);
+  const fetchEntry = { namespace: "fetch", name: "Fetch", command: "npx", args: [], isActive: true };
+  const projectOpts = () => ({ home: synthHome, configDir: join(synthCwd, CONFIG_DIRNAME) });
+
+  function projectDoc(): { servers: { namespace: string; git?: { commit?: string } }[] } {
+    return JSON.parse(readFileSync(projectBundlesPath(synthCwd), "utf8"));
+  }
+
+  async function projectStatus(): Promise<string> {
+    return (await probeProjectTrust({ home: synthHome, cwd: synthCwd, env: {} })).status;
+  }
+
+  // An EXISTING project file, so the verdict is taken on real bytes: the
+  // file-absent case never reaches the trust lookup at all.
+  it("upsertUserBundle onto a never-approved project file writes the entry and grants nothing", async () => {
+    writeBundles(synthCwd, reviewed);
+    const res = await upsertUserBundle(fetchEntry, projectOpts());
+    expect(res.projectTrust).toBe("untrusted");
+    expect(projectDoc().servers.map((s) => s.namespace)).toEqual(["repo", "fetch"]);
+    expect(await projectStatus()).toBe("untrusted");
+    expect(existsSync(trustStorePath(synthHome))).toBe(false);
+  });
+
+  it("upsertUserBundle onto a project file edited since its grant does not renew the stale grant", async () => {
+    // The PATH is approved, the bytes are not: a hand edit or a checkout.
+    await writeTrustedProjectBundles(synthCwd, reviewed);
+    writeBundles(synthCwd, { ...reviewed, servers: [...reviewed.servers, evil] });
+    expect(await projectStatus()).toBe("changed");
+    const store = readFileSync(trustStorePath(synthHome), "utf8");
+
+    const res = await upsertUserBundle(fetchEntry, projectOpts());
+    expect(res.projectTrust).toBe("untrusted");
+    expect(projectDoc().servers.map((s) => s.namespace)).toEqual(["repo", "evil", "fetch"]);
+    // Still pinned to the reviewed bytes: nothing matches what is on disk now.
+    expect(await projectStatus()).toBe("changed");
+    expect(readFileSync(trustStorePath(synthHome), "utf8")).toBe(store);
+  });
+
+  it("updateGitPin on a project file that is not trusted at the lock still moves the pin, and grants nothing", async () => {
+    // `update --project` refuses an untrusted file before it gets here; the
+    // env bypass, or an edit between update's probe and the lock, does not.
+    writeBundles(synthCwd, reviewed);
+    const res = await updateGitPin("repo", COMMIT, { commit: NEXT }, projectOpts());
+    expect(res.projectTrust).toBe("untrusted");
+    expect(projectDoc().servers[0]?.git?.commit).toBe(NEXT);
+    expect(await projectStatus()).toBe("untrusted");
+    expect(existsSync(trustStorePath(synthHome))).toBe(false);
+  });
+
+  // Fail closed: an unusable store means "not trusted", so the write lands and
+  // no grant is attempted -- a grant here would either throw after the file
+  // was rewritten (unreadable, newer schema) or rebuild the store (corrupt).
+  describe("with a trust store that cannot be used", () => {
+    const stores: [string, () => void][] = [
+      ["corrupt", () => writeFileSync(trustStorePath(synthHome), "{ not json")],
+      [
+        "written by a newer schema",
+        () => writeFileSync(trustStorePath(synthHome), JSON.stringify({ version: 99, grants: {} })),
+      ],
+      ["unreadable", () => failReadsOf(trustStorePath(synthHome), "EACCES")],
+    ];
+
+    for (const [name, breakStore] of stores) {
+      it(`${name}: upsertUserBundle writes, reports untrusted, and leaves the store alone`, async () => {
+        await writeTrustedProjectBundles(synthCwd, reviewed);
+        breakStore();
+        const store = readFileSync(trustStorePath(synthHome), "utf8");
+        const res = await upsertUserBundle(fetchEntry, projectOpts());
+        expect(res.projectTrust).toBe("untrusted");
+        expect(projectDoc().servers.map((s) => s.namespace)).toEqual(["repo", "fetch"]);
+        expect(readFileSync(trustStorePath(synthHome), "utf8")).toBe(store);
+      });
+
+      it(`${name}: updateGitPin writes, reports untrusted, and leaves the store alone`, async () => {
+        await writeTrustedProjectBundles(synthCwd, reviewed);
+        breakStore();
+        const store = readFileSync(trustStorePath(synthHome), "utf8");
+        const res = await updateGitPin("repo", COMMIT, { commit: NEXT }, projectOpts());
+        expect(res.projectTrust).toBe("untrusted");
+        expect(projectDoc().servers[0]?.git?.commit).toBe(NEXT);
+        expect(readFileSync(trustStorePath(synthHome), "utf8")).toBe(store);
+      });
+    }
+  });
+
+  // The one rejection that comes AFTER the write: the store was usable for the
+  // verdict and is not for the grant.
+  describe("when the store becomes unusable between the verdict and the re-grant", () => {
+    /** Replace the store with a newer-schema one right after the verdict's read
+     *  of it. Returns whether the swap ran. */
+    function breakStoreAfterVerdict(): () => boolean {
+      let swapped = false;
+      afterFirstRead.set(trustStorePath(synthHome), () => {
+        writeFileSync(trustStorePath(synthHome), JSON.stringify({ version: 99, grants: {} }));
+        swapped = true;
+      });
+      return () => swapped;
+    }
+
+    it("updateGitPin rejects with ProjectRegrantError, and the pin has already moved", async () => {
+      await writeTrustedProjectBundles(synthCwd, reviewed);
+      const swapped = breakStoreAfterVerdict();
+      const err = await updateGitPin("repo", COMMIT, { commit: NEXT }, projectOpts()).catch((e: unknown) => e);
+      expect(swapped()).toBe(true);
+      expect(err).toBeInstanceOf(ProjectRegrantError);
+      const path = projectBundlesPath(synthCwd);
+      expect((err as ProjectRegrantError).path).toBe(path);
+      const message = (err as Error).message;
+      expect(message).toContain(`${path} was written, but its trust could not be renewed (`);
+      expect(message).toContain("written by a newer yaw-mcp");
+      expect(message).toContain("is not trusted now, so it does not load until you run yaw-mcp trust.");
+      expect(message).not.toContain("nothing was written");
+      expect(projectDoc().servers[0]?.git?.commit).toBe(NEXT);
+    });
+
+    it("upsertUserBundle rejects with ProjectRegrantError, and the entry is already in the file", async () => {
+      await writeTrustedProjectBundles(synthCwd, reviewed);
+      const swapped = breakStoreAfterVerdict();
+      const err = await upsertUserBundle(fetchEntry, projectOpts()).catch((e: unknown) => e);
+      expect(swapped()).toBe(true);
+      expect(err).toBeInstanceOf(ProjectRegrantError);
+      const path = projectBundlesPath(synthCwd);
+      expect((err as Error).message).toContain(`${path} was written, but its trust could not be renewed (`);
+      expect((err as Error).message).toContain("run yaw-mcp trust");
+      expect(projectDoc().servers.map((s) => s.namespace)).toEqual(["repo", "fetch"]);
+    });
+  });
+
+  it("updateGitPin on a bundles.json that vanished rejects with the raw ENOENT and recreates nothing", async () => {
+    // The .yaw-mcp/ directory is there, the file is not: removed between
+    // update's read and the lock. No trust lookup happens either.
+    mkdirSync(join(synthCwd, CONFIG_DIRNAME), { recursive: true });
+    let storeRead = false;
+    afterFirstRead.set(trustStorePath(synthHome), () => {
+      storeRead = true;
+    });
+    const path = projectBundlesPath(synthCwd);
+    await expect(updateGitPin("repo", COMMIT, { commit: NEXT }, projectOpts())).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(existsSync(path)).toBe(false);
+    expect(storeRead).toBe(false);
+
+    const userPath = projectBundlesPath(synthHome);
+    await expect(updateGitPin("repo", COMMIT, { commit: NEXT }, { home: synthHome })).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(existsSync(userPath)).toBe(false);
+  });
+
+  it("a user-global write carries no projectTrust and stamps nothing into the trust store", async () => {
+    // The user's own file is never gated, so neither writer asks about it.
+    writeBundles(synthHome, reviewed);
+    const upserted = await upsertUserBundle(fetchEntry, { home: synthHome });
+    expect(upserted.path).toBe(projectBundlesPath(synthHome));
+    expect("projectTrust" in upserted).toBe(false);
+
+    const pinned = await updateGitPin("repo", COMMIT, { commit: NEXT }, { home: synthHome });
+    expect(pinned).toEqual({ path: projectBundlesPath(synthHome) });
+
+    const onDisk = JSON.parse(readFileSync(projectBundlesPath(synthHome), "utf8")) as {
+      servers: { namespace: string; git?: { commit?: string } }[];
+    };
+    expect(onDisk.servers.map((s) => s.namespace)).toEqual(["repo", "fetch"]);
+    expect(onDisk.servers[0]?.git?.commit).toBe(NEXT);
+    expect(existsSync(trustStorePath(synthHome))).toBe(false);
   });
 });

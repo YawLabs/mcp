@@ -676,6 +676,30 @@ describe("defaultFetchCatalog", () => {
       expect(warned).toEqual([]);
     });
 
+    // The stamp is REMOTE text and Date.parse is the only gate on it. V8's
+    // legacy date parser skips a parenthesised comment, so a stamp can parse
+    // as a date while opening with terminal escapes -- and the note used to
+    // print the stamp's own first 10 characters. The date shown is derived
+    // from the parsed instant instead, so no byte of the stamp reaches the
+    // sink.
+    it.each([
+      ["a CSI clear-screen + SGR", "(\u001b[2J\u001b[1m) Jan 1 2020"],
+      ["an OSC title set", "(\u001b]0;pwn\u0007) 2020-01-01"],
+    ])("prints a date derived from the parsed instant, not the raw stamp, for %s", async (_label, stamp) => {
+      // Guard against a vacuous pass: the stamp must be one Date.parse takes.
+      const parsed = Date.parse(stamp);
+      expect(Number.isNaN(parsed)).toBe(false);
+      stubCatalog({ generated_at: stamp });
+      const warned: string[] = [];
+      const now = () => parsed + CATALOG_STALE_AFTER_DAYS * DAY_MS;
+      await defaultFetchCatalog(DEFAULT_CATALOG_URL, { warn: (l) => warned.push(l), now });
+      expect(warned).toEqual([
+        `yaw-mcp: note: the Yaw MCP catalog was generated ${new Date(parsed).toISOString().slice(0, 10)} (${CATALOG_STALE_AFTER_DAYS} days ago); its entries may be out of date.`,
+      ]);
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: the control range is the assertion
+      expect(warned[0]).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    });
+
     it("defaults the sink to process.stderr so machine-read stdout stays clean", async () => {
       stubCatalog({ generated_at: GENERATED });
       const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);

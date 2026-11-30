@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildGitSource,
   GIT_LOCK_NAME,
@@ -829,6 +829,105 @@ describe("update --project", () => {
     expect(trustStatusFor(path, after, await readTrustStore(home))).toBe("trusted");
     expect(err.join("")).toContain("was trusted before this edit");
     expect(existsSync(userFile())).toBe(false);
+  }, 180_000);
+
+  // The trust store is usable when update reads the file and when the pin
+  // write takes its verdict, and refuses the grant that follows the write: an
+  // fs fault no temp dir can stage, so the grant itself is made to refuse the
+  // way grantTrust does for a store it cannot read.
+  async function withRegrantRefused<T>(run: () => Promise<T>): Promise<T> {
+    const trust = await import("../trust.js");
+    const store = trust.trustStorePath(home);
+    const spy = vi
+      .spyOn(trust, "grantTrust")
+      .mockRejectedValue(
+        new trust.TrustStoreUnreadableError(store, `could not read ${store} (EBUSY: resource busy or locked)`, "EBUSY"),
+      );
+    try {
+      const result = await run();
+      expect(spy).toHaveBeenCalledTimes(1);
+      return result;
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("a pin write whose re-grant then fails says the pin DID move and the file is untrusted now", async () => {
+    const repo = makeRepo(NPM_FILES);
+    const old = git(repo.work, ["rev-parse", "HEAD"]);
+    await buildAt(repo, old);
+    await recordRepoConsent(repo.url, home);
+    const { cwd, path } = projectFile("regrant");
+    writeFileSync(path, bundlesText(repo.url, old));
+    await grantTrust(path, readFileSync(path), { home });
+    const next = repo.commit({ "README.md": "v2\n" });
+
+    const r = await withRegrantRefused(() => update(["fx", "--project"], { cwd }));
+    expect(r.exitCode).toBe(1);
+    // The splice landed before the grant was refused.
+    expect(pinned(path).commit).toBe(next);
+    expect(trustStatusFor(path, readFileSync(path), await readTrustStore(home))).toBe("changed");
+    const shown = err.join("");
+    expect(shown).toContain("yaw-mcp update: fx: ");
+    expect(shown).toContain("was written, but its trust could not be renewed (refusing to write the trust store:");
+    expect(shown).toContain("is not trusted now, so it does not load until you run yaw-mcp trust.");
+    expect(shown).toContain(`The pin DID move, to ${next.slice(0, 7)}.`);
+    expect(shown).not.toContain("The pin did not move.");
+    expect(shown).not.toContain("was trusted before this edit, so the new contents are trusted too");
+    expect(out.join("")).not.toContain("Updated");
+  }, 180_000);
+
+  it("a same-commit ref change whose re-grant then fails is reported as written, not as 'Nothing was changed'", async () => {
+    const repo = makeRepo(NPM_FILES);
+    const old = git(repo.work, ["rev-parse", "HEAD"]);
+    await buildAt(repo, old);
+    await recordRepoConsent(repo.url, home);
+    git(repo.work, ["push", "-q", "origin", `${old}:refs/heads/next`]);
+    const { cwd, path } = projectFile("regrant-same");
+    writeFileSync(path, bundlesText(repo.url, old));
+    await grantTrust(path, readFileSync(path), { home });
+
+    const r = await withRegrantRefused(() =>
+      update(["fx", "--ref", "next", "--project", "--json"], {
+        cwd,
+        startCheck: async () => ({ ok: false, error: "exited with code 1" }),
+      }),
+    );
+    expect(r.exitCode).toBe(1);
+    expect(pinned(path)).toMatchObject({ commit: old, ref: "next" });
+    const doc = JSON.parse(out.join(""));
+    expect(doc.ok).toBe(false);
+    expect(doc.entries).toHaveLength(1);
+    // The new ref, as the file now holds it.
+    expect(doc.entries[0]).toMatchObject({ status: "failed", from: old, to: old, ref: "next", started: false });
+    const error: string = doc.entries[0].error;
+    expect(error).toContain(`the pinned build ${old.slice(0, 7)} itself does not start: exited with code 1`);
+    expect(error).toContain("was written, but its trust could not be renewed (");
+    expect(error).toContain("run yaw-mcp trust");
+    expect(error).toContain('The commit did not move, so "fx" still does not start.');
+    expect(error).not.toContain("could NOT be written");
+    expect(error).not.toContain("Nothing was changed");
+  }, 180_000);
+
+  it("under the trust bypass, a pin move on an unapproved file is written, noted as untrusted, and grants nothing", async () => {
+    const repo = makeRepo(NPM_FILES);
+    const old = git(repo.work, ["rev-parse", "HEAD"]);
+    await buildAt(repo, old);
+    await recordRepoConsent(repo.url, home);
+    const { cwd, path } = projectFile("bypassed");
+    writeFileSync(path, bundlesText(repo.url, old));
+    const next = repo.commit({ "README.md": "v2\n" });
+
+    const r = await update(["fx", "--project", "--json"], { cwd, env: { ...ENV, YAW_MCP_TRUST_PROJECT: "1" } });
+    expect(r.exitCode, err.join("")).toBe(0);
+    expect(pinned(path).commit).toBe(next);
+    expect(JSON.parse(out.join("")).projectTrust).toBe("untrusted");
+    expect(err.join("")).toContain(
+      `Note: ${path} is not trusted on this machine, so it does not load until you run yaw-mcp trust.`,
+    );
+    expect(err.join("")).not.toContain("was trusted before this edit");
+    // The bypass honours the file; it never approves it.
+    expect(trustStatusFor(path, readFileSync(path), await readTrustStore(home))).toBe("untrusted");
   }, 180_000);
 });
 

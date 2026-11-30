@@ -214,6 +214,26 @@ describe("parseSecretsArgs", () => {
     expect(SECRETS_USAGE).toMatch(/Required for remove,\s+reset and recovery remove/);
   });
 
+  it("names every agent-session marker in the usage text's Recovery code section", () => {
+    const section = SECRETS_USAGE.slice(
+      SECRETS_USAGE.indexOf("Recovery code:"),
+      SECRETS_USAGE.indexOf("Forgot the passphrase?"),
+    );
+    for (const name of [
+      "CLAUDECODE",
+      "AI_AGENT",
+      "CLAUDE_CODE",
+      "CURSOR_AGENT",
+      "CODEX_SANDBOX",
+      "CODEX_THREAD_ID",
+      "GEMINI_CLI",
+      "OPENCODE",
+      "AUGMENT_AGENT",
+    ]) {
+      expect(section).toMatch(new RegExp(`(^|[^A-Z_])${name}([^A-Z_]|$)`));
+    }
+  });
+
   it("audit action parses with filters", () => {
     const r = parseSecretsArgs(["audit", "--secret", "gh", "--server", "github", "--json"]);
     expect(r.ok).toBe(true);
@@ -4744,8 +4764,21 @@ describe("runSecrets --json -- every stderr line is a JSON object", () => {
   });
 
   it("the TTY creation prompt: the chosen-passphrase warning and the nudge are JSON lines too", async () => {
+    // An explicit env, so the marker named does not depend on whether the
+    // suite itself runs under an agent. Both markers are set, AI_AGENT listed
+    // first: this terminal is an agent's, so no code is shown, and the
+    // variable named is the first in the documented order -- CLAUDECODE,
+    // which is checked ahead of AI_AGENT.
     const r = await runSecrets(
-      { action: "set", name: "GH", value: "ghp", home, json: true, io: ttyIo(new FakeTTYStdin(["abc\r", "abc\r"])) },
+      {
+        action: "set",
+        name: "GH",
+        value: "ghp",
+        home,
+        json: true,
+        io: ttyIo(new FakeTTYStdin(["abc\r", "abc\r"])),
+        env: { AI_AGENT: "1", CLAUDECODE: "1" },
+      },
       io,
     );
     expect(r.exitCode).toBe(0);
@@ -4757,8 +4790,11 @@ describe("runSecrets --json -- every stderr line is a JSON object", () => {
       min_length: 12,
     });
     expect(lines[1]).toMatchObject({ warning: "vault-created", path: vaultPath(home), env_set_here: false });
-    // The file pins AI_AGENT, so this terminal is an agent's: no code shown.
-    expect(lines[2]).toMatchObject({ warning: "no-recovery-code", reason: "agent-session" });
+    expect(lines[2]).toMatchObject({
+      warning: "no-recovery-code",
+      reason: "agent-session",
+      variable: "CLAUDECODE",
+    });
   });
 
   it("the unlock prompt's warning carries its rotate hint as a field, AHEAD of the ok:false envelope it precedes", async () => {

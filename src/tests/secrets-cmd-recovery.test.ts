@@ -458,6 +458,13 @@ describe("creating a vault issues a recovery code at a terminal", () => {
   it.each([
     ["CLAUDECODE"],
     ["AI_AGENT"],
+    ["CLAUDE_CODE"],
+    ["CURSOR_AGENT"],
+    ["CODEX_SANDBOX"],
+    ["CODEX_THREAD_ID"],
+    ["GEMINI_CLI"],
+    ["OPENCODE"],
+    ["AUGMENT_AGENT"],
   ])("an agent session (%s in the injected env) never sees a code: no slot, and the nudge", async (agentVar) => {
     const t = terminal([`${PASS}\r`, `${PASS}\r`]);
     const r = await runSecrets({ action: "set", name: "GH", value: "v", home, io: t.io, env: { [agentVar]: "1" } }, io);
@@ -465,9 +472,82 @@ describe("creating a vault issues a recovery code at a terminal", () => {
     expect(codesOn(t.screen.text())).toEqual([]);
     expect(t.screen.text()).not.toContain(ALT_ON);
     expect(recoveryStatus(await onDisk()).state).toBe("none");
+    // The nudge names the variable that tripped the gate, as every refusal does.
     expect(errText()).toContain(
-      "yaw-mcp secrets: No recovery code was created (an AI agent session). Run `yaw-mcp secrets recovery new` in a terminal to add one.\n",
+      `yaw-mcp secrets: No recovery code was created (an AI agent session: ${agentVar} is set). Run \`yaw-mcp secrets recovery new\` in a terminal to add one.\n`,
     );
+
+    // Under --json the warning carries it as a field of its own.
+    rmSync(vaultPath(home));
+    io.err.mockReset();
+    io.out.mockReset();
+    lock();
+    const tj = terminal([`${PASS}\r`, `${PASS}\r`], true);
+    const j = await runSecrets(
+      { action: "set", name: "GH", value: "v", home, io: tj.io, env: { [agentVar]: "1" }, json: true },
+      io,
+    );
+    expect(j.exitCode).toBe(0);
+    expect(errJson()).toContainEqual({
+      warning: "no-recovery-code",
+      reason: "agent-session",
+      variable: agentVar,
+      hint: "Run `yaw-mcp secrets recovery new` in a terminal to add one.",
+    });
+  });
+
+  it.each([
+    ["CLAUDECODE"],
+    ["AI_AGENT"],
+    ["CODEX_SANDBOX"],
+  ])("a marker that is present but EMPTY (%s) is not an agent session: the code is issued and shown", async (agentVar) => {
+    // `CLAUDECODE= yaw-mcp ...`, or a shell that exports the name with no
+    // value: set, but saying nothing. A human at this terminal gets a code.
+    const t = terminal([`${PASS}\r`, `${PASS}\r`, rightGroup, rightGroup]);
+    const r = await runSecrets({ action: "set", name: "GH", value: "v", home, io: t.io, env: { [agentVar]: "" } }, io);
+    expect(r.exitCode).toBe(0);
+    const [code] = codesOn(t.screen.text());
+    expect(await codeOpens(code)).toBe(true);
+    expect(recoveryStatus(await onDisk()).state).toBe("set");
+    expect(errText()).not.toContain("No recovery code was created");
+    expect(t.stdin.pending).toBe(0);
+    expectCodeOnlyOnScreen([code]);
+  });
+
+  it("several markers set: the one named is the FIRST in the documented order, whatever order the env lists them", async () => {
+    // Listed back to front, so neither "the first key of the env" nor "the
+    // last marker checked" gives the right answer.
+    const env = { AUGMENT_AGENT: "1", CODEX_SANDBOX: "1", AI_AGENT: "1" };
+    const t = terminal([`${PASS}\r`, `${PASS}\r`]);
+    const r = await runSecrets({ action: "set", name: "GH", value: "v", home, io: t.io, env }, io);
+    expect(r.exitCode).toBe(0);
+    expect(errText()).toContain("No recovery code was created (an AI agent session: AI_AGENT is set).");
+
+    // An EMPTY earlier marker does not win: the first one actually set does.
+    rmSync(vaultPath(home));
+    io.err.mockReset();
+    io.out.mockReset();
+    lock();
+    const tj = terminal([`${PASS}\r`, `${PASS}\r`], true);
+    const j = await runSecrets(
+      {
+        action: "set",
+        name: "GH",
+        value: "v",
+        home,
+        io: tj.io,
+        env: { OPENCODE: "1", CURSOR_AGENT: "1", CLAUDECODE: "", AI_AGENT: "" },
+        json: true,
+      },
+      io,
+    );
+    expect(j.exitCode).toBe(0);
+    expect(errJson()).toContainEqual({
+      warning: "no-recovery-code",
+      reason: "agent-session",
+      variable: "CURSOR_AGENT",
+      hint: "Run `yaw-mcp secrets recovery new` in a terminal to add one.",
+    });
   });
 
   it("off a terminal: no slot, one nudge line (a JSON warning under --json)", async () => {
@@ -1161,6 +1241,13 @@ describe("secrets recover", () => {
   it.each([
     ["CLAUDECODE"],
     ["AI_AGENT"],
+    ["CLAUDE_CODE"],
+    ["CURSOR_AGENT"],
+    ["CODEX_SANDBOX"],
+    ["CODEX_THREAD_ID"],
+    ["GEMINI_CLI"],
+    ["OPENCODE"],
+    ["AUGMENT_AGENT"],
   ])("in an agent session (%s) recover refuses (exit 2) before any prompt, so the vault keeps its code", async (agentVar) => {
     const code = await seedV3(true);
     const before = readFileSync(vaultPath(home), "utf8");
@@ -1334,6 +1421,13 @@ describe("secrets rotate and the recovery slot", () => {
   it.each([
     ["CLAUDECODE"],
     ["AI_AGENT"],
+    ["CLAUDE_CODE"],
+    ["CURSOR_AGENT"],
+    ["CODEX_SANDBOX"],
+    ["CODEX_THREAD_ID"],
+    ["GEMINI_CLI"],
+    ["OPENCODE"],
+    ["AUGMENT_AGENT"],
   ])("a vault WITH a code at a real terminal in an agent session (%s): exit 2, byte-identical, no code shown", async (agentVar) => {
     await seedV3(true);
     const before = readFileSync(vaultPath(home), "utf8");
@@ -1594,6 +1688,58 @@ describe("forgot the passphrase: reset and recover", () => {
     );
     expect(r.exitCode).toBe(0);
     expect(auditKinds()).toEqual(["vault-reset", "recovery-removed"]);
+  });
+
+  it("reset --force at a real terminal in an agent session: goes through, with no code and the nudge naming the variable", async () => {
+    await seedV3(true);
+    // --force passes the refusal; the terminal is real, so the new passphrase
+    // is typed -- and the code that a human would be shown here is not issued.
+    const t = terminal([`${NEW_PASS}\r`, `${NEW_PASS}\r`]);
+    const r = await runSecrets({ action: "reset", force: true, home, io: t.io, env: { CODEX_SANDBOX: "1" } }, io);
+    expect(r.exitCode).toBe(0);
+    expect(t.stdin.pending).toBe(0);
+    expect(codesOn(t.screen.text())).toEqual([]);
+    expect(t.screen.text()).not.toContain(ALT_ON);
+    expect(t.screen.text()).not.toContain("Type group");
+    expect(recoveryStatus(await onDisk()).state).toBe("none");
+    expect(Object.keys((await onDisk()).entries)).toEqual([]);
+    expect(await opensWith(NEW_PASS)).toBe(true);
+    expect(auditKinds()).toEqual(["vault-reset", "recovery-removed"]);
+    expect(errText()).toContain(
+      "yaw-mcp secrets: No recovery code was created (an AI agent session: CODEX_SANDBOX is set). Run `yaw-mcp secrets recovery new` in a terminal to add one.\n",
+    );
+    expect(asideFiles()).toHaveLength(1);
+  });
+
+  it("reset --force --json at a real terminal in an agent session: recovery none, and the warning carries the variable", async () => {
+    await seedV3(true);
+    const t = terminal([`${NEW_PASS}\r`, `${NEW_PASS}\r`], true);
+    const r = await runSecrets(
+      { action: "reset", force: true, home, io: t.io, env: { CODEX_SANDBOX: "1" }, json: true },
+      io,
+    );
+    expect(r.exitCode).toBe(0);
+    expect(codesOn(t.screen.text())).toEqual([]);
+    expect(recoveryStatus(await onDisk()).state).toBe("none");
+    expect(JSON.parse(outText())).toMatchObject({ ok: true, recovery: "none" });
+    expect(errJson()).toContainEqual({
+      warning: "no-recovery-code",
+      reason: "agent-session",
+      variable: "CODEX_SANDBOX",
+      hint: "Run `yaw-mcp secrets recovery new` in a terminal to add one.",
+    });
+  });
+
+  it("an EMPTY agent marker does not make reset refuse: the RESET prompt runs and the new vault gets its code", async () => {
+    await seedV3(false);
+    const t = terminal(["RESET\r", `${NEW_PASS}\r`, `${NEW_PASS}\r`, rightGroup, rightGroup]);
+    const r = await runSecrets({ action: "reset", home, io: t.io, env: { CLAUDECODE: "", AI_AGENT: "" } }, io);
+    expect(r.exitCode).toBe(0);
+    expect(errText()).not.toContain("AI agent session");
+    const [code] = codesOn(t.screen.text());
+    expect(await codeOpens(code)).toBe(true);
+    expect(await opensWith(NEW_PASS)).toBe(true);
+    expect(auditKinds()).toEqual(["vault-reset", "recovery-issued"]);
   });
 
   it("after a reset, the unlock the device remembered opens nothing -- not even put back by hand", async () => {

@@ -72,6 +72,7 @@ import {
   gitNodeCommand,
   gitSourceFromRaw,
   localBundlesPath,
+  ProjectRegrantError,
   probeProjectTrust,
   projectFileIsHonoured,
   readBundlesServersSync,
@@ -477,7 +478,11 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
     };
     // `onFail` replaces the default failure entry when the caller has a truer
     // one to push (the same-commit start-check failure below).
-    const writePin = async (patch: GitPinPatch, onFail?: (message: string) => void): Promise<boolean> => {
+    // `written` is true for the one failure that comes after the write.
+    const writePin = async (
+      patch: GitPinPatch,
+      onFail?: (message: string, written: boolean) => void,
+    ): Promise<boolean> => {
       try {
         const w = await updateGitPin(e.namespace, e.git.commit, patch, {
           home,
@@ -486,9 +491,17 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
         projectTrust = w.projectTrust ?? projectTrust;
         return true;
       } catch (x) {
-        // updateGitPin writes nothing when it throws.
-        if (onFail) onFail((x as Error).message);
-        else failed(`${(x as Error).message}\nThe pin did not move.`);
+        // updateGitPin writes nothing when it throws, with one exception:
+        // ProjectRegrantError, thrown after the splice landed when the
+        // re-grant of a trusted project file failed. Its message already says
+        // the file was written and is untrusted now, and names yaw-mcp trust.
+        const message = (x as Error).message;
+        const written = x instanceof ProjectRegrantError;
+        if (onFail) onFail(message, written);
+        else if (!written) failed(`${message}\nThe pin did not move.`);
+        else if (patch.commit !== undefined && patch.commit !== e.git.commit) {
+          failed(`${message}\nThe pin DID move, to ${sha7(patch.commit)}.`);
+        } else failed(message);
         return false;
       }
     };
@@ -690,7 +703,22 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
         };
         const patch = { ...(refChanged ? { ref: resolved.ref } : {}), ...tokenPatch };
         let writeError: string | null = null;
-        if (changed && !(await writePin(patch, (m) => (writeError = m)))) {
+        // Assigned inside the callback, which control-flow narrowing cannot see.
+        let wroteAnyway = false as boolean;
+        const noteFailure = (m: string, w: boolean): void => {
+          writeError = m;
+          wroteAnyway = w;
+        };
+        if (changed && !(await writePin(patch, noteFailure))) {
+          if (wroteAnyway) {
+            // The file holds the change, so `report`, as on the written path;
+            // writeError says it was written and is untrusted now.
+            report1(
+              report,
+              `${head}${writeError}\nThe commit did not move, so "${e.namespace}" still does not start. Fix the cause${back}.`,
+            );
+            continue;
+          }
           report1(
             base,
             `${head}The ${refChanged && tokenChanged ? "ref and token changes" : refChanged ? "ref change" : "token change"} could NOT be written to bundles.json: ${writeError}\nNothing was changed, and "${e.namespace}" still does not start. Fix the cause${back}.`,

@@ -32,6 +32,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { withoutControls } from "./ascii.js";
 import { scriptConsentConfirm } from "./git-consent-prompt.js";
 import {
   buildPinnedGitEntries,
@@ -261,8 +262,11 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
     return { exitCode: 1 };
   }
   if (probe.status === "unreadable") {
+    // probe.error is Node's errno message, which embeds the path a second
+    // time -- raw. Escaping only the path we print ourselves would still hand
+    // a hostile directory name's control bytes to the terminal.
     printErr(
-      `yaw-mcp trust: cannot read ${displaySafe(probe.path ?? "")} (${probe.error}). Fix the permissions, then re-run.`,
+      `yaw-mcp trust: cannot read ${displaySafe(probe.path ?? "")} (${displaySafe(probe.error ?? "")}). Fix the permissions, then re-run.`,
     );
     return { exitCode: 1 };
   }
@@ -415,7 +419,7 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
     confirmBytes = await readFile(path);
   } catch (e) {
     printErr(
-      `yaw-mcp trust: ${displaySafe(path)} could not be re-read before approving (${(e as Error).message}). Nothing approved.`,
+      `yaw-mcp trust: ${displaySafe(path)} could not be re-read before approving (${displaySafe((e as Error).message)}). Nothing approved.`,
     );
     return { exitCode: 1 };
   }
@@ -574,14 +578,14 @@ function printStoreRefusal(
   e: { storePath: string; reason: string; code: string | null; kind: "io" | "schema" },
 ): void {
   if (e.kind === "schema") {
-    printErr(`yaw-mcp trust: ${displaySafe(e.reason)}.`);
+    printErr(`yaw-mcp trust: ${displaySentence(e.reason)}.`);
     printErr(
       "Nothing was approved and the store was NOT touched: your existing approvals are still in that file, in a format this build would have to guess at. Upgrade with `npm i -g @yawlabs/mcp@latest`, then re-run `yaw-mcp trust`.",
     );
     return;
   }
   printErr(
-    `yaw-mcp trust: cannot read the trust store at ${displaySafe(e.storePath)}${e.code ? ` (${e.code})` : ""} -- ${e.reason}.`,
+    `yaw-mcp trust: cannot read the trust store at ${displaySafe(e.storePath)}${e.code ? ` (${e.code})` : ""} -- ${displaySentence(e.reason)}.`,
   );
   printErr(
     "Nothing was approved and the store was NOT touched: your existing approvals are still in that file. Fix its permissions (or close whatever is holding it open), then re-run `yaw-mcp trust`.",
@@ -659,6 +663,21 @@ function quoteVisible(s: string): string {
  */
 export function displaySafe(s: string): string {
   return DISPLAY_CONTROL_RE.test(s) ? quoteVisible(s) : s;
+}
+
+/**
+ * A whole SENTENCE about the trust store -- the store path plus the reason it
+ * is unusable -- with controls replaced in place instead of quoted. V8's
+ * JSON.parse message quotes a snippet of the file, raw newlines included, so
+ * displaySafe would quote the entire line for an ordinary hand-broken store
+ * and double every backslash of the Windows path the user is being told to
+ * fix. Newline, CR and tab become a space, every other member of
+ * DISPLAY_CONTROL_SOURCE becomes "?". The second replace is for U+2028 and
+ * U+2029, which are in that class but are not format characters, so
+ * withoutControls keeps them.
+ */
+function displaySentence(s: string): string {
+  return withoutControls(s).replace(DISPLAY_CONTROL_RE_G, "?");
 }
 
 /**
@@ -920,7 +939,7 @@ async function runTrustList(opts: TrustCommandOptions): Promise<TrustCommandResu
         `${JSON.stringify({ storePath: trustStorePath(home), malformed: true, bypassed, error: msg, trusted: [] })}\n`,
       );
     } else {
-      err(`yaw-mcp trust: ${msg}\n`);
+      err(`yaw-mcp trust: ${displaySentence(msg)}\n`);
     }
     // Exit 1 under --json too. The JSON document still carries the failure
     // in `malformed` / `error` (stdout stays parseable), but the command did
@@ -1110,7 +1129,7 @@ async function runTrustRevoke(opts: TrustCommandOptions): Promise<TrustCommandRe
           : "fix or delete it";
     const msg = `trust store unusable: ${res.malformedReason ?? "unknown"} -- nothing was revoked; ${fix}, then re-run`;
     if (opts.json) out(`${JSON.stringify({ ok: false, path: target, removed: false, error: msg })}\n`);
-    else printErr(`yaw-mcp trust --revoke: ${msg}`);
+    else printErr(`yaw-mcp trust --revoke: ${displaySentence(msg)}`);
     return { exitCode: 1 };
   }
   if (opts.json) {

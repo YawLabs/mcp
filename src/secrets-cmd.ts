@@ -9,8 +9,9 @@
 // Recovery codes: a vault created at a terminal carries a recovery slot, and
 // its code is shown ONCE, on the prompt stream only (never io.out, io.err, a
 // --json envelope, a log or the audit log), then confirmed by typing two of
-// its groups back -- see issueRecoveryCode. An AI agent session (CLAUDECODE or
-// AI_AGENT in the INJECTED env, opts.env) never sees one: the vault is
+// its groups back -- see issueRecoveryCode. An AI agent session (CLAUDECODE,
+// AI_AGENT or another AGENT_SESSION_VARS marker in the INJECTED env, opts.env)
+// never sees one: the vault is
 // created without a slot and the user is nudged to add one at a terminal.
 //
 // Passphrase resolution (highest precedence first -- resolvePassphrase):
@@ -169,7 +170,8 @@ Actions:
                           new recovery code at a terminal. Asks you to type
                           RESET first, and refuses without --force when
                           there is no TTY to ask on or an AI agent is
-                          driving (CLAUDECODE or AI_AGENT set). Refuses when the
+                          driving (CLAUDECODE, AI_AGENT or another known
+                          agent marker set). Refuses when the
                           passphrase it is given already opens the vault:
                           that is \`rotate\`, not a reset.
   recover [--file <path>] Get back into a vault whose passphrase is
@@ -302,9 +304,13 @@ Recovery code:
   from the passphrase: it opens the vault on its own. It is shown only on the
   terminal you are typing at (the prompt stream) -- never in a redirected or
   captured stdout, a --json envelope, a log or the audit log -- and never shown
-  in an AI agent session (CLAUDECODE or AI_AGENT set): there, and off a
-  terminal, the vault is created without one and \`recovery new\` adds one
-  later. Everything is local -- no server, email or account is involved.
+  in an AI agent session (CLAUDECODE, AI_AGENT or another known agent marker
+  set): there, and off a terminal, the vault is created without one and
+  \`recovery new\` adds one later. The markers, any one of them set to a
+  non-empty value: CLAUDECODE, AI_AGENT, CLAUDE_CODE, CURSOR_AGENT,
+  CODEX_SANDBOX, CODEX_THREAD_ID, GEMINI_CLI, OPENCODE, AUGMENT_AGENT. An
+  agent harness that sets none of its own should export AI_AGENT. Everything
+  is local -- no server, email or account is involved.
 
 Forgot the passphrase?
   With the recovery code: \`yaw-mcp secrets recover\` keeps every entry and
@@ -357,8 +363,9 @@ export interface SecretsCommandOptions {
   /** For `recover`: --file, the vault copy to recover (default: the vault
    *  path itself). */
   file?: string;
-  /** The environment the AI-agent check reads (CLAUDECODE / AI_AGENT): a
-   *  recovery code is never shown when either is set. Injectable because
+  /** The environment the AI-agent check reads (AGENT_SESSION_VARS:
+   *  CLAUDECODE, AI_AGENT and the other known markers): a recovery code is
+   *  never shown when any of them is set. Injectable because
    *  this repo's own test runs execute under CLAUDECODE; defaults to
    *  process.env. Only that check reads it. */
   env?: NodeJS.ProcessEnv;
@@ -1569,13 +1576,31 @@ function vaultUpgradedNotice(io: SecretsIo, from: number, path: string, json: bo
 // lines that stand in for it when it cannot be shown.
 // ---------------------------------------------------------------------------
 
-/** Set when an AI agent drives this process: CLAUDECODE (Claude Code) or
- *  AI_AGENT. Read from the INJECTED env (opts.env) -- never process.env
+/** The variables that mark an AI agent's shell. AI_AGENT is the CONTRACT: a
+ *  harness with no marker of its own sets it. The rest are the per-tool
+ *  markers agents are known to export into the commands they run -- the
+ *  plain-variable entries of std-env's agent table (4.1.0), minus REPL_ID and
+ *  GOOSE_PROVIDER, which a human's own shell carries too. Best effort by
+ *  nature: an agent that sets none of these is not recognised. */
+const AGENT_SESSION_VARS = [
+  "CLAUDECODE",
+  "AI_AGENT",
+  "CLAUDE_CODE",
+  "CURSOR_AGENT",
+  "CODEX_SANDBOX",
+  "CODEX_THREAD_ID",
+  "GEMINI_CLI",
+  "OPENCODE",
+  "AUGMENT_AGENT",
+] as const;
+
+/** Set when an AI agent drives this process: the first AGENT_SESSION_VARS
+ *  name that is set. Read from the INJECTED env (opts.env) -- never process.env
  *  directly -- so tests running under CLAUDECODE can still drive the display
  *  path. Returns the variable's name, or null. */
 function agentSessionVar(opts: SecretsCommandOptions): string | null {
   const env = opts.env ?? process.env;
-  for (const name of ["CLAUDECODE", "AI_AGENT"]) {
+  for (const name of AGENT_SESSION_VARS) {
     if ((env[name] ?? "") !== "") return name;
   }
   return null;
@@ -1585,7 +1610,7 @@ function agentSessionVar(opts: SecretsCommandOptions): string | null {
  *  "interactive" is the usual both-ends-a-TTY test AND no agent session. */
 function recoveryDisplayBlocker(
   opts: SecretsCommandOptions,
-): { reason: "agent-session" | "no-terminal"; detail: string } | null {
+): { reason: "agent-session" | "no-terminal"; detail: string; variable?: string } | null {
   // The terminal first: off one there is nowhere to show a code whoever is
   // driving, and the reason then reads the same in and out of an agent.
   if (!isInteractiveTTY(opts)) return { reason: "no-terminal", detail: nonTTYEnds(opts) };
@@ -1594,22 +1619,38 @@ function recoveryDisplayBlocker(
     return {
       reason: "agent-session",
       detail: `an AI agent session (${agent} is set) never displays a recovery code`,
+      variable: agent,
     };
   }
   return null;
 }
 
 /** The nudge for a vault written without a recovery code because none could
- *  be shown (not for --no-recovery, which asked for exactly that). */
+ *  be shown (not for --no-recovery, which asked for exactly that). An agent
+ *  session names the variable that marked it, as the refusals do: `variable`
+ *  under --json, present for "agent-session" only. */
 function noRecoveryCodeNudge(
   io: SecretsIo,
   json: boolean | undefined,
-  blocker: { reason: "agent-session" | "no-terminal" },
+  blocker: { reason: "agent-session" | "no-terminal"; variable?: string },
 ): void {
-  const why = blocker.reason === "agent-session" ? "an AI agent session" : "no terminal";
+  const agent = blocker.reason === "agent-session" ? blocker.variable : undefined;
+  const why =
+    blocker.reason !== "agent-session"
+      ? "no terminal"
+      : agent === undefined
+        ? "an AI agent session"
+        : `an AI agent session: ${agent} is set`;
   const hint = "Run `yaw-mcp secrets recovery new` in a terminal to add one.";
   if (json) {
-    io.err(`${JSON.stringify({ warning: "no-recovery-code", reason: blocker.reason, hint })}\n`);
+    io.err(
+      `${JSON.stringify({
+        warning: "no-recovery-code",
+        reason: blocker.reason,
+        ...(agent === undefined ? {} : { variable: agent }),
+        hint,
+      })}\n`,
+    );
     return;
   }
   io.err(`yaw-mcp secrets: No recovery code was created (${why}). ${hint}\n`);

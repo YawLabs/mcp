@@ -167,7 +167,14 @@ export const CATALOG_STALE_AFTER_DAYS = 90;
  *  nothing anywhere able to say the source went stale. A missing, non-string
  *  or unparsable stamp stays silent (the field is optional), as does a
  *  future-dated one (clock skew is not staleness). Warns on stderr so the
- *  note never contaminates machine-read stdout, and never throws. */
+ *  note never contaminates machine-read stdout, and never throws.
+ *
+ *  The date printed is formatted from the PARSED instant, never sliced out
+ *  of the stamp: the stamp is remote text, and Date.parse accepts strings
+ *  that are not plain dates (V8 skips a parenthesised comment, so
+ *  `(<ESC>[2J) Jan 1 2020` parses), which let the catalog host write a
+ *  terminal escape to stderr. toISOString cannot throw here -- a non-NaN
+ *  Date.parse result is always a valid time value. */
 function warnIfCatalogStale(body: unknown, opts: CatalogFetchDeps): void {
   const stamp = (body as { generated_at?: unknown } | null)?.generated_at;
   if (typeof stamp !== "string") return;
@@ -178,7 +185,7 @@ function warnIfCatalogStale(body: unknown, opts: CatalogFetchDeps): void {
   const writeErr = createStreamWriter(process.stderr);
   const warn = opts.warn ?? ((line: string) => writeErr(`${line}\n`));
   warn(
-    `yaw-mcp: note: the Yaw MCP catalog was generated ${stamp.slice(0, 10)} (${ageDays} days ago); its entries may be out of date.`,
+    `yaw-mcp: note: the Yaw MCP catalog was generated ${new Date(generated).toISOString().slice(0, 10)} (${ageDays} days ago); its entries may be out of date.`,
   );
 }
 
