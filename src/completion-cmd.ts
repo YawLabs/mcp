@@ -281,7 +281,11 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     flags: ["--json", "--help"],
   },
   // Maintenance.
-  { name: "upgrade", description: "Upgrade @yawlabs/mcp to the latest version", flags: ["--run", "--json", "--help"] },
+  {
+    name: "upgrade",
+    description: "Upgrade @yawlabs/mcp to the latest version",
+    flags: ["--run", "--latest", "--json", "--help"],
+  },
   // Flags mirror parseUpdateArgs in src/update-cmd.ts and parseShareArgs in
   // src/share-cmd.ts.
   {
