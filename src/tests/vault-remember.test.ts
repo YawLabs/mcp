@@ -110,10 +110,10 @@ async function freshProcess(): Promise<typeof import("../vault-remember.js")> {
 }
 
 describe("rememberDays", () => {
-  it("defaults to 30 and reads a whole number of days, capped at a year", () => {
+  it("defaults to 7 and reads a whole number of days, capped at a year", () => {
     expect(rememberDays({})).toBe(DEFAULT_REMEMBER_DAYS);
-    expect(DEFAULT_REMEMBER_DAYS).toBe(30);
-    expect(rememberDays({ YAW_MCP_VAULT_REMEMBER_DAYS: "7" })).toBe(7);
+    expect(DEFAULT_REMEMBER_DAYS).toBe(7);
+    expect(rememberDays({ YAW_MCP_VAULT_REMEMBER_DAYS: "14" })).toBe(14);
     expect(rememberDays({ YAW_MCP_VAULT_REMEMBER_DAYS: "0" })).toBe(0);
     expect(rememberDays({ YAW_MCP_VAULT_REMEMBER_DAYS: " 0 " })).toBe(0);
     expect(rememberDays({ YAW_MCP_VAULT_REMEMBER_DAYS: "00000" })).toBe(0);
@@ -145,8 +145,8 @@ describe("rememberDays", () => {
     });
     try {
       const b = await freshProcess();
-      expect(b.rememberDays({ YAW_MCP_VAULT_REMEMBER_DAYS: "7" })).toBe(7);
-      expect(b.rememberDays({})).toBe(30);
+      expect(b.rememberDays({ YAW_MCP_VAULT_REMEMBER_DAYS: "14" })).toBe(14);
+      expect(b.rememberDays({})).toBe(7);
       expect(written).toHaveLength(0);
       expect(b.rememberDays({ YAW_MCP_VAULT_REMEMBER_DAYS: "sekrit-typo" })).toBe(0);
       expect(b.rememberDays({ YAW_MCP_VAULT_REMEMBER_DAYS: "off" })).toBe(0);
@@ -161,7 +161,7 @@ describe("rememberDays", () => {
   });
 
   it("rememberedUnlockDays is 0 when the host has no store or the feature is off", () => {
-    expect(rememberedUnlockDays({ sealer, env: {} })).toBe(30);
+    expect(rememberedUnlockDays({ sealer, env: {} })).toBe(7);
     expect(rememberedUnlockDays({ sealer: null, env: {} })).toBe(0);
     expect(rememberedUnlockDays({ sealer, env: { YAW_MCP_VAULT_REMEMBER_DAYS: "0" } })).toBe(0);
   });
@@ -264,9 +264,9 @@ describe("remembered unlock", () => {
     await rememberVaultUnlock(vaultFile, vault, key, { ...opts, now: () => t0 });
 
     const b = await freshProcess();
-    expect(await b.recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 29 * DAY_MS })).not.toBeNull();
+    expect(await b.recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 6 * DAY_MS })).not.toBeNull();
     b.clearRememberedUnlockCache();
-    expect(await b.recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 31 * DAY_MS })).toBeNull();
+    expect(await b.recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 8 * DAY_MS })).toBeNull();
     expect(existsSync(vaultUnlockPath(vaultFile))).toBe(false);
   });
 
@@ -277,11 +277,11 @@ describe("remembered unlock", () => {
     await rememberVaultUnlock(vaultFile, vault, key, { ...opts, now: () => t0 });
     const path = vaultUnlockPath(vaultFile);
     const record = JSON.parse(readFileSync(path, "utf8"));
-    record.expires = new Date(t0 + 400 * DAY_MS).toISOString();
+    record.expires = new Date(t0 + 12 * DAY_MS).toISOString();
     writeFileSync(path, JSON.stringify(record));
 
-    expect(await recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 29 * DAY_MS })).not.toBeNull();
-    expect(await recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 31 * DAY_MS })).toBeNull();
+    expect(await recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 6 * DAY_MS })).not.toBeNull();
+    expect(await recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 8 * DAY_MS })).toBeNull();
     expect(existsSync(path)).toBe(false);
     // Answered from the cache both times: the store was never asked.
     expect(sealer.unseals).toBe(0);
@@ -293,12 +293,48 @@ describe("remembered unlock", () => {
     await rememberVaultUnlock(vaultFile, vault, key, { ...opts, now: () => t0 });
     const path = vaultUnlockPath(vaultFile);
     const record = JSON.parse(readFileSync(path, "utf8"));
-    record.expires = new Date(t0 + 400 * DAY_MS).toISOString();
+    record.expires = new Date(t0 + 12 * DAY_MS).toISOString();
     writeFileSync(path, JSON.stringify(record));
 
     const b = await freshProcess();
-    expect(await b.recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 31 * DAY_MS })).toBeNull();
+    expect(await b.recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 8 * DAY_MS })).toBeNull();
     expect(existsSync(path)).toBe(false);
+  });
+
+  it("a shorter window retires a record remembered under a longer one, instead of honouring its old expiry", async () => {
+    // A 1.2.x record was sealed for 30 days. Once the window is 7 (the new
+    // default) it promises more time than the policy grants, so its next use
+    // discards it and the passphrase is asked once -- it does not stay valid
+    // for the rest of its 30 days.
+    const { vault, key } = await seed();
+    const t0 = Date.UTC(2026, 0, 1);
+    const thirty = { ...opts, env: { YAW_MCP_VAULT_REMEMBER_DAYS: "30" } };
+    await rememberVaultUnlock(vaultFile, vault, key, { ...thirty, now: () => t0 });
+    const path = vaultUnlockPath(vaultFile);
+
+    // Still honoured while the window it was made under is in force.
+    const b = await freshProcess();
+    expect(await b.recallVaultUnlock(vaultFile, vault, { ...thirty, now: () => t0 + DAY_MS })).not.toBeNull();
+    expect(await b.rememberedUnlockLooksUsable(vaultFile, vault, { ...opts, now: () => t0 + DAY_MS })).toBe(false);
+
+    // Under the 7-day default, a day later: refused, removed, store not asked again.
+    const c = await freshProcess();
+    const unsealsBefore = sealer.unseals;
+    expect(await c.recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + DAY_MS })).toBeNull();
+    expect(existsSync(path)).toBe(false);
+    expect(sealer.unseals).toBe(unsealsBefore);
+  });
+
+  it("a record inside the current window is still honoured right up to its own expiry", async () => {
+    // The window check must not cut a record SHORT: one made under the current
+    // window keeps every day it was given.
+    const { vault, key } = await seed();
+    const t0 = Date.UTC(2026, 0, 1);
+    await rememberVaultUnlock(vaultFile, vault, key, { ...opts, now: () => t0 });
+    const b = await freshProcess();
+    expect(await b.recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 1 })).not.toBeNull();
+    b.clearRememberedUnlockCache();
+    expect(await b.recallVaultUnlock(vaultFile, vault, { ...opts, now: () => t0 + 7 * DAY_MS - 1 })).not.toBeNull();
   });
 
   it("a corrupt record falls back to asking (null) instead of throwing, and is removed", async () => {
@@ -501,8 +537,8 @@ describe("rememberedUnlockLooksUsable (the read-only check status and doctor mak
     await rememberVaultUnlock(vaultFile, vault, key, { ...opts, now: () => t0 });
     const path = vaultUnlockPath(vaultFile);
     const before = readFileSync(path, "utf8");
-    expect(await rememberedUnlockLooksUsable(vaultFile, vault, { ...opts, now: () => t0 + 29 * DAY_MS })).toBe(true);
-    expect(await rememberedUnlockLooksUsable(vaultFile, vault, { ...opts, now: () => t0 + 31 * DAY_MS })).toBe(false);
+    expect(await rememberedUnlockLooksUsable(vaultFile, vault, { ...opts, now: () => t0 + 6 * DAY_MS })).toBe(true);
+    expect(await rememberedUnlockLooksUsable(vaultFile, vault, { ...opts, now: () => t0 + 8 * DAY_MS })).toBe(false);
     const rekeyed = (await rekeyVault(vault, key, "a new passphrase", { recovery: false })).vault;
     expect(await rememberedUnlockLooksUsable(vaultFile, rekeyed, { ...opts, now: () => t0 })).toBe(false);
     // recallVaultUnlock deletes a record in either state; this must not.
@@ -551,7 +587,7 @@ describe("secrets unlock / lock (CLI)", () => {
   it("unlock remembers the unlock for a later process; lock forgets it", async () => {
     const r = await runSecrets({ action: "unlock", passphrase: PASS, home, rememberOptions: opts }, io);
     expect(r.exitCode).toBe(0);
-    expect(outText()).toMatch(/Vault unlocked\. This device remembers it for 30 days/);
+    expect(outText()).toMatch(/Vault unlocked\. This device remembers it for 7 days/);
     expect(outText()).toMatch(/yaw-mcp secrets lock/);
 
     const b = await freshProcess();
@@ -578,7 +614,7 @@ describe("secrets unlock / lock (CLI)", () => {
   it("unlock --json reports the window", async () => {
     const r = await runSecrets({ action: "unlock", passphrase: PASS, home, json: true, rememberOptions: opts }, io);
     expect(r.exitCode).toBe(0);
-    expect(JSON.parse(outText())).toEqual({ ok: true, unlocked: true, remembered_days: 30 });
+    expect(JSON.parse(outText())).toEqual({ ok: true, unlocked: true, remembered_days: 7 });
   });
 
   it("a wrong passphrase remembers nothing", async () => {

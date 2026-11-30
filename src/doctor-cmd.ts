@@ -2026,7 +2026,7 @@ export const DOCTOR_ENV_VARS: ReadonlyArray<{ name: string; defaultHint: string 
   { name: "YAW_MCP_REWARD_GRADER", defaultHint: "off" },
   { name: "YAW_MCP_FOUNDRY", defaultHint: "harvest off" },
   { name: "YAW_MCP_INSTALL_NUDGE", defaultHint: "nudge off" },
-  { name: "YAW_MCP_VAULT_REMEMBER_DAYS", defaultHint: "default 30; 0 = off" },
+  { name: "YAW_MCP_VAULT_REMEMBER_DAYS", defaultHint: "default 7; 0 = off" },
   // Listed even though it changes nothing for a client-spawned server: it is
   // read at runtime by the dispatcher, and a stale `YAW_MCP_STDIO=1` in a
   // shell profile is exactly the invisible state this section exists to make
