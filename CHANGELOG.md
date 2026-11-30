@@ -4,6 +4,8 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+## 1.2.0
+
 **Added -- a vault unlock is remembered on the device, so a new session no longer asks for the passphrase**
 
 Every MCP client session starts its own yaw-mcp process, and the vault passphrase was held in that process's memory only, so each session -- each pane -- asked again unless the passphrase sat in plaintext in the client config. A passphrase that unlocks the vault, typed into the in-session page or at the new `yaw-mcp secrets unlock`, is now remembered for 30 days (not sliding): the vault KEY, never the passphrase, is sealed by the OS user's protected store (Windows DPAPI, macOS Keychain, Linux Secret Service through `secret-tool` when a D-Bus session exists) and kept beside the vault in `~/.yaw-mcp/vault-unlock.json`. The record is bound to the vault's key slot and re-verified against the vault on every use, so a rotated, recovered or reset vault -- or a record copied from another vault or OS account -- opens nothing; a corrupt, expired or foreign record is treated as "nothing remembered" and the normal prompt appears. A host with no usable store remembers nothing; there is no plaintext fallback. A passphrase supplied through `YAW_MCP_VAULT_PASSPHRASE` is never remembered, by the server or by `secrets unlock`.
