@@ -36,7 +36,7 @@
 // not typing the passphrase per session; YAW_MCP_VAULT_REMEMBER_DAYS=0 turns
 // it off, and `yaw-mcp secrets lock` forgets a remembered unlock.
 //
-// WHEN it ends: after REMEMBER days (default 30, fixed at the time of the
+// WHEN it ends: after REMEMBER days (default 7, fixed at the time of the
 // unlock, not sliding), on `yaw-mcp secrets lock`, or on any re-key.
 //
 // Every failure here is soft: a missing, corrupt, expired, foreign or
@@ -56,10 +56,25 @@ import { unlockWithKey, type VaultFile, vaultKeyId } from "./secrets-vault.js";
 
 export const VAULT_UNLOCK_FILENAME = "vault-unlock.json";
 const RECORD_VERSION = 1;
-export const DEFAULT_REMEMBER_DAYS = 30;
+export const DEFAULT_REMEMBER_DAYS = 7;
 /** Upper bound on YAW_MCP_VAULT_REMEMBER_DAYS: a year. */
 export const MAX_REMEMBER_DAYS = 365;
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** Clock-skew allowance for {@link withinWindow}. A clock set back further than
+ *  this costs one passphrase prompt, never an unlock that outlives the window. */
+const WINDOW_SKEW_MS = 5 * 60 * 1000;
+
+/**
+ * Is a remembered unlock that ends at `expires` still allowed at `now`? Two
+ * checks: it has not expired, AND it does not promise more time than the
+ * CURRENT window (`days`) would grant from now. The second makes a shorter
+ * window take effect at once -- lowering YAW_MCP_VAULT_REMEMBER_DAYS, or the
+ * default moving from 30 to 7 days, retires a longer record on its
+ * next use (one prompt) instead of leaving it valid until its old expiry.
+ */
+function withinWindow(expires: number, now: number, days: number): boolean {
+  return expires > now && expires - now <= days * DAY_MS + WINDOW_SKEW_MS;
+}
 /** Domain separator bound into every sealed blob (DPAPI's optional entropy,
  *  the GCM AAD elsewhere), with the record's `ref` appended. */
 const SEAL_CONTEXT = "yaw-mcp:vault-unlock:v1:";
@@ -401,6 +416,7 @@ async function unsealRecord(
   record: UnlockRecord,
   sealer: KeySealer,
   now: number,
+  days: number,
 ): Promise<{ key: Buffer; expires: number } | "invalid" | null> {
   let plaintext: string;
   try {
@@ -427,7 +443,7 @@ async function unsealRecord(
   if (p.v !== RECORD_VERSION || p.key_id !== record.key_id || typeof p.key !== "string") return "invalid";
   if (typeof p.expires !== "string") return "invalid";
   const expires = Date.parse(p.expires);
-  if (!(expires > now)) return "invalid";
+  if (!withinWindow(expires, now, days)) return "invalid";
   const key = Buffer.from(p.key, "base64");
   if (key.length !== KEY_LEN) return "invalid";
   return { key, expires };
@@ -445,7 +461,8 @@ export async function recallVaultUnlock(
   opts?: RememberOptions,
 ): Promise<Buffer | null> {
   try {
-    if (rememberDays(opts?.env) === 0) return null;
+    const days = rememberDays(opts?.env);
+    if (days === 0) return null;
     const path = vaultUnlockPath(vaultFilePath);
     const { record, exists } = await readRecord(path);
     if (!record) {
@@ -456,7 +473,11 @@ export async function recallVaultUnlock(
     if (!sealer || sealer.backend !== record.backend) return null;
     const now = (opts?.now ?? Date.now)();
     const keyId = vaultKeyId(vault);
-    if (keyId === null || keyIdDigest(keyId) !== record.key_id || !(Date.parse(record.expires) > now)) {
+    if (
+      keyId === null ||
+      keyIdDigest(keyId) !== record.key_id ||
+      !withinWindow(Date.parse(record.expires), now, days)
+    ) {
       await forgetVaultUnlock(vaultFilePath, opts);
       return null;
     }
@@ -465,14 +486,14 @@ export async function recallVaultUnlock(
     if (unsealed && unsealed.blob === record.blob) {
       // The record's own `expires` (checked above) is editable; the sealed
       // one is what ends a remembered unlock, for a cached key as well.
-      if (!(unsealed.expires > now)) {
+      if (!withinWindow(unsealed.expires, now, days)) {
         await forgetVaultUnlock(vaultFilePath, opts);
         return null;
       }
       key = unsealed.key;
     } else {
       if (!inflight || inflight.blob !== record.blob) {
-        const promise = unsealRecord(record, sealer, now).then((result) => {
+        const promise = unsealRecord(record, sealer, now, days).then((result) => {
           if (inflight?.promise === promise) inflight = null;
           if (result === "invalid") return null;
           if (result === null) {
@@ -530,7 +551,8 @@ export async function rememberedUnlockLooksUsable(
   opts?: RememberOptions,
 ): Promise<boolean> {
   try {
-    if (rememberDays(opts?.env) === 0) return false;
+    const days = rememberDays(opts?.env);
+    if (days === 0) return false;
     const { record } = await readRecord(vaultUnlockPath(vaultFilePath));
     if (!record) return false;
     // resolveSealer builds closures only; nothing runs until seal/unseal.
@@ -538,7 +560,7 @@ export async function rememberedUnlockLooksUsable(
     if (!sealer || sealer.backend !== record.backend) return false;
     const keyId = vaultKeyId(vault);
     if (keyId === null || keyIdDigest(keyId) !== record.key_id) return false;
-    return Date.parse(record.expires) > (opts?.now ?? Date.now)();
+    return withinWindow(Date.parse(record.expires), (opts?.now ?? Date.now)(), days);
   } catch {
     return false;
   }

@@ -644,7 +644,7 @@ if (subcommand === "compliance") {
     YAW_MCP_VAULT_REMEMBER_DAYS   How many days this device remembers a vault
                                unlock (the vault KEY, sealed by your OS
                                account's credential store), so later sessions
-                               do not ask for the passphrase. Default 30; a
+                               do not ask for the passphrase. Default 7; a
                                whole number 0-365, more is capped at 365.
                                \`0\` turns it off, and so does an invalid value
                                (anything that is not a whole number), with a

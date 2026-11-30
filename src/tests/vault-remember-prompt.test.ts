@@ -152,24 +152,24 @@ describe("vault passphrase prompt: what it says about remembering", () => {
     return { why: priv.server.elicitInput.mock.calls[0][0].message as string, intro: opened[0].intro };
   }
 
-  it("default (variable unset) on a host with a store: says it will TRY to remember, for 30 days", async () => {
+  it("default (variable unset) on a host with a store: says it will TRY to remember, for 7 days", async () => {
     vi.stubEnv("YAW_MCP_VAULT_REMEMBER_DAYS", undefined);
     const page = await promptOnce();
     expect(page.why).toContain(
-      "Once unlocked, this device will try to remember it for 30 days, so later sessions need not ask again.",
+      "Once unlocked, this device will try to remember it for 7 days, so later sessions need not ask again.",
     );
     expect(page.why).not.toContain(ENV_HINT);
-    expect(page.intro).toContain("this device will try to remember the unlock for 30 days");
+    expect(page.intro).toContain("this device will try to remember the unlock for 7 days");
     expect(page.intro).toContain("`yaw-mcp secrets lock` forgets it.");
     // An attempt, never a promise: the store is not asked until afterwards.
     expect(`${page.why} ${page.intro}`).not.toMatch(/device remembers/);
   });
 
   it("names the number of days the variable sets", async () => {
-    vi.stubEnv("YAW_MCP_VAULT_REMEMBER_DAYS", "7");
+    vi.stubEnv("YAW_MCP_VAULT_REMEMBER_DAYS", "14");
     const page = await promptOnce();
-    expect(page.why).toContain("will try to remember it for 7 days");
-    expect(page.intro).toContain("will try to remember the unlock for 7 days");
+    expect(page.why).toContain("will try to remember it for 14 days");
+    expect(page.intro).toContain("will try to remember the unlock for 14 days");
   });
 
   it("a host with NO store is promised nothing, even with the feature on", async () => {
@@ -193,6 +193,6 @@ describe("vault passphrase prompt: what it says about remembering", () => {
   it("the wrong-passphrase prompt carries the same remembering sentence on its page", async () => {
     vi.stubEnv("YAW_MCP_VAULT_REMEMBER_DAYS", undefined);
     const page = await promptOnce("invalid");
-    expect(page.intro).toContain("this device will try to remember the unlock for 30 days");
+    expect(page.intro).toContain("this device will try to remember the unlock for 7 days");
   });
 });

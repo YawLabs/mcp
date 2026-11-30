@@ -282,7 +282,7 @@ Passphrase:
 Remembered unlock:
   A passphrase that unlocks the vault -- typed at the in-session prompt your
   MCP client shows, or at \`yaw-mcp secrets unlock\` -- is remembered by this
-  device for 30 days, so each new session does not ask again. A passphrase
+  device for 7 days, so each new session does not ask again. A passphrase
   taken from YAW_MCP_VAULT_PASSPHRASE is never remembered. What is kept
   is the vault's KEY, never the passphrase, in ~/.yaw-mcp/vault-unlock.json,
   sealed by your OS user account's protected store (Windows DPAPI, the macOS
