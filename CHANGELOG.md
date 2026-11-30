@@ -4,6 +4,8 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+## 1.2.1
+
 **Changed -- on a Yaw Terminal machine, the global yaw-mcp follows the version Yaw bundles, not npm's latest**
 
 A Yaw Terminal machine carries two copies of this package: the one inside the app, which moves only when Yaw updates, and the global `yaw-mcp` CLI. They drifted, because the global copy moved on its own -- `upgrade --run` and the background self-upgrade both installed `@latest` -- while the bundled one waited for the next Yaw release. The bundled version is now the single source of truth. Yaw Terminal records the copy it ships in `bundled-pin.json` in yaw-mcp's cache directory (`cacheDir()`), and a global install (npm, pnpm or bun) reads it:
