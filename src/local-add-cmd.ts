@@ -1439,9 +1439,9 @@ function gitEnvBindingLines(env: Record<string, string> | undefined): string[] {
 /** The runSecrets options of `add --git`'s offer to store a secret the repo
  *  needs. A vault this store creates gets a recovery code unless
  *  --no-recovery -- the flag runSecrets's exhausted-confirm abort names, so
- *  this command accepts it -- and the agent check (no code shown under
- *  CLAUDECODE / AI_AGENT) reads the env this add runs under, not
- *  process.env. Exported for tests. */
+ *  this command accepts it -- and the agent check (no code shown under any
+ *  AGENT_SESSION_VARS marker, secrets-cmd.ts) reads the env this add runs
+ *  under, not process.env. Exported for tests. */
 export function gitAddSecretOptions(
   opts: Pick<AddCommandOptions, "noRecovery" | "io">,
   name: string,
@@ -1741,7 +1741,9 @@ async function runAddGit(opts: AddCommandOptions, spec: GitSpec): Promise<AddCom
       for (const w of e.warnings) printErr(`warning: ${w}`);
       return refuse(formatBundleCollision(e.collision, displaySafe));
     }
-    // An unreadable file: the build stays, and the re-run after the fix reuses it.
+    // An unreadable file: the build stays, and the re-run after the fix reuses
+    // it. Or a ProjectRegrantError, the one rejection that comes after the
+    // write: its message says the file was written and is untrusted now.
     return fail({ exitCode: 1, message: nameBundlesFileOnce((e as Error).message, bundlesPath) });
   }
   for (const w of res.warnings) warn(w);

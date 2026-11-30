@@ -514,6 +514,68 @@ describe("probeOam default runner", () => {
     expect(probe.binPath).toBeNull();
   });
 
+  /** Run the DEFAULT-runner probe as a win32 process hosted by the oam at
+   *  `execPath`, with no OAM_BIN and nothing on PATH -- the shape Yaw
+   *  Terminal's scoop shim produces (see hostOamBinary). */
+  async function probeAsOamHost(execPath: string, hostOam: string) {
+    const keys = ["platform", "execPath", "versions"] as const;
+    const descs = keys.map((k) => [k, Object.getOwnPropertyDescriptor(process, k)] as const);
+    const savedPath = { PATH: process.env.PATH, Path: process.env.Path, path: process.env.path };
+    delete process.env.OAM_BIN;
+    try {
+      for (const k of Object.keys(savedPath)) delete process.env[k];
+      process.env.PATH = join(tmpdir(), `yaw-mcp-no-such-path-${process.pid}`);
+      Object.defineProperty(process, "platform", { value: "win32", configurable: true, writable: true });
+      Object.defineProperty(process, "execPath", { value: execPath, configurable: true, writable: true });
+      Object.defineProperty(process, "versions", {
+        value: { ...process.versions, oam: hostOam },
+        configurable: true,
+        writable: true,
+      });
+      return await probeOam();
+    } finally {
+      for (const [k, d] of descs) if (d) Object.defineProperty(process, k, d);
+      for (const k of Object.keys(savedPath)) delete process.env[k];
+      for (const [k, v] of Object.entries(savedPath)) if (v !== undefined) process.env[k] = v;
+    }
+  }
+
+  it("resolves an oam HOST that is not on PATH to its own path, through the real spawn", async () => {
+    const dir = join(tmpdir(), `yaw-mcp-hostoam-${process.pid}`, "current", "runtime");
+    const bin = join(dir, "oam.exe");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(bin, "", { mode: 0o755 });
+    try {
+      const probe = await probeAsOamHost(bin, "9.9.9");
+      // The bare name is what was spawned; the host path is what it resolved to.
+      expect(spawnCalls.map((c) => c.bin)).toEqual(["oam.exe"]);
+      expect(probe.failure).toBeNull();
+      expect(probe.binPath).toBe(winNormalize(bin, "win32"));
+    } finally {
+      rmSync(join(tmpdir(), `yaw-mcp-hostoam-${process.pid}`), { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an oam HOST in a build tree exactly as it refuses one found on PATH", async () => {
+    // The host candidate takes the same gate, before any spawn: a dev build
+    // hosting the broker must not be persisted into a client config either.
+    const dir = join(tmpdir(), `yaw-mcp-hostoam-buildtree-${process.pid}`, "target", "release");
+    const bin = join(dir, "oam.exe");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(bin, "", { mode: 0o755 });
+    try {
+      const probe = await probeAsOamHost(bin, "9.9.9");
+      expect(probe.failure).toBe("build-tree");
+      expect(probe.bin).toBeNull();
+      expect(probe.binPath).toBeNull();
+      // Found by the host route, not named by OAM_BIN: the PATH-order fix.
+      expect(probe.viaOamBin).toBe(false);
+      expect(spawnCalls).toHaveLength(0);
+    } finally {
+      rmSync(join(tmpdir(), `yaw-mcp-hostoam-buildtree-${process.pid}`), { recursive: true, force: true });
+    }
+  });
+
   it("falls back to node when the probe exits non-zero", async () => {
     // A broken install that fails `--version`. Same node fallback as absent,
     // but classified as "exit": it RAN, so the fix is to repair the install

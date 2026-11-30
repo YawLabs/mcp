@@ -605,7 +605,97 @@ describe("doctor COPIES", () => {
   });
 
   it("does not compare an npx copy -- Yaw Terminal aligns only the global install", async () => {
-    const r = await doctor({ argvPath: NPX_PATH, currentVersion: "1.3.0", bundledPin: valid("1.2.0") });
+    const text: string[] = [];
+    const r = await doctor({
+      argvPath: NPX_PATH,
+      currentVersion: "1.3.0",
+      bundledPin: valid("1.2.0"),
+      out: (s) => text.push(s),
+    });
     expect(r.exitCode).toBe(0);
+    expect(text.join("")).toContain(
+      "running (npx): 1.3.0 -- not compared: it runs from the npx cache -- Yaw Terminal aligns only the global install",
+    );
+  });
+
+  it("words the not-compared note for every unaligned install method without a bare enum id", async () => {
+    const noteFor = async (argvPath: string): Promise<string | null> => {
+      const lines: string[] = [];
+      const r = await doctor({
+        json: true,
+        argvPath,
+        currentVersion: "1.3.0",
+        bundledPin: valid("1.2.0"),
+        out: (s) => lines.push(s),
+      });
+      expect(r.exitCode).toBe(0);
+      const doc = JSON.parse(lines.join("")) as {
+        copies: { copies: Array<{ matchesBundled: boolean | null; note: string | null }> };
+      };
+      expect(doc.copies.copies[0].matchesBundled).toBeNull();
+      return doc.copies.copies[0].note;
+    };
+    const tail = " -- Yaw Terminal aligns only the global install";
+    expect(await noteFor("/opt/somewhere/index.js")).toBe(`its install method could not be determined${tail}`);
+    expect(await noteFor("/home/u/proj/node_modules/@yawlabs/mcp/dist/index.js")).toBe(
+      `it is installed in a project's node_modules${tail}`,
+    );
+    expect(await noteFor("/home/u/yaw-mcp/dist/index.js")).toBe(`it runs from a source checkout${tail}`);
+  });
+
+  it("does not call a client copy with a non-release version a match", async () => {
+    clientEntryAt("next");
+    const text: string[] = [];
+    const r = await doctor({ currentVersion: "1.2.0", bundledPin: valid("1.2.0"), out: (s) => text.push(s) });
+    expect(r.exitCode).toBe(0);
+    expect(text.join("")).toContain("Claude Code (user): next -- not compared: its version is not a release version");
+    expect(r.snapshot.config.warnings.some((w) => w.startsWith("COPIES:"))).toBe(false);
+
+    const lines: string[] = [];
+    await doctor({ json: true, currentVersion: "1.2.0", bundledPin: valid("1.2.0"), out: (s) => lines.push(s) });
+    const doc = JSON.parse(lines.join("")) as {
+      copies: { mismatches: number; copies: Array<{ role: string; matchesBundled: boolean | null; note: string }> };
+    };
+    expect(doc.copies.mismatches).toBe(0);
+    expect(doc.copies.copies.find((c) => c.role === "client")).toMatchObject({
+      version: "next",
+      matchesBundled: null,
+      note: "its version is not a release version",
+    });
+  });
+
+  it("does not read a version with trailing junk as equal to the bundled one", async () => {
+    clientEntryAt("1.2.0.9");
+    const text: string[] = [];
+    const r = await doctor({ currentVersion: "1.2.0", bundledPin: valid("1.2.0"), out: (s) => text.push(s) });
+    expect(r.exitCode).toBe(0);
+    expect(text.join("")).toContain("Claude Code (user): 1.2.0.9 -- not compared: its version is not a release");
+  });
+
+  it("does not call a running copy with a non-release version a match", async () => {
+    const text: string[] = [];
+    const r = await doctor({ currentVersion: "next", bundledPin: valid("1.2.0"), out: (s) => text.push(s) });
+    expect(r.exitCode).toBe(0);
+    expect(text.join("")).toContain("running (global-npm): next -- not compared: its version is not a release version");
+  });
+
+  it("compares nothing against a bundled version that is not a release version", async () => {
+    clientEntryAt("1.1.18");
+    const text: string[] = [];
+    const r = await doctor({ currentVersion: "1.2.0", bundledPin: valid("next"), out: (s) => text.push(s) });
+    const out = text.join("");
+    expect(r.exitCode).toBe(0);
+    expect(out).not.toContain("matches bundled");
+    expect(out).not.toContain("MISMATCH");
+    expect(out).toContain("running (global-npm): 1.2.0 -- not compared: the bundled version is not a release version");
+    expect(out).toContain("Claude Code (user): 1.1.18 -- not compared: the bundled version is not a release version");
+  });
+
+  it("still compares a git-tag-shaped version with a leading v", async () => {
+    clientEntryAt("v1.2.0");
+    const text: string[] = [];
+    const r = await doctor({ currentVersion: "1.2.0", bundledPin: valid("1.2.0"), out: (s) => text.push(s) });
+    expect(r.exitCode).toBe(0);
+    expect(text.join("")).toContain("Claude Code (user): v1.2.0 -- matches bundled");
   });
 });

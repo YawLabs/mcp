@@ -233,6 +233,7 @@ import {
   fetchLatestVersion,
   GLOBAL_UPGRADE_METHODS,
   type InstallMethod,
+  isExactVersion,
   refineInstallMethod,
   runningPackageDir,
 } from "./upgrade-cmd.js";
@@ -3601,6 +3602,27 @@ function defaultCopyVersion(packageDir: string): string | null {
   }
 }
 
+/** Why the running copy is not compared, for an install method Yaw Terminal
+ *  does not align. A clause per method, because the note is read as prose (and
+ *  is the --json `note`): the raw method id made "a npx copy" / "a unknown
+ *  copy". The aligned methods never reach the note; they fall to the default. */
+function unalignedCopyReason(method: InstallMethod): string {
+  switch (method) {
+    case "npx":
+      return "it runs from the npx cache";
+    case "local-node-modules":
+      return "it is installed in a project's node_modules";
+    case "dev-checkout":
+      return "it runs from a source checkout";
+    case "binary":
+      return "it is a standalone binary";
+    case "unknown":
+      return "its install method could not be determined";
+    default:
+      return "it is not the global install";
+  }
+}
+
 /** Collect the COPIES section: the status block plus the warnings each
  *  mismatched copy folds into the report. One collector for both surfaces. */
 function collectCopiesStatus(opts: { doctor: DoctorOptions; clients: readonly ClientProbeResult[] }): {
@@ -3629,9 +3651,17 @@ function collectCopiesStatus(opts: { doctor: DoctorOptions; clients: readonly Cl
           reason: inspection.state === "invalid" ? inspection.reason : null,
         };
   const same = (v: string, b: string): boolean => compareSemver(v, b) === 0;
+  // compareSemver answers 0 for a side that does not parse, which here would
+  // read as "matches bundled". So a verdict needs an exact version on BOTH
+  // sides, after the leading "v" compareSemver also tolerates.
+  const exact = (v: string): boolean => isExactVersion(v.startsWith("v") ? v.slice(1) : v);
   const copies: CopyRow[] = [];
   const warnings: string[] = [];
   const noPin = "no bundled copy recorded to compare against";
+  const inexactPin = "the bundled version is not a release version";
+  const inexactCopy = "its version is not a release version";
+  const inexactNote = (v: string, b: string): string | null =>
+    !exact(b) ? inexactPin : !exact(v) ? inexactCopy : null;
 
   // This process. Only a copy Yaw Terminal keeps aligned is compared: the
   // global CLI (npm / pnpm / bun) and an app-bundled copy. An npx cache or a
@@ -3644,8 +3674,9 @@ function collectCopiesStatus(opts: { doctor: DoctorOptions; clients: readonly Cl
   const aligned = GLOBAL_UPGRADE_METHODS.includes(method) || method === "bundled-app";
   let runningNote: string | null = null;
   if (runningVersion === "dev") runningNote = "an unbuilt checkout has no version";
-  else if (!aligned) runningNote = `a ${method} copy -- Yaw Terminal aligns only the global install`;
+  else if (!aligned) runningNote = `${unalignedCopyReason(method)} -- Yaw Terminal aligns only the global install`;
   else if (pin === null) runningNote = noPin;
+  else runningNote = inexactNote(runningVersion, pin.version);
   const runningMatches = runningNote === null && pin !== null ? same(runningVersion, pin.version) : null;
   copies.push({
     role: "running",
@@ -3675,6 +3706,7 @@ function collectCopiesStatus(opts: { doctor: DoctorOptions; clients: readonly Cl
     else if (packageDir === null) note = "the entry is not inside an @yawlabs/mcp package";
     else if (version === null) note = "its package.json version could not be read";
     else if (pin === null) note = noPin;
+    else note = inexactNote(version, pin.version);
     const matchesBundled = note === null && pin !== null && version !== null ? same(version, pin.version) : null;
     copies.push({ role: "client", label, path: packageDir ?? entry, version, matchesBundled, note });
     if (matchesBundled === false && pin !== null) {

@@ -283,7 +283,7 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
   // Maintenance.
   {
     name: "upgrade",
-    description: "Upgrade @yawlabs/mcp to the latest version",
+    description: "Move @yawlabs/mcp to the latest or Yaw Terminal bundled version",
     flags: ["--run", "--latest", "--json", "--help"],
   },
   // Flags mirror parseUpdateArgs in src/update-cmd.ts and parseShareArgs in

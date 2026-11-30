@@ -232,6 +232,12 @@ describe("renderScript — zsh", () => {
     expect(s).not.toMatch(/'[a-z-]+:[^']*'/);
   });
 
+  it("describes upgrade's Yaw Terminal target, not only npm's latest", () => {
+    // On a Yaw Terminal machine `upgrade` plans the bundled version.
+    const upgrade = SUBCOMMAND_SPEC.find((spec) => spec.name === "upgrade");
+    expect(upgrade?.description).toContain("Yaw Terminal");
+  });
+
   it("keeps every single quote balanced, whatever a description says", () => {
     // REGRESSION: the import description read "Adopt a client's existing MCP
     // servers ..." and each spec is emitted inside single quotes, so that one

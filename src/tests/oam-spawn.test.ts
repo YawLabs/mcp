@@ -8,6 +8,7 @@ import {
   compareVersions,
   createProbeCollector,
   describeNodeFlagRefusal,
+  hostOamBinary,
   isBuildTreePath,
   isOamCommand,
   isOamLaunch,
@@ -466,6 +467,177 @@ describe("probeOam failure classification", () => {
     const probe = await probeOam(rejectWith(undefined, "something unexpected"));
     expect(probe.failure).toBe("spawn");
     expect(probe.failureDetail).toBe("something unexpected");
+  });
+});
+
+// An oam that is NOT on PATH and is hosting this process anyway -- Yaw
+// Terminal's scoop `yaw-mcp` shim runs `<app>\current\runtime\oam.exe run
+// --no-check <bundled dist/index.js>`. On Windows the bare-name probe succeeds
+// there while the PATH walk finds nothing, so `install` wrote the npx entry and
+// told the user to set OAM_BIN. The host binary now stands in for the missing
+// PATH hit, under conditions each case below pins one of.
+describe("hostOamBinary", () => {
+  let dir: string;
+  let exe: string;
+  beforeEach(() => {
+    // `current/runtime` only to look like the real layout; nothing here is a
+    // junction, and the function must not care (it never realpaths).
+    dir = mkdtempSync(join(tmpdir(), "hostoam-"));
+    mkdirSync(join(dir, "current", "runtime"), { recursive: true });
+    exe = join(dir, "current", "runtime", "oam.exe");
+    writeFileSync(exe, "");
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const asOam = (execPath: string, hostVersion: unknown = "9.9.9") =>
+    ({ platform: "win32", execPath, hostVersion }) as const;
+
+  it("answers the host's own path, spelled as given, with the host's version", () => {
+    expect(hostOamBinary("oam.exe", asOam(exe))).toEqual({ path: exe, version: "9.9.9" });
+  });
+
+  it("matches the name the way Windows does: case-insensitively", () => {
+    const upper = join(dir, "current", "runtime", "OAM.EXE");
+    // The same file on a case-insensitive volume, a second one elsewhere;
+    // either way it is an executable file whose name Windows equates.
+    writeFileSync(upper, "");
+    expect(hostOamBinary("oam.exe", asOam(upper))?.path).toBe(upper);
+  });
+
+  it("answers null when the host is node (no process.versions.oam)", () => {
+    expect(hostOamBinary("oam.exe", { ...asOam(exe), hostVersion: undefined })).toBeNull();
+    expect(hostOamBinary("oam.exe", asOam(exe, ""))).toBeNull();
+    // Another runtime's surface: anything but a string is not a version.
+    expect(hostOamBinary("oam.exe", asOam(exe, { oam: "9.9.9" }))).toBeNull();
+  });
+
+  it("answers null when the host's name is not the one being looked up", () => {
+    const node = join(dir, "current", "runtime", "node.exe");
+    writeFileSync(node, "");
+    expect(hostOamBinary("oam.exe", asOam(node))).toBeNull();
+  });
+
+  it("answers null off Windows, where a bare name is a PATH lookup and nothing else", () => {
+    expect(hostOamBinary("oam.exe", { ...asOam(exe), platform: "linux" })).toBeNull();
+    expect(hostOamBinary("oam.exe", { ...asOam(exe), platform: "darwin" })).toBeNull();
+  });
+
+  it("answers null for a host path that is not a file on disk", () => {
+    expect(hostOamBinary("oam.exe", asOam(join(dir, "gone", "oam.exe")))).toBeNull();
+  });
+
+  it("answers null for a host inside a per-launch mount", () => {
+    const mount = join(dir, ".mount_yawAbC123", "runtime");
+    mkdirSync(mount, { recursive: true });
+    writeFileSync(join(mount, "oam.exe"), "");
+    expect(hostOamBinary("oam.exe", asOam(join(mount, "oam.exe")))).toBeNull();
+  });
+});
+
+describe("probeOam -- an oam host that is not on PATH", () => {
+  const PATH_KEYS = ["PATH", "Path", "path"];
+  let dir: string;
+  let exe: string;
+  const savedEnv: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    resetOamBinCache();
+    dir = mkdtempSync(join(tmpdir(), "hostoam-probe-"));
+    mkdirSync(join(dir, "current", "runtime"), { recursive: true });
+    mkdirSync(join(dir, "emptypath"));
+    exe = join(dir, "current", "runtime", "oam.exe");
+    writeFileSync(exe, "");
+    for (const k of PATH_KEYS) savedEnv[k] = process.env[k];
+    for (const k of PATH_KEYS) delete process.env[k];
+    // A PATH with no oam on it, whatever the developer's own carries.
+    process.env.PATH = join(dir, "emptypath");
+  });
+  afterEach(() => {
+    resetOamBinCache();
+    for (const k of PATH_KEYS) delete process.env[k];
+    for (const k of PATH_KEYS) if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Probe as a win32 process whose execPath and process.versions are the
+   *  given host's. The descriptors stay swapped across the await -- the probe
+   *  reads them on both sides of its spawn -- and are restored in finally. */
+  async function probeHostedBy(execPath: string, hostOam: string | undefined, printed: string) {
+    const descs = (["platform", "execPath", "versions"] as const).map(
+      (k) => [k, Object.getOwnPropertyDescriptor(process, k)] as const,
+    );
+    const { oam: _oam, ...nodeVersions } = process.versions as Record<string, string>;
+    try {
+      Object.defineProperty(process, "platform", { value: "win32", configurable: true, writable: true });
+      Object.defineProperty(process, "execPath", { value: execPath, configurable: true, writable: true });
+      Object.defineProperty(process, "versions", {
+        value: hostOam === undefined ? nodeVersions : { ...nodeVersions, oam: hostOam },
+        configurable: true,
+        writable: true,
+      });
+      return await probeOam(async () => `oam ${printed}\n`);
+    } finally {
+      for (const [k, d] of descs) if (d) Object.defineProperty(process, k, d);
+    }
+  }
+
+  it("resolves binPath to the host binary, spelled as launched", async () => {
+    const probe = await probeHostedBy(exe, "9.9.9", "9.9.9");
+    expect(probe.failure).toBeNull();
+    expect(probe.version).toBe("9.9.9");
+    // The bare name is still what THIS process spawns; binPath is the half
+    // that was missing. Not realpathed: `current` is the spelling that lasts.
+    expect(probe.bin).toBe("oam.exe");
+    expect(probe.binPath).toBe(winNormalize(exe, "win32"));
+  });
+
+  it("leaves binPath null when the host is node", async () => {
+    // A node-hosted broker whose bare-name probe answered (an injected runner
+    // here) says nothing about where that oam lives, exactly as before.
+    const node = join(dir, "current", "runtime", "node.exe");
+    writeFileSync(node, "");
+    expect((await probeHostedBy(node, undefined, "9.9.9")).binPath).toBeNull();
+    // Nor does a node-hosted process whose executable merely carries the name.
+    resetOamBinCache();
+    expect((await probeHostedBy(exe, undefined, "9.9.9")).binPath).toBeNull();
+  });
+
+  it("does not adopt the host when --version answered with a different version", async () => {
+    // Some OTHER oam answered the bare name. The host's path must not be
+    // persisted under an answer that was not its own.
+    const probe = await probeHostedBy(exe, "9.9.8", "9.9.9");
+    expect(probe.bin).toBe("oam.exe");
+    expect(probe.version).toBe("9.9.9");
+    expect(probe.binPath).toBeNull();
+  });
+
+  it("does not adopt the host when --version printed nothing parseable", async () => {
+    const probe = await probeHostedBy(exe, "9.9.9", "dev build");
+    expect(probe.version).toBeNull();
+    expect(probe.binPath).toBeNull();
+  });
+
+  it("still applies the version floor to the host binary", async () => {
+    const probe = await probeHostedBy(exe, "0.5.9", "0.5.9");
+    expect(probe.belowMin).toBe(true);
+    expect(probe.bin).toBeNull();
+    expect(probe.binPath).toBeNull();
+  });
+
+  it("an explicit OAM_BIN keeps winning over the host", async () => {
+    const other = join(dir, "pinned", "oam.exe");
+    mkdirSync(dirname(other));
+    writeFileSync(other, "");
+    chmodSync(other, 0o755);
+    process.env.OAM_BIN = other;
+    const probe = await probeHostedBy(exe, "9.9.9", "9.9.9");
+    expect(probe.bin).toBe(winNormalize(other, "win32"));
+    expect(probe.binPath).toBe(winNormalize(other, "win32"));
+  });
+
+  it("an explicit OAM_BIN that resolves to nothing is not rescued by the host", async () => {
+    process.env.OAM_BIN = join(dir, "gone", "oam.exe");
+    expect((await probeHostedBy(exe, "9.9.9", "9.9.9")).binPath).toBeNull();
   });
 });
 

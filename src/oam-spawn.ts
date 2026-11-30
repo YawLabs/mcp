@@ -853,6 +853,64 @@ function explicitBinOnDisk(bin: string, platform: NodeJS.Platform = process.plat
   return candidates.find((c) => isExecutableFile(c, platform)) ?? null;
 }
 
+/** The process seams hostOamBinary reads; every one defaults to the real
+ *  thing. `hostVersion` is `process.versions.oam`. */
+export interface HostOamDeps {
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  hostVersion?: unknown;
+}
+
+/**
+ * The oam binary HOSTING this process, when a spawn of the bare name `bin`
+ * from here would start that very file -- or null.
+ *
+ * It exists for one shape resolveBinAbsolute cannot see: an oam that is not on
+ * PATH and is running us anyway. Yaw Terminal's scoop package is the live
+ * case -- its `yaw-mcp` shim runs `<app>\current\runtime\oam.exe run --no-check
+ * <bundled dist/index.js>`, and that runtime directory is on nobody's PATH. On
+ * Windows the bare-name probe SUCCEEDS there (MEASURED 2026-11-30, oam 0.22.0
+ * with no oam on PATH: spawning a bare `oam.exe` from an oam-hosted script ran
+ * the host's own binary, and the same script on node got ENOENT -- oam looks
+ * in the running executable's directory, node does not), so the probe reported
+ * a usable oam with binPath null and `install` wrote the npx entry while
+ * telling the user to set OAM_BIN.
+ *
+ * Every condition is one the answer depends on:
+ *   * win32 only. Off Windows a bare name is a PATH lookup and nothing else,
+ *     so an oam missing from PATH ENOENTs and the probe already reports
+ *     absence; there is no successful-but-unlocated probe to explain.
+ *   * `process.versions.oam` is a non-empty string. That is the marker that
+ *     the host IS oam (MEASURED on oam 0.22.0, 2026-11-30: `oam run` reports
+ *     versions.oam "0.22.0" and execPath as the absolute oam.exe, spelled as
+ *     it was launched -- through scoop's `current` junction when launched that
+ *     way; process.release.name says "node" and is no marker at all). The
+ *     caller compares it with what `--version` printed before adopting the
+ *     path, so the file is only ever described by its own answer.
+ *   * execPath's basename IS `bin`, case-insensitively as Windows compares
+ *     names: the application-directory lookup lands on execPath only when the
+ *     name being looked up is the host's own.
+ *   * it is an executable file, the same test a PATH candidate passes, and not
+ *     inside a per-launch mount (isEphemeralMountPath): this path is persisted
+ *     into a client config, and one that dies with the process must not be.
+ *
+ * Returned AS GIVEN, never realpathed: for the scoop install the spelling
+ * through `current` is the one the updater maintains, and the realpath names
+ * the version directory it deletes (see stable-entry.ts).
+ */
+export function hostOamBinary(bin: string, deps: HostOamDeps = {}): { path: string; version: string } | null {
+  const platform = deps.platform ?? process.platform;
+  if (platform !== "win32") return null;
+  const hostVersion = "hostVersion" in deps ? deps.hostVersion : (process.versions as Record<string, unknown>).oam;
+  if (typeof hostVersion !== "string" || hostVersion.length === 0) return null;
+  const execPath = deps.execPath ?? process.execPath;
+  if (!isAbsolute(execPath)) return null;
+  const base = execPath.split(/[\\/]/).pop() ?? "";
+  if (base.toLowerCase() !== bin.toLowerCase()) return null;
+  if (!isExecutableFile(execPath, platform) || isEphemeralMountPath(execPath)) return null;
+  return { path: execPath, version: hostVersion };
+}
+
 /**
  * Locate a binary as an ABSOLUTE path, the way the OS loader would: an already
  * absolute path is accepted if it is an executable file, and a bare name is
@@ -1249,6 +1307,14 @@ async function probeOamUncached(run: (bin: string) => Promise<string>, generatio
    *  (or null when it is not there at all -- absence is handled by the probe
    *  itself, exactly as before this field existed). */
   const absResolved = resolveBinAbsolute(bin);
+  /** The oam hosting this process, when PATH does not carry the bare name we
+   *  guessed but a spawn of it would start the host's own file (Windows only;
+   *  see hostOamBinary). A CANDIDATE until the version check on the success
+   *  path: it goes through the same build-tree gate and verdict-cache keying a
+   *  PATH hit gets, and becomes binPath only if `--version` answered with the
+   *  host's own version. Never consulted for an explicit OAM_BIN, which names
+   *  its own file. */
+  const host = absResolved === null && !explicit ? hostOamBinary(bin) : null;
   /** Publish only if no reset landed while we were awaiting the spawn. The
    *  result is still RETURNED to this call's own caller either way -- it is
    *  correct for the state it observed; it just must not become the cache a
@@ -1270,7 +1336,7 @@ async function probeOamUncached(run: (bin: string) => Promise<string>, generatio
   // The path tested is the file that would SPAWN, which is not always
   // `absResolved`: an OAM_BIN spelled relatively, or without its .exe, has no
   // persistable absolute form yet runs all the same (see explicitBinOnDisk).
-  const spawnTarget = absResolved ?? (explicit ? explicitBinOnDisk(bin) : null);
+  const spawnTarget = absResolved ?? (explicit ? explicitBinOnDisk(bin) : (host?.path ?? null));
   if (run === spawnVersionProbe && spawnTarget !== null && isBuildTreePath(spawnTarget)) {
     // A build-tree binary is refused by PATH TEXT, before any spawn: `run` is
     // never called, so a dev build cannot even answer --version here. Same
@@ -1302,12 +1368,15 @@ async function probeOamUncached(run: (bin: string) => Promise<string>, generatio
   /** The cross-process verdict cache applies only to the REAL probe: an
    *  injected runner is a stand-in binary whose answer says nothing about the
    *  file on disk. Keyed on the absolute path the bare name resolves to, so a
-   *  PATH change that swaps binaries is a different key. Null -- nothing read
+   *  PATH change that swaps binaries is a different key -- or, with nothing on
+   *  PATH, on the host binary (`host`), whose verdict is written below only
+   *  when the answer is provably its own. Null -- nothing read
    *  or written -- when the binary cannot be located or stat'ed. A build-tree
    *  binary never reaches this: the refusal above returns first. */
   const identity = (() => {
     if (run !== spawnVersionProbe) return null;
-    return absResolved ? oamBinaryIdentity(absResolved) : null;
+    const keyPath = absResolved ?? host?.path ?? null;
+    return keyPath ? oamBinaryIdentity(keyPath) : null;
   })();
   /** Run the probe, retrying ONLY a timeout, and only once -- the same rule
    *  uv-bootstrap's resolveUv applies to its PATH probe. Every other rejection
@@ -1349,7 +1418,11 @@ async function probeOamUncached(run: (bin: string) => Promise<string>, generatio
       version = parseOamVersion(await runRetryingTimeout());
       // Only a CLEAN exit reaches this line -- every failure threw -- so this
       // is an answer about the binary and safe to share with later launches.
-      if (identity) void writeOamVerdict(identity, version);
+      // For the host candidate there is one more condition: the answer is
+      // recorded against that file only when it is the host's own version. A
+      // different one came from some other oam the OS found for the bare name,
+      // and writing it here would describe a binary by another's answer.
+      if (identity && (absResolved !== null || version === host?.version)) void writeOamVerdict(identity, version);
     }
     if (version !== null && compareVersions(version, MIN_OAM_VERSION) < 0) {
       log("warn", "oam is installed but below the minimum supported version; falling back to node", {
@@ -1402,7 +1475,12 @@ async function probeOamUncached(run: (bin: string) => Promise<string>, generatio
       // path never has to re-derive it (or spawn `where`/`which`). The probe
       // ran the bare name only on a verdict-cache miss; on a hit nothing was
       // spawned here and this path is the whole evidence (see OamProbe.bin).
-      binPath: absResolved,
+      //
+      // With nothing on PATH, the host binary stands in -- only when the
+      // version that came back is the host's own (hostOamBinary). An
+      // unparseable version (null) never equals it, so that case stays
+      // unlocated, as it was.
+      binPath: absResolved ?? (host !== null && version === host.version ? winNormalize(host.path) : null),
       version,
       belowMin: false,
       failure: null,

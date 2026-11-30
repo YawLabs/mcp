@@ -1249,8 +1249,9 @@ async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<S
       // -- which is also the flag runSecrets's exhausted-confirm abort names,
       // so that hint is one this command accepts.
       noRecovery: opts.noRecovery,
-      // The agent-session check (no code shown under CLAUDECODE / AI_AGENT)
-      // reads the env this command was told to run under, not process.env.
+      // The agent-session check (no code shown under any AGENT_SESSION_VARS
+      // marker, secrets-cmd.ts) reads the env this command was told to run
+      // under, not process.env.
       env: opts.env,
       home,
       cwd: opts.cwd,

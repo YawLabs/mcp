@@ -94,9 +94,9 @@ import { spawn } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 // Type-only: bundled-pin.ts imports this module, so its VALUES are reached
-// through a dynamic import (defaultBundledPin) -- the same one-way rule as
-// auto-upgrade.ts below.
-import type { BundledPin } from "./bundled-pin.js";
+// through a dynamic import (defaultBundledPinInspection) -- the same one-way
+// rule as auto-upgrade.ts below.
+import type { BundledPin, BundledPinInspection } from "./bundled-pin.js";
 import { stripInternalSecretsFromEnv } from "./internal-secret-env.js";
 import { createStreamWriter } from "./logger.js";
 import { compareVersions, MIN_OAM_VERSION, type OamProbe, probeOam } from "./oam-spawn.js";
@@ -127,9 +127,15 @@ export interface UpgradeCommandOptions {
    *  global install to its version (bundled-pin.ts). Yaw realigns the copy on
    *  its next launch unless its global-sync setting is off. */
   latest?: boolean;
-  /** Test hook: replace the bundled-pin read (defaultReadBundledPin, which
-   *  answers null under a test harness). Null means "no valid pin". */
+  /** Test hook: replace the bundled-pin read with an already-decided answer.
+   *  Null means "no pin in use" and says nothing about why, so no "pin
+   *  ignored" note follows. Wins over bundledPinInspection. */
   bundledPin?: () => BundledPin | null | Promise<BundledPin | null>;
+  /** Test hook: replace the bundled-pin inspection (defaultInspectBundledPin,
+   *  which answers `absent` under a test harness). An `invalid` answer is the
+   *  one that prints the "found but ignored" note and fills the --json
+   *  snapshot's `bundledPinIgnored`. */
+  bundledPinInspection?: () => BundledPinInspection | Promise<BundledPinInspection>;
   /** Test hook: replace the npm registry fetch. */
   fetchLatest?: () => Promise<string | null>;
   /** Test hook: override the argv path detection. */
@@ -314,14 +320,15 @@ export const UPGRADE_USAGE = `Usage: yaw-mcp upgrade [--run] [--latest] [--json]
             version. Yaw Terminal realigns the copy on its next launch
             unless its global-sync setting is off.
   --json    Emit a machine-readable snapshot ({ current, latest, bundled,
-            stale, method, command, cwd }) instead of prose. "bundled" is the
-            Yaw Terminal version a global install is aligned to, or null.
-            "cwd" is the directory
-            "command" must run IN -- the package-tree root for a
-            local-node-modules install, null for every other method (the
-            command can run anywhere). Running a local install's command from
-            the wrong directory creates a stray package.json + node_modules
-            there instead of upgrading the tree.
+            stale, method, command, cwd, bundledPinIgnored }) instead of
+            prose. "bundled" is the Yaw Terminal version a global install is
+            aligned to, or null. "bundledPinIgnored" is why a bundled pin that
+            was found is not in use, or null. "cwd" is the directory "command"
+            must run IN -- the package-tree root for a local-node-modules
+            install, null for every other method (the command can run
+            anywhere). Running a local install's command from the wrong
+            directory creates a stray package.json + node_modules there
+            instead of upgrading the tree.
             NOTE: --json is a report-only snapshot; it never spawns an upgrade
             even when combined with --run, and exits 1 whenever "stale" is
             true. Use --run without --json to actually perform the upgrade.`;
@@ -1101,12 +1108,14 @@ async function upgradeLockPath(prefixDir: string): Promise<string> {
   return join(prefixDir, UPGRADE_LOCK_NAME);
 }
 
-/** Yaw Terminal's bundled-copy pin, or null (bundled-pin.ts). Dynamic import:
- *  bundled-pin.ts statically imports this module. Auto-skips under a test
- *  harness inside defaultReadBundledPin; tests inject opts.bundledPin. */
-async function defaultBundledPin(): Promise<BundledPin | null> {
-  const { defaultReadBundledPin } = await import("./bundled-pin.js");
-  return defaultReadBundledPin();
+/** The inspection of Yaw Terminal's bundled-copy pin (bundled-pin.ts): valid,
+ *  absent, or invalid with the reason. Dynamic import: bundled-pin.ts
+ *  statically imports this module. Auto-skips under a test harness inside
+ *  defaultInspectBundledPin; tests inject opts.bundledPinInspection (or
+ *  opts.bundledPin). */
+async function defaultBundledPinInspection(): Promise<BundledPinInspection> {
+  const { defaultInspectBundledPin } = await import("./bundled-pin.js");
+  return defaultInspectBundledPin();
 }
 
 async function defaultSpawn(cmd: string, args: string[], cwd?: string): Promise<number> {
@@ -1190,7 +1199,27 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
   // version, and an `@latest` install here would only be reverted at its next
   // launch. Read for --latest too, so that run can say so. Every other method
   // ignores the pin -- npx and project copies are not the global CLI.
-  const pin = GLOBAL_UPGRADE_METHODS.includes(method) ? await (opts.bundledPin ?? defaultBundledPin)() : null;
+  let pin: BundledPin | null = null;
+  // Why a pin file that EXISTS is not in use (bad JSON, a newer schema, a dead
+  // entry, ...), or null. The fallback to `@latest` stands -- failing open is
+  // the pin's design -- but it is said out loud: where Yaw Terminal is still
+  // installed it reverts that `@latest` install at its next launch, and
+  // without the note only `doctor` explained why.
+  let pinIgnored: string | null = null;
+  let pinIgnoredNote: string | null = null;
+  if (GLOBAL_UPGRADE_METHODS.includes(method)) {
+    if (opts.bundledPin) {
+      pin = await opts.bundledPin();
+    } else {
+      const inspection = await (opts.bundledPinInspection ?? defaultBundledPinInspection)();
+      if (inspection.state === "valid") {
+        pin = inspection.pin;
+      } else if (inspection.state === "invalid") {
+        pinIgnored = inspection.reason;
+        pinIgnoredNote = `Note: found Yaw Terminal's bundled pin (${inspection.pinPath}) but ignored it -- ${inspection.reason}. Targeting npm's latest instead.`;
+      }
+    }
+  }
   const plan = buildUpgradePlan({ current, latest, method, bundled: opts.latest ? null : (pin?.version ?? null) });
   // The version a run moves this copy to, and the spec that names it.
   const bundled = plan.bundled;
@@ -1204,6 +1233,8 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
     pinLines.push(
       `Note: --latest targets npm's latest over the version Yaw Terminal bundles (${pin.version}); Yaw Terminal realigns this copy to ${pin.version} on its next launch unless its global-sync setting is off.`,
     );
+  } else if (pinIgnoredNote !== null) {
+    pinLines.push(pinIgnoredNote);
   }
 
   // For global-npm, pin the install to the prefix the RUNNING copy lives
@@ -1299,7 +1330,11 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
     // prose paths only -- does not reach this snapshot. `cwd` is the
     // other half of that promise for local installs -- a script that runs
     // `command` from its own working directory needs to be told it must chdir.
-    print(JSON.stringify({ ...plan, command: suggestedCommand, cwd: installRoot }, null, 2));
+    // `bundledPinIgnored` is the prose Note's reason: without it, `bundled:
+    // null` on a machine with a damaged pin reads the same as no Yaw Terminal.
+    print(
+      JSON.stringify({ ...plan, command: suggestedCommand, cwd: installRoot, bundledPinIgnored: pinIgnored }, null, 2),
+    );
     // --json is a REPORT-ONLY snapshot: it never spawns, even with --run. The
     // exit code therefore keys on staleness alone. It used to key on
     // `plan.stale && !opts.run`, which made `--json --run` on a stale install
@@ -1315,6 +1350,9 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
   // verdict below needs no registry (only the install itself does).
   if (latest === null && bundled === null) {
     print("yaw-mcp upgrade: couldn't reach the npm registry (offline? firewall?).");
+    // pinLines is not printed on this path, and the command below is the
+    // `@latest` one a usable pin would have replaced.
+    if (pinIgnoredNote !== null) print(pinIgnoredNote);
     if (suggestedCommand) {
       if (prefixRefusedNote) print(prefixRefusedNote);
       print("When you're back online, run:");
@@ -1369,8 +1407,10 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
   }
 
   print("");
+  // Aligning to the bundled version moves a copy that is AHEAD of it down; the
+  // `--run` offer below names the same direction this sentence does.
+  const ahead = bundled !== null && compareVersions(bare(current), bundled) > 0;
   if (bundled !== null) {
-    const ahead = compareVersions(bare(current), bundled) > 0;
     print(
       `This global copy (${current}) differs from the one Yaw Terminal bundles (${bundled}), and Yaw Terminal keeps the two on one version -- so the command below ${ahead ? "downgrades" : "upgrades"} it to ${bundled}. Pass --latest for npm's latest instead.`,
     );
@@ -1450,7 +1490,7 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
 
   if (!opts.run) {
     if (runSpec) {
-      print("Run `yaw-mcp upgrade --run` to upgrade in place, or run it yourself:");
+      print(`Run \`yaw-mcp upgrade --run\` to ${ahead ? "downgrade" : "upgrade"} in place, or run it yourself:`);
     } else {
       // Non-runnable method (dev-checkout / unknown): manual upgrade required.
       // 1->2 scripting trap -- see the file-header "SCRIPTING TRAP" note: this
@@ -1573,6 +1613,15 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
     printErr(`in ${installRoot}:`);
   }
   printErr(`  ${commandLine}`);
+  if (bundled !== null) {
+    // The retry above is the same exact-version install, and nothing checked
+    // that version against the registry: if it is not published there, the
+    // retry fails the same way. Name the two ways out.
+    printErr("");
+    printErr(
+      `${bundled} is the version Yaw Terminal bundles; it may not be on npm, or not on the registry mirror this machine uses. If the install keeps failing, run \`yaw-mcp upgrade --run --latest\` for npm's latest instead, or update Yaw Terminal.`,
+    );
+  }
   return { exitCode: 3, lines };
 }
 

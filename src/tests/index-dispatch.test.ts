@@ -609,3 +609,37 @@ describe("--help environment variable coverage", () => {
     expect(missing, "read by shipped code, absent from the --help Environment variables block").toEqual([]);
   });
 });
+
+describe("--help and the bundled-version pin", () => {
+  // The lines of one help row: from the line that opens with `name` in the
+  // row's own column to the next line at that same indent.
+  const helpRow = (src: string, indent: number, name: string): string => {
+    const lines = src.split("\n");
+    const opener = `${" ".repeat(indent)}${name} `;
+    const first = lines.findIndex((line) => line.startsWith(opener));
+    expect(first, `no --help row opens with "${name}"`).toBeGreaterThan(-1);
+    const sibling = new RegExp(`^ {${indent}}\\S`);
+    let last = first + 1;
+    while (last < lines.length && !sibling.test(lines[last])) last++;
+    return lines.slice(first, last).join("\n").replace(/\s+/g, " ");
+  };
+
+  it("the upgrade row names the Yaw Terminal target and --latest", async () => {
+    // On a Yaw Terminal machine `upgrade` plans the bundled version, which can
+    // be a downgrade (upgrade-cmd's UPGRADE_USAGE says so); the one-line
+    // summary said only "to the latest version".
+    const row = helpRow(await readFile(INDEX_SRC, "utf8"), 4, "upgrade");
+    expect(row).toContain("Yaw Terminal");
+    expect(row).toContain("bundles");
+    expect(row).toContain("--latest");
+  });
+
+  it("the YAW_MCP_AUTO_UPGRADE row covers the bundled-version alignment", async () => {
+    // maybeAutoUpgrade checks the opt-out before it reads the pin, and with a
+    // valid pin a global install never reaches the registry fetch.
+    const row = helpRow(await readFile(INDEX_SRC, "utf8"), 4, "YAW_MCP_AUTO_UPGRADE");
+    expect(row).toContain("Yaw Terminal");
+    expect(row).toContain("no registry");
+    expect(row).toContain("turns that off too");
+  });
+});

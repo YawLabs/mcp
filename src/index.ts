@@ -441,8 +441,11 @@ if (subcommand === "compliance") {
                              hand-written entry of that shape included. Runs
                              automatically at startup; this is the manual
                              form.
-    upgrade                  Show (or --run) the command that bumps
-                             @yawlabs/mcp to the latest version.
+    upgrade                  Show (or --run) the command that moves
+                             @yawlabs/mcp to the latest version. On a Yaw
+                             Terminal machine a global install goes to the
+                             version Yaw bundles instead, up or down;
+                             --latest overrides.
     update [<name>]          Move git servers (add --git) to the commit their
                              branch points at now, building it beside the
                              current one; a failed build changes nothing.
@@ -537,7 +540,11 @@ if (subcommand === "compliance") {
                                background -- npm, pnpm, and bun globals alike).
                                The check asks registry.npmjs.org regardless
                                of npm's configured registry; behind a lagging
-                               mirror, set this to \`0\`.
+                               mirror, set this to \`0\`. On a Yaw Terminal
+                               machine a global install is checked against
+                               the version Yaw bundles instead, with no
+                               registry request: one behind it is moved up
+                               to it, and \`0\` turns that off too.
     YAW_MCP_AUTO_HEAL             Set to \`0\` to disable the startup pass that
                                re-points client entries whose launch file no
                                longer exists -- what an app upgrade leaves

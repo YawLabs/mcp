@@ -2515,6 +2515,164 @@ describe("runUpgrade", () => {
     expect(out).toMatch(/couldn't reach/i);
     expect(out).toContain("npm install -g @yawlabs/mcp@latest");
   });
+
+  describe("on a Yaw Terminal machine: an ignored pin, and what the pinned command is called", () => {
+    const GLOBAL = "/usr/lib/node_modules/@yawlabs/mcp/dist/index.js";
+    const PIN_PATH = "/home/u/.cache/yaw-mcp/bundled-pin.json";
+    const BUNDLED_DIR = "/opt/Yaw/resources/app.asar.unpacked/node_modules/@yawlabs/mcp";
+    const validPin = (version: string) => ({
+      pinPath: PIN_PATH,
+      entry: `${BUNDLED_DIR}/dist/index.js`,
+      packageDir: BUNDLED_DIR,
+      version,
+      yawVersion: null,
+      writtenAt: null,
+    });
+    const invalid = (reason: string) => () => ({ state: "invalid" as const, pinPath: PIN_PATH, entry: null, reason });
+
+    it("an invalid pin still falls back to @latest, but one Note line says it was found and ignored, and why", async () => {
+      const reason = "the pin file is not valid JSON";
+      // Online (stale) and offline both hand out the @latest command, so both
+      // say why the bundled version is not the target.
+      for (const fetchLatest of [async () => "1.3.0", async () => null]) {
+        const io = captureIO();
+        await runUpgrade({
+          currentVersion: "1.1.18",
+          argvPath: GLOBAL,
+          isSea: () => false,
+          fetchLatest,
+          bundledPinInspection: invalid(reason),
+          out: io.push,
+          err: io.pushErr,
+        });
+        const out = io.out.join("");
+        expect(out).toContain("npm install -g @yawlabs/mcp@latest");
+        expect(out).not.toContain("Bundled:");
+        const notes = out.split("\n").filter((l) => l.includes("bundled pin"));
+        expect(notes).toHaveLength(1);
+        expect(notes[0]).toMatch(/^Note: /);
+        expect(notes[0]).toContain(PIN_PATH);
+        expect(notes[0]).toContain("ignored");
+        expect(notes[0]).toContain(reason);
+      }
+    });
+
+    it("--json carries the reason as `bundledPinIgnored` beside a null `bundled`; null when no pin was ignored", async () => {
+      const snapshot = async (extra: Parameters<typeof runUpgrade>[0]): Promise<Record<string, unknown>> => {
+        const io = captureIO();
+        await runUpgrade({
+          currentVersion: "1.1.18",
+          argvPath: GLOBAL,
+          isSea: () => false,
+          fetchLatest: async () => "1.3.0",
+          json: true,
+          out: io.push,
+          err: io.pushErr,
+          ...extra,
+        });
+        return JSON.parse(io.out.join("")) as Record<string, unknown>;
+      };
+      const ignored = await snapshot({ bundledPinInspection: invalid("unsupported pin schema 2") });
+      expect(ignored.bundled).toBeNull();
+      expect(ignored.bundledPinIgnored).toBe("unsupported pin schema 2");
+      expect(ignored.command).toBe("npm install -g @yawlabs/mcp@latest");
+      // Additive: every key the snapshot already had is still there.
+      for (const key of ["current", "latest", "bundled", "stale", "method", "command", "cwd"]) {
+        expect(ignored).toHaveProperty(key);
+      }
+      const absent = await snapshot({ bundledPinInspection: () => ({ state: "absent", pinPath: PIN_PATH }) });
+      expect(absent).toHaveProperty("bundledPinIgnored", null);
+      const valid = await snapshot({ bundledPinInspection: () => ({ state: "valid", pin: validPin("1.2.0") }) });
+      expect(valid.bundled).toBe("1.2.0");
+      expect(valid).toHaveProperty("bundledPinIgnored", null);
+    });
+
+    it("never inspects the pin for a non-global method", async () => {
+      const inspect = vi.fn(invalid("the pin file is not valid JSON"));
+      const io = captureIO();
+      await runUpgrade({
+        currentVersion: "1.1.18",
+        argvPath: "/home/u/.npm/_npx/abc/node_modules/@yawlabs/mcp/dist/index.js",
+        isSea: () => false,
+        fetchLatest: async () => "1.3.0",
+        bundledPinInspection: inspect,
+        out: io.push,
+        err: io.pushErr,
+      });
+      expect(inspect).not.toHaveBeenCalled();
+      expect(io.out.join("")).not.toContain("bundled pin");
+    });
+
+    it("names the --run offer by what the command does: downgrade when ahead of the bundled version, upgrade when behind", async () => {
+      const offer = async (currentVersion: string): Promise<string> => {
+        const io = captureIO();
+        const r = await runUpgrade({
+          currentVersion,
+          argvPath: GLOBAL,
+          isSea: () => false,
+          fetchLatest: async () => "1.3.0",
+          bundledPin: () => validPin("1.2.0"),
+          out: io.push,
+          err: io.pushErr,
+        });
+        expect(r.exitCode).toBe(1);
+        return io.out.join("");
+      };
+      const ahead = await offer("1.3.0");
+      expect(ahead).toContain("downgrades it to 1.2.0");
+      expect(ahead).toContain("Run `yaw-mcp upgrade --run` to downgrade in place, or run it yourself:");
+      expect(ahead).not.toContain("to upgrade in place");
+      const behind = await offer("1.1.18");
+      expect(behind).toContain("Run `yaw-mcp upgrade --run` to upgrade in place, or run it yourself:");
+    });
+
+    it("a FAILED bundled-version install names the two ways out; a failed @latest install does not", async () => {
+      const failed = async (extra: Parameters<typeof runUpgrade>[0]): Promise<string> => {
+        const io = captureIO();
+        const spawned: string[][] = [];
+        const r = await runUpgrade({
+          run: true,
+          currentVersion: "1.1.18",
+          argvPath: GLOBAL,
+          isSea: () => false,
+          fetchLatest: async () => "1.3.0",
+          // The injected runner: no installer is ever spawned.
+          spawnImpl: async (cmd, args) => {
+            spawned.push([cmd, ...args]);
+            return 1;
+          },
+          out: io.push,
+          err: io.pushErr,
+          ...extra,
+        });
+        expect(r.exitCode).toBe(3);
+        expect(spawned).toHaveLength(1);
+        return io.err.join("");
+      };
+      const pinned = await failed({ bundledPin: () => validPin("1.2.0") });
+      expect(pinned).toContain("npm exited 1");
+      expect(pinned).toContain("npm install -g @yawlabs/mcp@1.2.0");
+      expect(pinned).toContain("yaw-mcp upgrade --run --latest");
+      expect(pinned).toContain("update Yaw Terminal");
+      const unpinned = await failed({});
+      expect(unpinned).toContain("npm install -g @yawlabs/mcp@latest");
+      expect(unpinned).not.toContain("--latest");
+      expect(unpinned).not.toContain("Yaw Terminal");
+    });
+  });
+
+  it("the --json usage paragraph is wrapped as one block and names every snapshot field", () => {
+    const lines = UPGRADE_USAGE.split("\n");
+    const start = lines.findIndex((l) => l.startsWith("  --json "));
+    const end = lines.findIndex((l) => l.includes("NOTE: --json is a report-only snapshot"));
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    // Every line but the paragraph's last fills most of the column; the #264
+    // edit left `"cwd" is the directory` alone on a 34-column line.
+    for (const line of lines.slice(start, end - 1)) expect(line.length, line).toBeGreaterThan(60);
+    for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(80);
+    expect(UPGRADE_USAGE).toContain("bundledPinIgnored");
+  });
 });
 
 // ---------------------------------------------------------------------------
