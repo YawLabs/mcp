@@ -110,7 +110,7 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { killAndDetach } from "./bounded-child.js";
 // npxCliCandidates only -- the npm npx-cli.js layout, shared with the
@@ -2585,6 +2585,28 @@ export interface PackageHit {
   version: string | null;
 }
 
+/**
+ * The directory `pkg` would occupy inside `nodeModules`, or null when the name
+ * could not be a package there. A package name is `<name>` or `@scope/<name>`,
+ * so anything that would leave the root -- a `..` or `.` segment, an empty
+ * one, a backslash (a separator on Windows), a drive or absolute path -- is not
+ * a name, and the result must still sit strictly under the root. Callers guard
+ * the spec first (isRegistrySpec via classifyNpxLaunch); this keeps the lookup
+ * itself contained, so a caller that skips that guard inherits a miss rather
+ * than a path traversal. Reported privately as GHSA-6q77-89wh-mjfr.
+ */
+export function packageDirUnder(nodeModules: string, pkg: string): string | null {
+  const parts = pkg.split("/");
+  if (parts.length > 2) return null;
+  for (const p of parts) {
+    if (p === "" || p === "." || p === ".." || p.includes("\\") || p.includes(":") || isAbsolute(p)) return null;
+  }
+  const dir = join(nodeModules, ...parts);
+  const rel = relative(resolve(nodeModules), resolve(dir));
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return dir;
+}
+
 export function packageEntry(pkgDir: string, pkg: string): PackageHit | null {
   const pjPath = join(pkgDir, "package.json");
   if (!existsSync(pjPath)) return null;
@@ -2674,8 +2696,6 @@ export function resolveNpmEntry(
   managedRoot: string | null = sidecarsNodeModules(),
   wantVersion: string | null = null,
 ): string | null {
-  const parts = pkg.split("/"); // "@scope/name" -> ["@scope", "name"]
-
   // A durable install is authoritative: it is a deliberate `npm i`, it is the
   // single copy, and it is what npx itself would prefer. Take it outright.
   //
@@ -2704,7 +2724,8 @@ export function resolveNpmEntry(
     ...ownDurable.map((nodeModules) => ({ nodeModules, source: "durable" as PinSource })),
   ];
   for (const { nodeModules, source } of durable) {
-    const hit = packageEntry(join(nodeModules, ...parts), pkg);
+    const pkgDir = packageDirUnder(nodeModules, pkg);
+    const hit = pkgDir === null ? null : packageEntry(pkgDir, pkg);
     if (!hit) continue;
     // A pin outranks "authoritative": this tree is the right PLACE but the
     // wrong BUILD, so keep looking rather than host a version the config
@@ -2742,7 +2763,8 @@ export function resolveNpmEntry(
   // reason this loop exists, decided by directory-hash order instead.
   let bestParsed: Semver | null = null;
   for (const nodeModules of roots) {
-    const hit = packageEntry(join(nodeModules, ...parts), pkg);
+    const pkgDir = packageDirUnder(nodeModules, pkg);
+    const hit = pkgDir === null ? null : packageEntry(pkgDir, pkg);
     if (!hit) continue;
     if (wantVersion !== null && !satisfiesExactPin(hit.version, wantVersion)) continue;
     const parsed = hit.version === null ? null : parseSemver(hit.version);
@@ -2896,7 +2918,8 @@ export function resolveStableNpmEntry(
     // an entry later cannot converge either -- each pass would name a new dead
     // path -- so it is refused at write time and the npx entry stands.
     if (isEphemeralMountPath(nodeModules)) continue;
-    const hit = packageEntry(join(nodeModules, ...pkg.split("/")), pkg);
+    const pkgDir = packageDirUnder(nodeModules, pkg);
+    const hit = pkgDir === null ? null : packageEntry(pkgDir, pkg);
     // `hit.entry` comes from `import.meta.url`, which Node has already
     // realpathed past whatever link the launcher used -- for the copy bundled
     // in Yaw Terminal that turns `...\apps\yaw\current\...` into
