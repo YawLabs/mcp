@@ -4,6 +4,8 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+## 1.2.3
+
 **Changed -- a remembered vault unlock lasts 7 days by default, not 30**
 
 While an unlock is remembered, any process running as you -- including any MCP server yaw-mcp starts -- can obtain the vault key, so the default window is now a week: the passphrase is asked for about once a week per device instead of once a month, still never once per session. A shorter window now takes effect at once: an unlock remembered under a longer one -- every 1.2.x unlock, sealed for 30 days -- is discarded the next time it would be used and the passphrase is asked for once, instead of staying valid until its old expiry; the same holds when `YAW_MCP_VAULT_REMEMBER_DAYS` is lowered. The window is still fixed at the unlock, not sliding. `YAW_MCP_VAULT_REMEMBER_DAYS` still sets it (a whole number up to 365), and `0` still turns it off.
