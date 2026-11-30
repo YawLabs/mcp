@@ -430,6 +430,11 @@ describe("secret entry on 2026-07-28, through a v2 client negotiating the era it
 
     expect(result.isError).toBe(true);
     expect(text(result)).toContain("does not unlock your local secret vault");
+    // The wrong-passphrase words say where a FORGOTTEN one goes: both ways
+    // out, by the command to run.
+    expect(text(result)).toContain("Forgot the passphrase?");
+    expect(text(result)).toContain("`yaw-mcp secrets recover`");
+    expect(text(result)).toContain("`yaw-mcp secrets reset`");
     expect(hoisted.sessionPassphrase).toBeNull();
   });
 

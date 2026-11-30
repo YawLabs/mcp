@@ -36,6 +36,9 @@ const TIMING_SENSITIVE = [
   // Two "stays linear" budgets on the secret scrubber: elapsed time is the
   // only observable for a quadratic regex, so they are measured serialized.
   "src/tests/health-score.test.ts",
+  // Spawns the real powershell.exe (DPAPI) against vault-remember.ts's store
+  // deadline; in the parallel run the process start alone overran it.
+  "src/tests/vault-remember-dpapi.test.ts",
 ];
 
 // Worker cap on Windows, the cap typed's root vitest.config.ts applies there
@@ -58,6 +61,13 @@ export default defineConfig({
   test: {
     ...windowsWorkerCap,
     testTimeout: 30000,
+    // The remembered unlock (src/vault-remember.ts) is OFF for the suite: left
+    // on, any test that unlocks a vault with a session passphrase would seal
+    // the key with the developer's real OS credential store (DPAPI, the login
+    // Keychain) and leave a record that a later "the vault is locked" case in
+    // the same temp home would then be answered by. The tests of the feature
+    // itself pass their own env and sealer (vault-remember.test.ts).
+    env: { YAW_MCP_VAULT_REMEMBER_DAYS: "0" },
     // Explicit, not inherited: hookTimeout defaults to 10 s and does NOT
     // follow testTimeout, so every heavy beforeAll/afterAll (temp-dir setup, a
     // tsup build, a spawned CLI) had to remember its own literal -- and only

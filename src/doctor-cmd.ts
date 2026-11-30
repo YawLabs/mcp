@@ -234,6 +234,7 @@ import {
 } from "./upgrade-cmd.js";
 import { gitBuildMissing, readGitFailedRecord } from "./upstream.js";
 import { selectFlakyNamespaces } from "./usage-hints.js";
+import { rememberedUnlockLooksUsable } from "./vault-remember.js";
 
 /**
  * Warning text for a project bundles.json that is NOT being loaded because
@@ -1980,6 +1981,7 @@ export const DOCTOR_ENV_VARS: ReadonlyArray<{ name: string; defaultHint: string 
   { name: "YAW_MCP_REWARD_GRADER", defaultHint: "off" },
   { name: "YAW_MCP_FOUNDRY", defaultHint: "harvest off" },
   { name: "YAW_MCP_INSTALL_NUDGE", defaultHint: "nudge off" },
+  { name: "YAW_MCP_VAULT_REMEMBER_DAYS", defaultHint: "default 30; 0 = off" },
   // Listed even though it changes nothing for a client-spawned server: it is
   // read at runtime by the dispatcher, and a stale `YAW_MCP_STDIO=1` in a
   // shell profile is exactly the invisible state this section exists to make
@@ -2033,8 +2035,21 @@ export interface VaultStatus {
    *  it (setSecret preserves it), so this is the ONLY place a user learns that
    *  a v1 vault never gained the v2 name binding. Additive JSON field. */
   schemaVersion: number | null;
-  /** Whether a passphrase is present in this process's env. NEVER the value. */
+  /** Whether a passphrase is present in this process's env. NEVER the value.
+   *  The env var ONLY: a remembered unlock does not set it -- see
+   *  `unlockSource`, which is what the locked-vault note keys on. */
   passphraseSet: boolean;
+  /** What a broker started with THIS env would open the vault with: "env"
+   *  (YAW_MCP_VAULT_PASSPHRASE is set; the broker uses it and never consults
+   *  a remembered unlock), "remembered" (no passphrase, but a remembered
+   *  unlock -- vault-remember.ts, written by `yaw-mcp secrets unlock` or an
+   *  earlier session's prompt -- LOOKS usable for this vault: record present,
+   *  unexpired, bound to the vault's current key), or "none". "remembered"
+   *  is not verified: doctor never asks the OS store, so a record the store
+   *  will not open still reads as remembered (rememberedUnlockLooksUsable).
+   *  Whether an env passphrase opens the vault is `passphraseUnlocks`.
+   *  Additive JSON field. */
+  unlockSource: "env" | "remembered" | "none";
   /** Whether that passphrase OPENS the vault: true, false, or null when there
    *  was nothing to check -- no passphrase in the env, no readable vault, or a
    *  vault with no check marker and no entries (unlock accepts any passphrase
@@ -2273,6 +2288,18 @@ async function collectVaultStatus(opts: {
     }
   }
 
+  // With no passphrase, would the broker still open it? It tries a remembered
+  // unlock before refusing (upstream.ts unlockForResolve). Asked READ-ONLY:
+  // the record file is compared with the vault's key slot, the OS store is
+  // not called, and a dead record is left for the broker to clear -- doctor
+  // must not delete what it only looked at.
+  const unlockSource: VaultStatus["unlockSource"] =
+    passphrase !== ""
+      ? "env"
+      : vault !== null && (await rememberedUnlockLooksUsable(path, vault, { env: opts.env }))
+        ? "remembered"
+        : "none";
+
   const refs: VaultStatus["refs"] = [];
   const malformed: VaultStatus["malformed"] = [];
   const plaintext: VaultStatus["plaintext"] = [];
@@ -2355,6 +2382,7 @@ async function collectVaultStatus(opts: {
     unreadable,
     schemaVersion,
     passphraseSet: passphrase !== "",
+    unlockSource,
     passphraseUnlocks,
     checkMarkerCorrupt,
     passphraseSlotDamaged,
@@ -2508,7 +2536,14 @@ function renderVaultSection(opts: {
   // an absent one -- the spawn error says "does not unlock" but nothing there
   // pointed at the way out.
   const hasRecoveryCode = status.recovery === "set";
-  if (!status.passphraseSet) {
+  if (!status.passphraseSet && status.unlockSource === "remembered") {
+    // Not "locked": the broker opens this vault from the remembered unlock.
+    // Worded as what was checked -- the record, never the OS store behind it.
+    print("  passphrase: not set in this environment -- an unlock is remembered on this device");
+    print("              (`yaw-mcp secrets unlock`), so yaw-mcp opens the vault without one. Not");
+    print("              verified here: doctor reads the record but never asks the OS store that");
+    print("              sealed it. `yaw-mcp secrets lock` forgets it.");
+  } else if (!status.passphraseSet) {
     print("  passphrase: not set in this environment");
   } else if (status.passphraseUnlocks === true) {
     print("  passphrase: set in this environment, and it unlocks the vault");
@@ -2582,7 +2617,9 @@ function renderVaultSection(opts: {
   // clone token is not refused at spawn by a locked vault (see the tagging in
   // collectVaultStatus), so it neither triggers this note nor is covered by it.
   const startRefs = status.refs.filter((r) => r.secretNames.some((n) => n !== r.gitTokenSecret));
-  if (startRefs.length > 0 && !status.passphraseSet) {
+  // "none", not !passphraseSet: with a remembered unlock the broker opens the
+  // vault, and predicting a refusal here would send the user to fix nothing.
+  if (startRefs.length > 0 && status.unlockSource === "none") {
     // "start or connect", because the section now covers both shapes: a local
     // server is refused at SPAWN and a remote one at CONNECT, and naming only
     // the spawn would read as not applying to the remote entries listed above.
@@ -2591,7 +2628,9 @@ function renderVaultSection(opts: {
     const verb = startRefs.length === 1 && which !== "the servers above" ? "FAILS" : "FAIL";
     print(`  note:       ${which} ${verb} TO START OR CONNECT while the vault is locked -- yaw-mcp`);
     print("              refuses it rather than passing the literal placeholder through.");
-    print("              Set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's OWN env (the `env` block of");
+    print("              Run `yaw-mcp secrets unlock` once to have this device remember the unlock");
+    print("              (where the OS has a user store for it), or set");
+    print("              YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's OWN env (the `env` block of");
     print("              the yaw-mcp entry in your MCP client config), NOT in the upstream");
     print("              server's -- it is stripped from every child env. A client that");
     print("              supports MCP elicitation prompts for it instead, for that session.");

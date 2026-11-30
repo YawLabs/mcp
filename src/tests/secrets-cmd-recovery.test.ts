@@ -4,6 +4,8 @@
 // rotate's recovery-slot rules, reset's pointer at recover, and the rule that
 // a code reaches ONLY the prompt stream -- never io.out, io.err, a --json
 // envelope, the audit log or the logger.
+
+import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import os from "node:os";
@@ -18,6 +20,7 @@ import {
 } from "../recovery-code.js";
 import { auditLogPath } from "../secrets-audit.js";
 import { isSameFilePath, parseSecretsArgs, runSecrets, SECRETS_USAGE } from "../secrets-cmd.js";
+import { decryptEntry, encryptEntry } from "../secrets-crypto.js";
 import {
   createVaultV3,
   getSecret,
@@ -34,6 +37,12 @@ import {
   type VaultFile,
   vaultPath,
 } from "../secrets-vault.js";
+import {
+  clearRememberedUnlockCache,
+  type RememberOptions,
+  recallVaultUnlock,
+  vaultUnlockPath,
+} from "../vault-remember.js";
 
 // The default for every test here is "an agent drives this process", pinned
 // in process.env, so a vault created at a fake terminal never waits on a code
@@ -919,8 +928,11 @@ describe("secrets recover", () => {
     const r = await runSecrets({ action: "recover", home, io: t.io, env: {}, json: true, noRecovery: true }, io);
     expect(r.exitCode).toBe(0);
     expect(await opensWith(NEW_PASS)).toBe(true);
+    // --no-recovery on a vault that had a code drops it: the same
+    // recovery-dropped line rotate --no-recovery writes, after the nudge.
     expect(errJson()).toEqual([
       expect.objectContaining({ warning: "vault-recovered", passphrase_source: "prompt", stale_env_set: true }),
+      expect.objectContaining({ warning: "recovery-dropped", path: vaultPath(home) }),
     ]);
 
     // And with no old env var at all, the stale flag is false.
@@ -935,6 +947,7 @@ describe("secrets recover", () => {
     expect(r2.exitCode).toBe(0);
     expect(errJson()).toEqual([
       expect.objectContaining({ warning: "vault-recovered", passphrase_source: "env", stale_env_set: false }),
+      expect.objectContaining({ warning: "recovery-dropped", path: vaultPath(home) }),
     ]);
   });
 
@@ -1480,6 +1493,436 @@ describe("reset and the wrong-passphrase hint point at recover when there is a c
     expect(without.exitCode).toBe(1);
     expect(errText()).not.toContain("secrets recover");
     expect(errText()).toContain("`yaw-mcp secrets reset` moves this vault aside");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Forgot the passphrase: the two ways out, end to end. `recover` (with the
+// code) keeps everything; `reset` (with neither credential) gives the entries
+// up, says so, and needs a deliberate human act or --force. Neither leaves a
+// way to READ the old entries without the old passphrase or code -- the
+// unlock a device remembered included.
+// ---------------------------------------------------------------------------
+describe("forgot the passphrase: reset and recover", () => {
+  /** "One OS user's store" for the remembered unlock (see vault-remember.test.ts). */
+  function rememberWith(): RememberOptions {
+    const k = randomBytes(32);
+    return {
+      env: {},
+      sealer: {
+        backend: "fake",
+        seal: async (plaintext, ref) => JSON.stringify(encryptEntry(plaintext, k, ref)),
+        unseal: async (blob, ref) => decryptEntry(JSON.parse(blob), k, ref),
+      },
+    };
+  }
+  const asideFiles = (): string[] =>
+    readdirSync(nodePath.dirname(vaultPath(home))).filter((f) => f.includes(".reset-"));
+
+  it("reset refuses in an AI agent session, even at a terminal, without --force", async () => {
+    await seedV3(false);
+    const before = readFileSync(vaultPath(home), "utf8");
+    const t = terminal(["RESET\r", `${NEW_PASS}\r`, `${NEW_PASS}\r`]);
+    const r = await runSecrets({ action: "reset", home, io: t.io, env: { CLAUDECODE: "1" } }, io);
+    expect(r.exitCode).toBe(2);
+    expect(errText()).toContain(
+      "refusing to reset the vault from an AI agent session (CLAUDECODE is set) without --force",
+    );
+    // Refused before the prompt: the scripted RESET was never read.
+    expect(t.stdin.pending).toBe(3);
+    expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
+    expect(asideFiles()).toEqual([]);
+  });
+
+  it("reset refuses with no terminal and no --force", async () => {
+    await seedV3(false);
+    const before = readFileSync(vaultPath(home), "utf8");
+    const r = await runSecrets({ action: "reset", passphrase: NEW_PASS, home, io: noTerminal(), env: {} }, io);
+    expect(r.exitCode).toBe(2);
+    expect(errText()).toContain("refusing to reset the vault without confirmation");
+    expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
+    expect(asideFiles()).toEqual([]);
+  });
+
+  it("reset says plainly that it recovers nothing, and anything but RESET changes nothing", async () => {
+    await seedV3(false);
+    const before = readFileSync(vaultPath(home), "utf8");
+    const t = terminal(["yes\r"]);
+    const r = await runSecrets({ action: "reset", home, io: t.io, env: {} }, io);
+    expect(r.exitCode).not.toBe(0);
+    expect(t.screen.text()).toContain("holds 2 entries: GH, NPM");
+    expect(t.screen.text()).toContain(
+      "A reset does NOT recover anything: without the passphrase or a recovery code, these secrets are lost.",
+    );
+    expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
+    expect(asideFiles()).toEqual([]);
+    expect(auditKinds()).toEqual([]);
+  });
+
+  it("reset wipes: an empty, usable vault under the new passphrase; the old file is kept aside", async () => {
+    await seedV3(true);
+    const t = terminal(["reset\r", `${NEW_PASS}\r`, `${NEW_PASS}\r`, rightGroup, rightGroup]);
+    const r = await runSecrets({ action: "reset", home, io: t.io, env: {} }, io);
+    expect(r.exitCode).toBe(0);
+    expect(Object.keys((await onDisk()).entries)).toEqual([]);
+    expect(await opensWith(NEW_PASS)).toBe(true);
+    expect(await opensWith(PASS)).toBe(false);
+    expect(auditKinds()).toEqual(["vault-reset", "recovery-issued"]);
+
+    // Usable: a secret goes in and comes back out under the new passphrase.
+    lock();
+    const set = await runSecrets({ action: "set", name: "GH", value: "ghp_again", passphrase: NEW_PASS, home }, io);
+    expect(set.exitCode).toBe(0);
+    io.out.mockReset();
+    lock();
+    const get = await runSecrets({ action: "get", name: "GH", passphrase: NEW_PASS, home }, io);
+    expect(get.exitCode).toBe(0);
+    expect(outText()).toContain("ghp_again");
+
+    // Kept, not deleted -- and still sealed: only the OLD passphrase opens it.
+    const [aside] = asideFiles();
+    const asidePath = nodePath.join(nodePath.dirname(vaultPath(home)), aside);
+    expect(await opensWith(PASS, asidePath)).toBe(true);
+    expect(await opensWith(NEW_PASS, asidePath)).toBe(false);
+  });
+
+  it("reset --force with no terminal drops the code and records it", async () => {
+    await seedV3(true);
+    const r = await runSecrets(
+      { action: "reset", force: true, passphrase: NEW_PASS, home, io: noTerminal(), env: {} },
+      io,
+    );
+    expect(r.exitCode).toBe(0);
+    expect(auditKinds()).toEqual(["vault-reset", "recovery-removed"]);
+  });
+
+  it("after a reset, the unlock the device remembered opens nothing -- not even put back by hand", async () => {
+    await seedV3(false);
+    const rememberOptions = rememberWith();
+    const signedIn = await runSecrets({ action: "unlock", passphrase: PASS, home, rememberOptions }, io);
+    expect(signedIn.exitCode).toBe(0);
+    const recordPath = vaultUnlockPath(vaultPath(home));
+    const record = readFileSync(recordPath, "utf8");
+    const oldVault = await onDisk();
+
+    const r = await runSecrets(
+      { action: "reset", force: true, passphrase: NEW_PASS, home, io: noTerminal(), env: {}, rememberOptions },
+      io,
+    );
+    expect(r.exitCode).toBe(0);
+    expect(existsSync(recordPath)).toBe(false);
+
+    // An attacker (or a backup tool) restoring the old record gains nothing:
+    // it is bound to the old vault's key slot, and the new vault rejects it.
+    writeFileSync(recordPath, record);
+    clearRememberedUnlockCache();
+    expect(await recallVaultUnlock(vaultPath(home), await onDisk(), rememberOptions)).toBeNull();
+    expect(existsSync(recordPath)).toBe(false);
+    // (It did open the OLD vault -- which is why reset removes it.)
+    writeFileSync(recordPath, record);
+    clearRememberedUnlockCache();
+    expect(await recallVaultUnlock(vaultPath(home), oldVault, rememberOptions)).not.toBeNull();
+  });
+
+  it("recover with the code keeps every entry and forgets the remembered unlock", async () => {
+    const oldCode = await seedV3(true);
+    const rememberOptions = rememberWith();
+    await runSecrets({ action: "unlock", passphrase: PASS, home, rememberOptions }, io);
+    const recordPath = vaultUnlockPath(vaultPath(home));
+    expect(existsSync(recordPath)).toBe(true);
+
+    const t = terminal([`${oldCode}\r`, `${NEW_PASS}\r`, `${NEW_PASS}\r`, rightGroup, rightGroup]);
+    const r = await runSecrets({ action: "recover", home, io: t.io, env: {}, rememberOptions }, io);
+    expect(r.exitCode).toBe(0);
+    expect(existsSync(recordPath)).toBe(false);
+    const vault = await onDisk();
+    lock();
+    const key = await unlock(vault, NEW_PASS);
+    expect(getSecret(vault, key, "GH")).toBe("ghp_one");
+    expect(getSecret(vault, key, "NPM")).toBe("npm_two");
+    expect(await opensWith(PASS)).toBe(false);
+    expect(await codeOpens(oldCode)).not.toBe(true);
+    expect(auditKinds()).toEqual(["recovery-used", "vault-rekeyed", "recovery-issued"]);
+  });
+
+  // A device that still remembers an unlock is the last thing that can read
+  // the vault a reset moves aside. The user consents knowing that, or not at
+  // all -- and no path here READS an entry with the remembered key.
+  const REMEMBERED_LINE =
+    "This device still remembers an unlock for this vault: until it expires, yaw-mcp servers started here can still read these secrets.";
+
+  it("reset's preamble says the device still remembers an unlock, before RESET is typed", async () => {
+    await seedV3(false);
+    const rememberOptions = rememberWith();
+    await runSecrets({ action: "unlock", passphrase: PASS, home, rememberOptions }, io);
+    const recordPath = vaultUnlockPath(vaultPath(home));
+    const t = terminal(["no\r"]);
+    const r = await runSecrets({ action: "reset", home, io: t.io, env: {}, rememberOptions }, io);
+    expect(r.exitCode).toBe(1);
+    const screen = t.screen.text();
+    expect(screen).toContain(REMEMBERED_LINE);
+    expect(screen).toContain("A reset discards that too. Copy out anything you need first");
+    expect(screen).toContain("this CLI cannot read an entry without the passphrase or a recovery code.");
+    expect(screen.indexOf(REMEMBERED_LINE)).toBeLessThan(screen.indexOf("Type RESET to continue"));
+    // Declined: the remembered unlock is still there, and no value was shown.
+    expect(existsSync(recordPath)).toBe(true);
+    expect(`${screen}${outText()}${errText()}`).not.toContain("ghp_one");
+  });
+
+  it("reset's preamble does not mention a remembered unlock when there is none for this vault", async () => {
+    await seedV3(false);
+    const t = terminal(["no\r"]);
+    const r = await runSecrets({ action: "reset", home, io: t.io, env: {}, rememberOptions: rememberWith() }, io);
+    expect(r.exitCode).toBe(1);
+    expect(t.screen.text()).toContain("A reset does NOT recover anything");
+    expect(t.screen.text()).not.toContain("still remembers an unlock");
+  });
+
+  it("reset --force says so on stderr, as a warning line under --json", async () => {
+    await seedV3(false);
+    const rememberOptions = rememberWith();
+    await runSecrets({ action: "unlock", passphrase: PASS, home, rememberOptions }, io);
+    io.out.mockReset();
+    const r = await runSecrets(
+      { action: "reset", force: true, passphrase: NEW_PASS, home, io: noTerminal(), env: {}, rememberOptions },
+      io,
+    );
+    expect(r.exitCode).toBe(0);
+    expect(errText()).toContain(`yaw-mcp secrets reset: ${REMEMBERED_LINE}`);
+    expect(outText()).toContain("This device was signed out");
+
+    // Same again under --json: one warning object, and no prose line on stdout.
+    await runSecrets({ action: "unlock", passphrase: NEW_PASS, home, rememberOptions }, io);
+    io.out.mockReset();
+    io.err.mockReset();
+    const j = await runSecrets(
+      {
+        action: "reset",
+        force: true,
+        passphrase: "a-third-passphrase-entirely",
+        home,
+        io: noTerminal(),
+        env: {},
+        json: true,
+        rememberOptions,
+      },
+      io,
+    );
+    expect(j.exitCode).toBe(0);
+    expect(errJson().find((l) => l.warning === "remembered-unlock-discarded")?.hint).toContain(REMEMBERED_LINE);
+    expect(outText()).not.toContain("signed out");
+  });
+
+  // rotate, recover and the `recovery` commands re-key the vault and forget
+  // the remembered unlock; the user is told only when one was really cleared.
+  const SIGNED_OUT =
+    "This device was signed out: the unlock it remembered was for the old key and has been forgotten.\n";
+
+  it("rotate and `recovery remove` say the device was signed out only when an unlock was cleared", async () => {
+    await seedV3(true);
+    const rememberOptions = rememberWith();
+    const rotate = (from: string, to: string) =>
+      runSecrets(
+        {
+          action: "rotate",
+          passphrase: from,
+          newPassphrase: to,
+          noRecovery: true,
+          home,
+          io: noTerminal(),
+          env: {},
+          rememberOptions,
+        },
+        io,
+      );
+    // Nothing remembered: nothing to say.
+    expect((await rotate(PASS, NEW_PASS)).exitCode).toBe(0);
+    expect(outText()).not.toContain("signed out");
+
+    await runSecrets({ action: "unlock", passphrase: NEW_PASS, home, rememberOptions }, io);
+    io.out.mockReset();
+    expect((await rotate(NEW_PASS, PASS)).exitCode).toBe(0);
+    expect(outText()).toContain(SIGNED_OUT);
+    expect(existsSync(vaultUnlockPath(vaultPath(home)))).toBe(false);
+
+    // `recovery remove` needs a code to remove: put one back by hand.
+    rmSync(vaultPath(home));
+    await seedV3(true);
+    await runSecrets({ action: "unlock", passphrase: PASS, home, rememberOptions }, io);
+    io.out.mockReset();
+    const removed = await runSecrets(
+      {
+        action: "recovery",
+        recoverySub: "remove",
+        force: true,
+        passphrase: PASS,
+        home,
+        io: noTerminal(),
+        rememberOptions,
+      },
+      io,
+    );
+    expect(removed.exitCode).toBe(0);
+    expect(outText()).toContain(SIGNED_OUT);
+  });
+
+  it("recover says the device was signed out when it cleared a remembered unlock", async () => {
+    const oldCode = await seedV3(true);
+    const rememberOptions = rememberWith();
+    await runSecrets({ action: "unlock", passphrase: PASS, home, rememberOptions }, io);
+    io.out.mockReset();
+    const t = terminal([`${oldCode}\r`, `${NEW_PASS}\r`, `${NEW_PASS}\r`, rightGroup, rightGroup]);
+    const r = await runSecrets({ action: "recover", home, io: t.io, env: {}, rememberOptions }, io);
+    expect(r.exitCode).toBe(0);
+    expect(outText()).toContain(SIGNED_OUT);
+  });
+
+  // `secrets unlock` is the terminal twin of the in-session prompt, and like
+  // the broker it never remembers a passphrase the env supplied.
+  it("unlock verifies an env-supplied passphrase but does not remember it", async () => {
+    await seedV3(false);
+    const rememberOptions = rememberWith();
+    const recordPath = vaultUnlockPath(vaultPath(home));
+    process.env.YAW_MCP_VAULT_PASSPHRASE = PASS;
+    const r = await runSecrets({ action: "unlock", home, io: noTerminal(), rememberOptions }, io);
+    expect(r.exitCode).toBe(1);
+    expect(errText()).toContain(
+      "YAW_MCP_VAULT_PASSPHRASE opens the vault, but a passphrase supplied through the env is never remembered",
+    );
+    expect(errText()).toContain("unset YAW_MCP_VAULT_PASSPHRASE and re-run `yaw-mcp secrets unlock` at a terminal");
+    expect(outText()).toBe("");
+    expect(existsSync(recordPath)).toBe(false);
+
+    // --json: the failure envelope names the reason.
+    io.err.mockReset();
+    const j = await runSecrets({ action: "unlock", home, io: noTerminal(), json: true, rememberOptions }, io);
+    expect(j.exitCode).toBe(1);
+    expect(errJson().at(-1)).toMatchObject({ ok: false, remembered: false, reason: "env-passphrase" });
+    expect(existsSync(recordPath)).toBe(false);
+
+    // A WRONG env passphrase is still reported as wrong, not as "not remembered".
+    io.err.mockReset();
+    process.env.YAW_MCP_VAULT_PASSPHRASE = "not the passphrase at all";
+    const wrong = await runSecrets({ action: "unlock", home, io: noTerminal(), rememberOptions }, io);
+    expect(wrong.exitCode).toBe(1);
+    expect(errText()).not.toContain("never remembered");
+    expect(existsSync(recordPath)).toBe(false);
+  });
+
+  it("unlock does not blame the OS credential store alone when nothing was remembered", async () => {
+    await seedV3(false);
+    const refusing: RememberOptions = {
+      env: {},
+      sealer: {
+        backend: "fake",
+        seal: async () => {
+          throw new Error("store said no");
+        },
+        unseal: async () => {
+          throw new Error("store said no");
+        },
+      },
+    };
+    const r = await runSecrets({ action: "unlock", passphrase: PASS, home, rememberOptions: refusing }, io);
+    expect(r.exitCode).toBe(1);
+    expect(errText()).toContain("the passphrase is right, but the unlock could not be remembered");
+    expect(errText()).toContain(vaultUnlockPath(vaultPath(home)));
+    expect(errText()).toContain("nothing was remembered");
+  });
+
+  it("lock --json reports a device-wide scope when it cleared a remembered unlock", async () => {
+    await seedV3(false);
+    const rememberOptions = rememberWith();
+    await runSecrets({ action: "unlock", passphrase: PASS, home, rememberOptions }, io);
+    io.out.mockReset();
+    const r = await runSecrets({ action: "lock", home, json: true, rememberOptions }, io);
+    expect(r.exitCode).toBe(0);
+    expect(JSON.parse(outText())).toEqual({
+      ok: true,
+      locked: true,
+      scope: "this-device",
+      remembered_unlock_cleared: true,
+      running_servers_affected: false,
+      vault_changed: false,
+    });
+  });
+
+  it("lock does not claim a sign-out when the remembered unlock could not be removed", async () => {
+    await seedV3(false);
+    const rememberOptions = rememberWith();
+    // A record that cannot be unlinked: a non-empty directory at its path.
+    const recordPath = vaultUnlockPath(vaultPath(home));
+    await mkdir(nodePath.join(recordPath, "held"), { recursive: true });
+
+    const r = await runSecrets({ action: "lock", home, rememberOptions }, io);
+    expect(r.exitCode).toBe(1);
+    expect(outText()).not.toContain("Forgot the unlock");
+    expect(errText()).toContain(`could not remove the unlock this device remembered (${recordPath})`);
+    expect(errText()).toContain("this device is still signed in");
+    expect(existsSync(recordPath)).toBe(true);
+
+    io.out.mockReset();
+    io.err.mockReset();
+    const j = await runSecrets({ action: "lock", home, json: true, rememberOptions }, io);
+    expect(j.exitCode).toBe(1);
+    expect(outText()).toBe("");
+    expect(errJson().at(-1)).toMatchObject({
+      ok: false,
+      locked: true,
+      scope: "this-process",
+      remembered_unlock_cleared: false,
+      reason: "remembered-unlock-not-removed",
+      remembered_unlock_path: recordPath,
+    });
+  });
+
+  it("recover --no-recovery drops the code the way rotate does: the audit event and the notice", async () => {
+    const oldCode = await seedV3(true);
+    const t = terminal([`${oldCode}\r`, `${NEW_PASS}\r`, `${NEW_PASS}\r`]);
+    const r = await runSecrets({ action: "recover", home, io: t.io, env: {}, noRecovery: true }, io);
+    expect(r.exitCode).toBe(0);
+    expect(recoveryStatus(await onDisk()).state).toBe("none");
+    expect(auditKinds()).toEqual(["recovery-used", "vault-rekeyed", "recovery-removed"]);
+    expect(errText()).toContain(
+      `yaw-mcp secrets: warning -- the vault at ${vaultPath(home)} no longer has a recovery code: the old code does not open it.`,
+    );
+  });
+
+  it("recover on a vault with one corrupt entry gives a fix that needs no passphrase, and it works", async () => {
+    const oldCode = await seedV3(true);
+    const raw = JSON.parse(readFileSync(vaultPath(home), "utf8"));
+    raw.entries.GH.ciphertext = Buffer.from("not the ciphertext").toString("base64");
+    writeFileSync(vaultPath(home), JSON.stringify(raw));
+    const damaged = readFileSync(vaultPath(home), "utf8");
+
+    const t = terminal([`${oldCode}\r`, `${NEW_PASS}\r`, `${NEW_PASS}\r`]);
+    const r = await runSecrets({ action: "recover", home, io: t.io, env: {}, noRecovery: true }, io);
+    expect(r.exitCode).toBe(1);
+    expect(errText()).toContain('entry "GH" failed to decrypt, but the recovery code is right');
+    expect(errText()).toContain('delete the "GH" key from "entries" in the vault file by hand');
+    expect(errText()).toContain(`The vault file is ${vaultPath(home)}; nothing was changed.`);
+    // `secrets remove` asks for the passphrase this user does not have.
+    expect(errText()).not.toContain("secrets remove GH");
+    expect(errText()).not.toContain("passphrase is right");
+    expect(readFileSync(vaultPath(home), "utf8")).toBe(damaged);
+
+    // Following the advice: the same code then recovers the rest.
+    delete raw.entries.GH;
+    writeFileSync(vaultPath(home), JSON.stringify(raw));
+    lock();
+    const t2 = terminal([`${oldCode}\r`, `${NEW_PASS}\r`, `${NEW_PASS}\r`]);
+    const r2 = await runSecrets({ action: "recover", home, io: t2.io, env: {}, noRecovery: true }, io);
+    expect(r2.exitCode).toBe(0);
+    const vault = await onDisk();
+    lock();
+    const key = await unlock(vault, NEW_PASS);
+    expect(Object.keys(vault.entries)).toEqual(["NPM"]);
+    expect(getSecret(vault, key, "NPM")).toBe("npm_two");
+  });
+
+  it("the usage text names both ways out and reset's gates", () => {
+    expect(SECRETS_USAGE).toMatch(/Forgot the passphrase\?/);
+    expect(SECRETS_USAGE).toMatch(/an AI agent is\s+driving/);
   });
 });
 

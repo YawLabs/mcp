@@ -297,7 +297,7 @@ describe("--json at a terminal: prompts on stderr, stdout only the envelope", ()
     await seedVault();
     const stderr = sink(true);
     const tty = ttyIo(new FakeTTYStdin(["nope\r"]), stderr);
-    const r = await runSecrets({ action: "reset", json: true, home, io: tty }, io);
+    const r = await runSecrets({ action: "reset", env: {}, noRecovery: true, json: true, home, io: tty }, io);
     expect(r.exitCode).toBe(1);
     expect(stderr.text()).toContain("Type RESET to continue: ");
     expect(stderr.text()).toContain("GH");

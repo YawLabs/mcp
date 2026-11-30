@@ -414,7 +414,7 @@ describe("renderScript — powershell", () => {
     expect(s).toContain("if ($argIndex -eq 0) { $completions += @('list', 'match') }");
     expect(s).toContain("if ($argIndex -eq 0) { $completions += @('export') }");
     expect(s).toContain(
-      "if ($argIndex -eq 0) { $completions += @('set', 'get', 'list', 'remove', 'lock', 'rotate', 'reset', 'audit', 'recover', 'recovery') }",
+      "if ($argIndex -eq 0) { $completions += @('set', 'get', 'list', 'remove', 'unlock', 'lock', 'rotate', 'reset', 'audit', 'recover', 'recovery') }",
     );
   });
 

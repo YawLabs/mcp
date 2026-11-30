@@ -2282,6 +2282,10 @@ describe("resolveServerEnv", () => {
   it("throws when YAW_MCP_VAULT_PASSPHRASE is not set and secret refs are present", async () => {
     vi.mocked(hasSecretRefs).mockReturnValue(true);
     delete process.env.YAW_MCP_VAULT_PASSPHRASE;
+    // Primed HERE, not inherited: resolveServerEnv loads the vault before it
+    // looks at the passphrase, and "no vault" is a plain Error rather than the
+    // typed one. Only a vault holding an entry reaches the passphrase check.
+    vi.mocked(loadVault).mockResolvedValue({ version: 1, salt: "abc", entries: { MY_TOKEN: {} } } as any);
 
     const config = makeLocalConfig({ env: { TOKEN: "${secret:MY_TOKEN}" } });
 
@@ -2296,6 +2300,10 @@ describe("resolveServerEnv", () => {
     // cannot be given its env.
     vi.mocked(hasSecretRefs).mockReturnValue(true);
     delete process.env.YAW_MCP_VAULT_PASSPHRASE;
+    // Primed HERE, not inherited: resolveServerEnv loads the vault before it
+    // looks at the passphrase, and "no vault" is a plain Error rather than the
+    // typed one. Only a vault holding an entry reaches the passphrase check.
+    vi.mocked(loadVault).mockResolvedValue({ version: 1, salt: "abc", entries: { MY_TOKEN: {} } } as any);
     vi.mocked(resolveUvSpawn).mockClear();
     vi.mocked(resolveOamSpawn).mockClear();
     _sdkBehavior.stdioConstructions = [];
@@ -2320,6 +2328,10 @@ describe("resolveServerEnv", () => {
     // printing the right words to stderr.
     vi.mocked(hasSecretRefs).mockReturnValue(true);
     delete process.env.YAW_MCP_VAULT_PASSPHRASE;
+    // Primed HERE, not inherited: resolveServerEnv loads the vault before it
+    // looks at the passphrase, and "no vault" is a plain Error rather than the
+    // typed one. Only a vault holding an entry reaches the passphrase check.
+    vi.mocked(loadVault).mockResolvedValue({ version: 1, salt: "abc", entries: { MY_TOKEN: {} } } as any);
 
     const config = makeLocalConfig({ env: { TOKEN: "${secret:MY_TOKEN}", PLAIN: "literal" } });
 
@@ -3831,6 +3843,32 @@ describe("connectToUpstream list-changed chains", () => {
       expect(onListChanged).toHaveBeenCalledTimes(2);
     });
   }
+
+  it("redacts a secret an upstream echoes in a list error, at connect and on every refresh", async () => {
+    // A list error is upstream-written text, and an upstream can quote the
+    // credential it was just handed ("invalid token sk-..."). Every other path
+    // that logs or returns upstream text goes through the redactor; these five
+    // lines -- the two swallowed at connect and the three refresh warns -- used
+    // to write the message as it arrived.
+    const secret = "sk-live-0123456789abcdefghijklmnop";
+    const echo = () => Promise.reject(new Error(`401 from backend: token ${secret} was rejected`));
+    _sdkBehavior.clientListResources = echo;
+    _sdkBehavior.clientListPrompts = echo;
+
+    await connectToUpstream(makeLocalConfig({ env: { API_TOKEN: secret } }), undefined, vi.fn());
+    for (const category of LIST_CHANGED_CATEGORIES) {
+      category.install(echo);
+      await handlerFor(category.schema)({ method: category.method });
+    }
+
+    // All five lines were written (so the absence below is not vacuous), each
+    // still says what failed, and none of them carries the value.
+    const lines = stderr.writes.filter((w) => w.includes("was rejected"));
+    expect(lines.filter((w) => w.includes("Upstream list failed at connect"))).toHaveLength(2);
+    expect(lines.filter((w) => w.includes("Failed to refresh"))).toHaveLength(3);
+    for (const line of lines) expect(line).toContain("API_TOKEN");
+    expect(stderr.writes.join("")).not.toContain(secret);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -5261,6 +5299,10 @@ describe("resolveServerEnv -- wrong passphrase", () => {
   it('still reports reason "missing" when no passphrase exists at all', async () => {
     vi.mocked(hasSecretRefs).mockReturnValue(true);
     delete process.env.YAW_MCP_VAULT_PASSPHRASE;
+    // Primed HERE, not inherited: resolveServerEnv loads the vault before it
+    // looks at the passphrase, and "no vault" is a plain Error rather than the
+    // typed one. Only a vault holding an entry reaches the passphrase check.
+    vi.mocked(loadVault).mockResolvedValue({ version: 1, salt: "abc", entries: { MY_TOKEN: {} } } as any);
 
     const config = makeLocalConfig({ env: { TOKEN: "${secret:MY_TOKEN}" } });
 
@@ -5271,6 +5313,7 @@ describe("resolveServerEnv -- wrong passphrase", () => {
       err = e;
     }
 
+    expect(err).toBeInstanceOf(VaultPassphraseRequiredError);
     expect((err as VaultPassphraseRequiredError).reason).toBe("missing");
   });
 });

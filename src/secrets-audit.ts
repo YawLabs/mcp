@@ -56,6 +56,8 @@ export const VAULT_AUDIT_EVENT_KINDS = [
   "recovery-used",
   "recovery-removed",
   "vault-rekeyed",
+  // `secrets reset`: the vault was moved aside and an empty one started.
+  "vault-reset",
 ] as const;
 export type VaultAuditEventKind = (typeof VAULT_AUDIT_EVENT_KINDS)[number];
 

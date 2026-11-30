@@ -328,7 +328,7 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     name: "secrets",
     description: "Manage stored secrets",
     positional: [
-      ["set", "get", "list", "remove", "lock", "rotate", "reset", "audit", "recover", "recovery"],
+      ["set", "get", "list", "remove", "unlock", "lock", "rotate", "reset", "audit", "recover", "recovery"],
       ["<name>"],
     ],
     after: { recovery: ["new", "remove"] },
