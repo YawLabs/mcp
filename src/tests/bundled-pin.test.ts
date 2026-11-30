@@ -447,12 +447,12 @@ describe("maybeAutoUpgrade -- bundled target", () => {
     );
   });
 
-  it("aligns an AHEAD copy back down, and keys the attempt memo on the bundled version", async () => {
+  it("keys the attempt memo on the bundled version when aligning up", async () => {
     const spawnImpl = vi.fn();
     const recordAttemptImpl = vi.fn();
     await maybeAutoUpgrade({
       ...quiet,
-      currentVersion: "1.3.0",
+      currentVersion: "1.1.18",
       bundledPinImpl: () => pinAt("1.2.0"),
       fetchLatestImpl: async () => "1.3.0",
       recordAttemptImpl,
@@ -460,6 +460,21 @@ describe("maybeAutoUpgrade -- bundled target", () => {
     });
     expect(spawnImpl.mock.calls[0]?.[1]).toEqual(["install", "-g", "--prefix", GLOBAL_PREFIX, "@yawlabs/mcp@1.2.0"]);
     expect(recordAttemptImpl).toHaveBeenCalledWith(GLOBAL_PREFIX, expect.any(String), "1.2.0");
+  });
+
+  it("never DOWNGRADES an ahead copy in the background -- that would undo `--latest` and override Yaw's sync setting", async () => {
+    const spawnImpl = vi.fn();
+    const fetchLatestImpl = vi.fn(async () => "1.3.0");
+    await maybeAutoUpgrade({
+      ...quiet,
+      currentVersion: "1.3.0",
+      bundledPinImpl: () => pinAt("1.2.0"),
+      fetchLatestImpl,
+      spawnImpl,
+    });
+    expect(spawnImpl).not.toHaveBeenCalled();
+    // Nor does it fall through to an npm-latest upgrade past the bundled copy.
+    expect(fetchLatestImpl).not.toHaveBeenCalled();
   });
 
   it("without a pin, a current copy still follows npm's latest as before", async () => {

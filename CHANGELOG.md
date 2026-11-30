@@ -10,7 +10,7 @@ A Yaw Terminal machine carries two copies of this package: the one inside the ap
 
 - `yaw-mcp upgrade` plans the exact bundled version -- `npm install -g @yawlabs/mcp@<bundled>` -- and calls the install stale whenever it DIFFERS from it, so a copy that was moved past the bundled one is planned back down. At the bundled version it exits 0 and says why npm's newer release is not offered. The verdict needs no registry, so it holds offline too. `--json` gains a `bundled` field.
 - `yaw-mcp upgrade --run --latest` (new flag) installs npm's latest anyway, and says Yaw Terminal realigns the copy at its next launch.
-- The background self-upgrade aligns a global copy to the bundled version, in either direction, through the same prefix, lock and attempt-memo gates, and returns without asking the registry when the copy already matches.
+- The background self-upgrade moves a global copy that is BEHIND up to the bundled version, through the same prefix, lock and attempt-memo gates, and returns without asking the registry when the copy already matches. A copy AHEAD of it (an `upgrade --run --latest` or a manual install) is left alone: the downgrade is Yaw Terminal's, under its global-sync setting, so `--latest` is not silently undone at the next serve start.
 
 The pin is trusted only when its entry still exists, classifies as the app-bundled copy (`app.asar.unpacked`), is not on a translocated or AppImage mount, and sits in a package whose `package.json` names `@yawlabs/mcp`; the version is read from that `package.json`, never from the pin, and must be an exact `x.y.z[-pre]` before it reaches a command line. Without a pin -- a machine with no Yaw Terminal, or one older than the writer -- nothing changes.
 

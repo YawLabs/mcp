@@ -19,10 +19,12 @@
 //
 // On a Yaw Terminal machine (a valid bundled-copy pin, bundled-pin.ts) a
 // global install's target is the version Yaw bundles instead of npm's latest:
-// no registry fetch, nothing to do when the copy already matches, and an
-// exact-version install -- upgrade OR downgrade -- when it does not. That is
-// what stops this check from moving the global copy past the bundled one,
-// which Yaw would only revert at its next launch.
+// no registry fetch, nothing to do when the copy already matches or is AHEAD
+// (only `upgrade --run --latest` or a manual install puts it there, and the
+// downgrade is Yaw's, under its global-sync setting), and an exact-version
+// install UP to it when the copy is behind. That is what stops this check from
+// moving the global copy past the bundled one, which Yaw would only revert at
+// its next launch.
 //
 // Never blocks serving: the registry fetch has a short timeout, the npm
 // spawn's stdio is ignored (no parent I/O contention), and the whole
@@ -130,6 +132,7 @@ import { isWin32TransientFsError } from "./atomic-write.js";
 import { type BundledPin, defaultReadBundledPin } from "./bundled-pin.js";
 import { stripInternalSecretsFromEnv } from "./internal-secret-env.js";
 import { log } from "./logger.js";
+import { compareVersions } from "./oam-spawn.js";
 import { isFeatureDisabled, isTestSandbox } from "./opt-out-env.js";
 // No cycle: upgrade-cmd reaches back into this module only through dynamic
 // imports (defaultRunningPrefix, the prefix quoters and the --run lock), so
@@ -1022,13 +1025,26 @@ export async function maybeAutoUpgrade(deps: AutoUpgradeDeps = {}): Promise<void
   // one version, and a background `@latest` install here is exactly how the
   // global copy used to drift past the bundled one. The target is local, so
   // the registry is not asked at all, and a copy already on it stops here.
-  // A copy on another version -- behind OR ahead -- is aligned below with the
-  // same lock, memo and prefix gates as an upgrade. Read only for the global
-  // methods: no other method spawns anything.
+  // A copy BEHIND it is aligned up below with the same lock, memo and prefix
+  // gates as an upgrade. A copy AHEAD of it is left alone: the only ways there
+  // are an explicit `upgrade --run --latest` or a manual `npm i -g`, and the
+  // downgrade belongs to Yaw Terminal, which honours its global-sync setting
+  // ('off' = report only). Downgrading from here would silently undo
+  // `--latest` at the next serve start and override that setting. Read only
+  // for the global methods: no other method spawns anything.
   const pin = GLOBAL_UPGRADE_METHODS.includes(method) ? (deps.bundledPinImpl ?? defaultReadBundledPin)() : null;
   if (pin !== null) {
     const plan = buildUpgradePlan({ current, latest: null, method, bundled: pin.version });
     if (!plan.stale) return;
+    const bare = current.startsWith("v") ? current.slice(1) : current;
+    if (compareVersions(bare, pin.version) > 0) {
+      log(
+        "info",
+        "yaw-mcp is ahead of the copy Yaw Terminal bundles; not downgrading in the background (Yaw Terminal realigns it at launch unless its global-sync setting is off)",
+        { current, bundled: pin.version, method },
+      );
+      return;
+    }
     installGlobalCopy({ deps, method, argvPath, current, target: pin.version, bundled: true });
     return;
   }
@@ -1133,7 +1149,7 @@ export async function maybeAutoUpgrade(deps: AutoUpgradeDeps = {}): Promise<void
 
 /** The global-install half of maybeAutoUpgrade, shared by its two targets:
  *  npm's latest (a stale copy, `bundled: false`) and the version Yaw Terminal
- *  bundles (`bundled: true`, either direction). Only the target and the
+ *  bundles (`bundled: true`, a copy behind it). Only the target and the
  *  package spec differ; every gate -- the prefix trace, the name-only-marker
  *  check, the attempt memo, the lock -- is the same code for both. */
 function installGlobalCopy(opts: {
