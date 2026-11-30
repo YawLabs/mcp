@@ -305,6 +305,13 @@ describe("formatHealthWarning -- credential scrubbing", () => {
     expect(scrubForWarning("GITHUB_API_KEY: zzzz9999zzzz")).toBe("GITHUB_API_KEY: <redacted>");
   });
 
+  it("treats passphrase as a secret name, in every spelling", () => {
+    expect(scrubForWarning("passphrase: hunter2hunter2")).toBe("passphrase: <redacted>");
+    expect(scrubForWarning("YAW_MCP_VAULT_PASSPHRASE=hunter2hunter2")).toBe("YAW_MCP_VAULT_PASSPHRASE=<redacted>");
+    expect(scrubForWarning("pass-phrase=hunter2hunter2")).toBe("pass-phrase=<redacted>");
+    expect(scrubForWarning("key_pass_phrase=hunter2hunter2")).toBe("key_pass_phrase=<redacted>");
+  });
+
   it("does not over-scrub a prefixed name that is not a credential", () => {
     // Over-scrubbing is as bad a regression as leaking (see the 502 case
     // above). The prefix run has to END in a secret name that is itself
@@ -536,9 +543,14 @@ describe("formatHealthWarning -- credential scrubbing", () => {
   it("stays linear on a long collapsed line", () => {
     // The unbounded prefix group was O(n^2) against a hyphen-joined run: 784 ms
     // on 64 KB, and the message is stored, so it recurred on every discover().
-    const kebab = `token=${"a-".repeat(32_000)}`;
+    // The BARE chain is the one that reaches that path: with no secret name in
+    // front, the prefix group is retried from every hyphen. Behind `token=` the
+    // same chain is swallowed whole as the value and the group never rescans,
+    // so that form alone stays fast with the bound removed.
+    const bare = "a-".repeat(32_000);
+    const kebab = `token=${bare}`;
     const pairs = "token=abc123 ".repeat(20_000);
-    for (const input of [kebab, pairs]) {
+    for (const input of [bare, kebab, pairs]) {
       const t0 = performance.now();
       scrubForWarning(input);
       expect(performance.now() - t0, `${input.length} bytes`).toBeLessThan(2000);

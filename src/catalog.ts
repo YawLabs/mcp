@@ -15,6 +15,7 @@
 
 import { withoutControls } from "./ascii.js";
 import { suggestCatalogSlugs } from "./catalog-search.js";
+import { createStreamWriter } from "./logger.js";
 
 const DEFAULT_CATALOG_URL = "https://yaw.sh/data/mcp-catalog.json";
 /** Exported so the timeout test advances its fake clock by THIS value rather
@@ -174,7 +175,8 @@ function warnIfCatalogStale(body: unknown, opts: CatalogFetchDeps): void {
   if (Number.isNaN(generated)) return;
   const ageDays = Math.floor(((opts.now?.() ?? Date.now()) - generated) / 86_400_000);
   if (ageDays < CATALOG_STALE_AFTER_DAYS) return;
-  const warn = opts.warn ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const writeErr = createStreamWriter(process.stderr);
+  const warn = opts.warn ?? ((line: string) => writeErr(`${line}\n`));
   warn(
     `yaw-mcp: note: the Yaw MCP catalog was generated ${stamp.slice(0, 10)} (${ageDays} days ago); its entries may be out of date.`,
   );

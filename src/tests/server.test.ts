@@ -274,10 +274,17 @@ describe("ConnectServer", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    // Two operator knobs change what cases in this describe observe: the
+    // auto-warm cases assert on a path isAutoActivateEnabled() switches off,
+    // and the pruned-echo case on output YAW_MCP_PRUNE_RESPONSES=0 leaves
+    // unpruned. Blank reads as the documented default (ON) for both.
+    vi.stubEnv("YAW_MCP_AUTO_ACTIVATE", "");
+    vi.stubEnv("YAW_MCP_PRUNE_RESPONSES", "");
     server = new ConnectServer();
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await server.shutdown();
   });
 
@@ -8599,10 +8606,14 @@ describe("missing-credential elicitation", () => {
     vi.mocked(connectToUpstream).mockReset();
     vi.mocked(disconnectFromUpstream).mockReset();
     vi.clearAllMocks();
+    // vaultPassphrase() falls back to this variable, so a shell exporting it
+    // would fail the "did NOT reach the vault slot" assertion below.
+    vi.stubEnv("YAW_MCP_VAULT_PASSPHRASE", undefined);
     server = new ConnectServer();
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await server.shutdown();
   });
 
@@ -10787,6 +10798,9 @@ describe("the result cap's warning and the health counter describe one call", ()
 
   afterEach(async () => {
     vi.unstubAllEnvs();
+    // The case below spies process.stderr.write; left installed it swallows
+    // stderr for every later test in the file.
+    vi.restoreAllMocks();
     await server.shutdown();
   });
 
@@ -11410,6 +11424,9 @@ describe("cold tool-list readers share mergeToolCache's resolution", () => {
     const createMessage = vi.fn();
     priv.server.createMessage = createMessage;
     const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    // The notice is an info-level line; LOG_LEVEL=warn/error in the shell
+    // would drop it. Blank reads as the default level.
+    vi.stubEnv("LOG_LEVEL", "");
     try {
       await priv.handleDispatch("manage github issues", 1);
       await priv.handleDispatch("manage github issues", 1);
@@ -11419,6 +11436,7 @@ describe("cold tool-list readers share mergeToolCache's resolution", () => {
       expect(notices).toHaveLength(1);
       expect(createMessage).not.toHaveBeenCalled();
     } finally {
+      vi.unstubAllEnvs();
       write.mockRestore();
       resetNoSamplingNotice();
     }

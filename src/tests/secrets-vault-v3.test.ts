@@ -53,6 +53,7 @@ import {
   VAULT_RECOVERY_SLOT_DAMAGED_ERROR,
   VAULT_SLOT_DAMAGED_ERROR,
   VAULT_WRONG_PASSPHRASE_ERROR,
+  VaultEntryUndecryptableError,
   type VaultFile,
   type VaultLoadWarning,
   vaultCheckAad,
@@ -747,8 +748,18 @@ describe("every re-key leaves the old passphrase, old code and old backup unable
       entries: { github: { ...vault.entries.github, ciphertext: Buffer.from("nope").toString("base64") } },
     };
     const snapshot = JSON.stringify(corrupt);
-    await expect(rekeyVault(corrupt, dek, "q", { recovery: true, operation: "recover" })).rejects.toThrow(
-      /^recover aborted: entry "github" failed to decrypt, but the passphrase is right.*re-run recover\.$/,
+    // recover holds the recovery code, not the passphrase: its message must
+    // not claim the passphrase was proven, nor send the user to `secrets
+    // remove`, which asks for the passphrase they are recovering from losing.
+    const recoverErr = await rekeyVault(corrupt, dek, "q", { recovery: true, operation: "recover" }).catch((e) => e);
+    expect(recoverErr).toBeInstanceOf(VaultEntryUndecryptableError);
+    expect((recoverErr as VaultEntryUndecryptableError).entryName).toBe("github");
+    expect((recoverErr as Error).message).toMatch(
+      /^recover aborted: entry "github" failed to decrypt, but the recovery code is right.*delete the "github" key from "entries" in the vault file by hand.*re-run recover/,
+    );
+    expect((recoverErr as Error).message).not.toMatch(/passphrase is right|secrets remove github/);
+    await expect(rekeyVault(corrupt, dek, "q", { recovery: true })).rejects.toThrow(
+      /^rotate aborted: entry "github" failed to decrypt, but the passphrase is right.*`yaw-mcp secrets remove github`.*re-run rotate\.$/,
     );
     expect(JSON.stringify(corrupt)).toBe(snapshot);
     await expect(rekeyVault(vault, generateDek(), "q", { recovery: false })).rejects.toThrow(

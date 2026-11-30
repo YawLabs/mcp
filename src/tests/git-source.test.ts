@@ -1030,12 +1030,58 @@ describe("the GIT_ASKPASS helper", () => {
         GIT_ASKPASS: askpass,
         YAW_MCP_GIT_USERNAME: "x-access-token",
         YAW_MCP_GIT_TOKEN: token,
+        YAW_MCP_GIT_HOST: "example.com",
       },
     });
     expect(r.status, r.stderr).toBe(0);
     expect(r.stdout).toContain("username=x-access-token\n");
     expect(r.stdout).toContain(`password=${token}\n`);
     expect(readFileSync(askpass, "utf8")).not.toContain("t0k");
+  });
+
+  it("answers only a prompt for the repo's own https host", () => {
+    const askpass = writeAskpassHelper(dir);
+    // Run through git's own sh, as git runs it: `git -c alias.x=!...` hands
+    // the alias to the sh git was built with, on Windows too. The alias name
+    // must not be a git command: Git for Windows ships a git-askpass that
+    // would run instead and open a dialog.
+    const ask = (prompt: string, host = "example.com"): string => {
+      const r = spawnSync("git", ["-c", 'alias.yaw-helper-probe=!"$GIT_ASKPASS" "$YAW_PROMPT"', "yaw-helper-probe"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_ASKPASS: askpass,
+          YAW_PROMPT: prompt,
+          YAW_MCP_GIT_USERNAME: "x-access-token",
+          YAW_MCP_GIT_TOKEN: "t0k",
+          YAW_MCP_GIT_HOST: host,
+        },
+      });
+      expect(r.status, r.stderr).toBe(0);
+      return r.stdout;
+    };
+    // The prompts git prints, with and without a username, port and path.
+    expect(ask("Username for 'https://example.com': ")).toBe("x-access-token\n");
+    expect(ask("Password for 'https://x-access-token@example.com': ")).toBe("t0k\n");
+    expect(ask("Password for 'https://git@example.com:8443': ")).toBe("t0k\n");
+    expect(ask("Password for 'https://git@Example.COM/acme/x.git': ")).toBe("t0k\n");
+    expect(ask("Password for 'https://git@[::1]:8443': ", "[::1]")).toBe("t0k\n");
+    // Another host, however much of the right one its prompt carries.
+    for (const prompt of [
+      "Password for 'https://x-access-token@evil.example': ",
+      "Username for 'https://evil.example': ",
+      "Password for 'https://git@example.com.evil.example': ",
+      "Password for 'https://git@evil.example/x@example.com/y': ",
+      "Password for 'https://git@evil.example:8443/https://example.com': ",
+      "Password for 'https://example.com@evil.example': ",
+      "Password for 'http://git@example.com': ",
+      "Enter passphrase for key '/home/u/.ssh/id_ed25519': ",
+      "",
+    ]) {
+      expect(ask(prompt), prompt).toBe("");
+    }
+    // No host to compare with: nothing is answered.
+    expect(ask("Password for 'https://git@example.com': ", "")).toBe("");
   });
 
   it.skipIf(process.platform === "win32")("restores the exec bit on a helper left without it (POSIX modes)", () => {

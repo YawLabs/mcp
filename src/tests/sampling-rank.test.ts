@@ -711,8 +711,15 @@ describe("bestOfNViaSampling", () => {
       return { content: { type: "text", text: "github" } };
     });
     const server = mockServer({ sampling: {} }, createMessage);
+    mockLog.mockClear();
     const out = await bestOfNViaSampling(server, "intent", candidates, 3);
     expect(out).toBe("github");
+    // A genuine client-side rejection IS reported, once, with its message.
+    // Also the positive control for the own-abort test below: the same filter
+    // there has to be able to see this line for its absence to mean anything.
+    const warns = mockLog.mock.calls.filter(([level, msg]) => level === "warn" && msg === "Best-of-N sample failed");
+    expect(warns).toHaveLength(1);
+    expect(warns[0]?.[2]).toEqual({ error: "upstream refused" });
   });
 
   it("passes an abort signal + per-request timeout to every sample and aborts them when the race ends", async () => {
@@ -750,19 +757,19 @@ describe("bestOfNViaSampling", () => {
     // has already returned. Warning there emits up to MAX_SAMPLES lines per
     // timed-out dispatch that blame the client LLM for yaw-mcp's own
     // cancellation -- the operator reads a healthy client as failing.
+    // Asserted on the mocked log() itself: ../logger.js is mocked file-wide, so
+    // nothing reaches stderr and a stderr spy here could never see the line.
     vi.useFakeTimers();
-    vi.stubEnv("LOG_LEVEL", "debug"); // a warn WOULD be written if one happened
-    const writes: string[] = [];
-    vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
-      if (typeof chunk === "string") writes.push(chunk);
-      else if (Buffer.isBuffer(chunk)) writes.push(chunk.toString("utf8"));
-      return true;
-    });
+    mockLog.mockClear();
     try {
+      let rejected = 0;
       const createMessage = vi.fn().mockImplementation(
         (_params: unknown, options: { signal: AbortSignal }) =>
           new Promise<unknown>((_resolve, reject) => {
-            options.signal.addEventListener("abort", () => reject(new Error("aborted by yaw-mcp")));
+            options.signal.addEventListener("abort", () => {
+              rejected++;
+              reject(new Error("aborted by yaw-mcp"));
+            });
           }),
       );
       const server = mockServer({ sampling: {} }, createMessage as unknown as (params: unknown) => Promise<unknown>);
@@ -771,10 +778,13 @@ describe("bestOfNViaSampling", () => {
       expect(await resultPromise).toBeNull();
       // Let the aborted samples' rejections land in sampleOnce's catch.
       await vi.advanceTimersByTimeAsync(0);
-      expect(writes.join("")).not.toContain("Best-of-N sample failed");
+      // Premise: every sample really was rejected by the teardown abort, so
+      // sampleOnce's catch ran three times and stayed quiet each time.
+      expect(rejected).toBe(3);
+      expect(
+        mockLog.mock.calls.filter(([level, msg]) => level === "warn" && msg === "Best-of-N sample failed"),
+      ).toEqual([]);
     } finally {
-      vi.restoreAllMocks();
-      vi.unstubAllEnvs();
       vi.useRealTimers();
     }
   });

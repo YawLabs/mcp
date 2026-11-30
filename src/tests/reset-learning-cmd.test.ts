@@ -497,7 +497,7 @@ describe("parseResetLearningArgs", () => {
     expect(r.kind).toBe("error");
   });
 
-  it("decides solely on the first arg (zero-arg-only contract; argv[1..] are not inspected)", () => {
+  it("inspects every arg in order: the first help flag or unknown arg decides", () => {
     // A help flag in position 0 wins regardless of trailing args.
     expect(parseResetLearningArgs(["--help", "extra", "--bogus"]).kind).toBe("help");
     // A non-help first arg errors on THAT arg; a later --help does not rescue it.
@@ -507,6 +507,21 @@ describe("parseResetLearningArgs", () => {
       expect(r.error).toContain('"--bogus"');
       expect(r.error).not.toContain('"--help"');
     }
+  });
+
+  it("does not let a bypass flag in argv[0] hide what follows it", () => {
+    // The case the parser's own comment calls out: a first-arg-only parser
+    // returns ok/force for this and runs the irreversible delete past a typo.
+    const typo = parseResetLearningArgs(["--force", "--nope"]);
+    expect(typo.kind).toBe("error");
+    if (typo.kind === "error") expect(typo.error).toContain('"--nope"');
+    for (const bypass of ["--force", "-y", "--yes"]) {
+      expect(parseResetLearningArgs([bypass, "stray"]).kind, `${bypass} stray`).toBe("error");
+      // Help after a bypass flag is still help, never a delete.
+      expect(parseResetLearningArgs([bypass, "--help"]).kind, `${bypass} --help`).toBe("help");
+    }
+    // Repeated / mixed bypass spellings are all known flags: still ok + force.
+    expect(parseResetLearningArgs(["-y", "--yes", "--force"])).toEqual({ kind: "ok", options: { force: true } });
   });
 });
 

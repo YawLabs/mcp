@@ -324,15 +324,40 @@ describe("gradeOutcomeViaSampling", () => {
     }
   });
 
-  it("returns null on timeout", async () => {
+  // Regression: the timeout wrapper resolved null on ANY rejection, so the
+  // "sampling failed" warn was reachable only by a synchronous throw. A client
+  // that advertised sampling and then declined every request left a user who
+  // opted in with no sign that no grade ever landed.
+  it("warns ONCE per process when the sampling request is rejected", async () => {
+    resetNoSamplingNotice();
+    mockLog.mockClear();
+    const server = mockServer({ sampling: {} }, async () => {
+      throw new Error("declined");
+    });
+    expect(await gradeOutcomeViaSampling(server, ctx)).toBeNull();
+    expect(await gradeOutcomeViaSampling(server, ctx)).toBeNull();
+    const warns = mockLog.mock.calls.filter(([level]) => level === "warn");
+    expect(warns).toHaveLength(1);
+    expect(warns[0][1]).toMatch(/sampling failed/);
+    expect(warns[0][2]).toEqual({ error: "declined" });
+    resetNoSamplingNotice();
+  });
+
+  it("returns null on timeout, and warns", async () => {
+    resetNoSamplingNotice();
+    mockLog.mockClear();
     vi.useFakeTimers();
     try {
       const server = mockServer({ sampling: {} }, () => new Promise(() => {})); // never resolves
       const p = gradeOutcomeViaSampling(server, ctx);
       await vi.advanceTimersByTimeAsync(4000);
       expect(await p).toBeNull();
+      const warns = mockLog.mock.calls.filter(([level]) => level === "warn");
+      expect(warns).toHaveLength(1);
+      expect(warns[0][2]).toEqual({ error: expect.stringMatching(/timed out/) });
     } finally {
       vi.useRealTimers();
+      resetNoSamplingNotice();
     }
   });
 

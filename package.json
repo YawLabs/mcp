@@ -1,6 +1,6 @@
 {
   "name": "@yawlabs/mcp",
-  "version": "1.1.18",
+  "version": "1.2.0",
   "mcpName": "io.github.YawLabs/mcp",
   "description": "MCP gateway: one local install fronts every MCP server for Claude Code, Cursor, and VS Code.",
   "license": "SEE LICENSE IN LICENSE.md",
@@ -33,7 +33,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@modelcontextprotocol/server": "~2.4.0",
-    "@yawlabs/mcp-compliance": "^0.20.4",
+    "@yawlabs/mcp-compliance": "0.21.5",
     "jsonc-parser": "^3.3.1",
     "smol-toml": "~1.9.0",
     "undici": "^6.27.0"

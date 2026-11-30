@@ -470,7 +470,8 @@ if (subcommand === "compliance") {
 
   Secrets:
     secrets <action>         Manage the local encrypted secret vault: set,
-                             get, list, remove, lock, rotate, reset, audit.
+                             get, list, remove, unlock, lock, rotate, reset,
+                             audit, recover, recovery.
                              Reference a stored value from any server's env
                              as \${secret:NAME}.
 
@@ -627,10 +628,24 @@ if (subcommand === "compliance") {
                                yaw-mcp entry in your MCP client config), not
                                in the upstream server's -- it is stripped
                                from every child env. A client that supports
-                               MCP elicitation prompts for it instead, for
-                               that session only. Manage entries with
+                               MCP elicitation prompts for it instead; the
+                               passphrase typed there is held for that
+                               session only, and the unlock is remembered
+                               (next entry). Manage entries with
                                \`yaw-mcp secrets\`; when it is set, \`secrets
                                reset\` keys the fresh vault it creates under it.
+    YAW_MCP_VAULT_REMEMBER_DAYS   How many days this device remembers a vault
+                               unlock (the vault KEY, sealed by your OS
+                               account's credential store), so later sessions
+                               do not ask for the passphrase. Default 30; a
+                               whole number 0-365, more is capped at 365.
+                               \`0\` turns it off, and so does an invalid value
+                               (anything that is not a whole number), with a
+                               warning. While an unlock is remembered, any
+                               process running as you can obtain the vault
+                               key. \`yaw-mcp secrets lock\` forgets it. A
+                               passphrase from YAW_MCP_VAULT_PASSPHRASE is
+                               never remembered.
     YAW_MCP_VAULT_PASSPHRASE_NEW  The NEW passphrase for \`yaw-mcp secrets
                                rotate\`, so a re-wrap can run without a TTY.
                                Read only by \`rotate\`; without it (and

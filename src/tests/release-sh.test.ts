@@ -237,6 +237,15 @@ const STUB_HELPERS = [
 ].join("\n");
 
 /**
+ * release.sh's own shell options (its `set` line). An extracted block that runs
+ * without them proves less than it looks: a command that would abort the real
+ * script under `set -e` / `pipefail`, or an unset variable under `set -u`,
+ * just falls through to the next line and the case stays green. Lead a
+ * top-level-block harness with this, and define every variable the block reads.
+ */
+const STRICT_MODE = "set -Eeuo pipefail";
+
+/**
  * Git for Windows' gawk reads files in text mode and drops the CR of a CRLF
  * line before a rule sees it (measured: `printf 'ab\r\n'` reads as length 2),
  * so a CRLF test passes there whether or not the script strips the CR. Every
@@ -542,6 +551,7 @@ describe("release.sh npm auth guard", () => {
 
   function run(opts: { stdout: string; stderr: string; rc: number; alreadyPublished: string }): RunResult {
     const body = [
+      STRICT_MODE,
       STUB_HELPERS,
       'VERSION="0.81.0"',
       `ALREADY_PUBLISHED="${opts.alreadyPublished}"`,
@@ -614,6 +624,7 @@ describe("release.sh git fetch gate", () => {
 
   function run(opts: { fetchRc: number; lsRemote: string; tracking: string; allowStale?: boolean }): RunResult {
     const body = [
+      STRICT_MODE,
       STUB_HELPERS,
       // git stub: fetch exits as directed, ls-remote and rev-parse answer from
       // the scenario. Anything else is not reached by this block.
@@ -687,7 +698,7 @@ describe("release.sh version-ordering guard", () => {
   const dir = newTmp("release-ver-");
 
   function run(env: Record<string, string>): RunResult {
-    const body = [STUB_HELPERS, block, 'echo "CONTINUED"'].join("\n");
+    const body = [STRICT_MODE, STUB_HELPERS, block, 'echo "CONTINUED"'].join("\n");
     return runBash(body, dir, env);
   }
 
@@ -721,7 +732,14 @@ describe("release.sh version-ordering guard", () => {
   const capture = extractBlock("LATEST_NPM_RC=0", "fi");
 
   function runFrom(fnBody: string, env: Record<string, string> = {}): RunResult {
-    const body = [STUB_HELPERS, `npm_latest_version() { ${fnBody}; }`, capture, block, 'echo "CONTINUED"'].join("\n");
+    const body = [
+      STRICT_MODE,
+      STUB_HELPERS,
+      `npm_latest_version() { ${fnBody}; }`,
+      capture,
+      block,
+      'echo "CONTINUED"',
+    ].join("\n");
     return runBash(body, dir, { RESUMING: "false", ALLOW_UNVERIFIED_VERSION: "", ...env });
   }
 
@@ -847,6 +865,7 @@ describe("release.sh tag-at-HEAD guard", () => {
 
   function run(opts: { tagSha: string | null; headSha: string; published: string }): RunResult {
     const body = [
+      STRICT_MODE,
       STUB_HELPERS,
       'VERSION="0.81.0"',
       `current_head_sha() { echo "${opts.headSha}"; }`,
@@ -1242,6 +1261,7 @@ describe("release.sh MCP-registry read-back", () => {
 
   function run(hitOnTry: number | null, alreadyListed = false, gatewayRetried = false): RunResult {
     const body = [
+      STRICT_MODE,
       STUB_HELPERS,
       'VERSION="0.81.0"',
       `MCP_ALREADY_LISTED=${alreadyListed}`,
@@ -1408,7 +1428,7 @@ describe("release.sh npm wait budget pre-flight", () => {
   const dir = newTmp("release-budget-");
 
   function run(env: Record<string, string>): RunResult {
-    const body = [STUB_HELPERS, block, 'echo "BUDGET=$NPM_WAIT_BUDGET"'].join("\n");
+    const body = [STRICT_MODE, STUB_HELPERS, block, 'echo "BUDGET=$NPM_WAIT_BUDGET"'].join("\n");
     return runBash(body, dir, env);
   }
 
@@ -1476,6 +1496,7 @@ describe("release.sh step-5 npm wait", () => {
 
   function run(hitOnRead: number | null, budget = "180"): RunResult {
     const body = [
+      STRICT_MODE,
       STUB_HELPERS,
       // The fail path exposes the counters too: without this, "reads once at a
       // budget of 0" could not tell one read from none.
@@ -3101,6 +3122,7 @@ describe("release.sh origin/main sync guard", () => {
       }
     }
     const body = [
+      STRICT_MODE,
       STUB_HELPERS,
       'VERSION="9.9.9"',
       `RESUMING=${resuming}`,

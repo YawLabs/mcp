@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GIT_LOCK_NAME } from "../git-source.js";
 import { isRegistrySpec, type OamProbe } from "../oam-spawn.js";
@@ -39,6 +40,7 @@ import {
   sidecarsRoot,
 } from "../sidecars-cmd.js";
 import type { UpstreamServerConfig } from "../types.js";
+import { ENV } from "./git-fixture.js";
 
 /** A stand-in oam probe. Injected so the "will anything READ this tree" note
  *  does not depend on whether the machine running the suite has oam -- and so
@@ -1590,13 +1592,17 @@ describe("runSidecarsInstall", () => {
     // held and the build must not start; it is released and the build runs
     // (and takes its OWN gitRoot/.lock, which is why the two do not contend).
     const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+    // A file:// URL to a repo that does not exist, inside this test's own
+    // home: the unblocked run below really does run `git clone`, and it has to
+    // fail on this machine's disk rather than on whatever the network does
+    // with a remote host.
     const gitServer = {
       id: "2",
       name: "G",
       namespace: "fx",
       type: "local",
       transport: "stdio",
-      git: { url: "https://example.com/acme/fx.git", commit: COMMIT, entry: "dist/index.js" },
+      git: { url: pathToFileURL(join(home, "no-such-repo.git")).href, commit: COMMIT, entry: "dist/index.js" },
     };
     writeBundles([FETCH_SERVER, gitServer]);
     const root = sidecarsRoot(home);
@@ -1611,6 +1617,11 @@ describe("runSidecarsInstall", () => {
         isTTY: false,
         out: () => {},
         runNpm: async () => 0,
+        // git-fixture's ENV: no user or system git config and no caller GIT_*,
+        // so the clone below cannot pick up the operator's credential helper
+        // or URL rewrites. And no real `oam --version` for the closing note.
+        env: ENV,
+        oamProbe: noOam,
       });
 
     try {
@@ -1630,6 +1641,9 @@ describe("runSidecarsInstall", () => {
     // Holder gone: the build proceeds, and its lock is not left behind either.
     const unblocked = await run();
     expect(unblocked.exitCode, unblocked.lines.join("\n")).toBe(1);
+    // The build really started this time -- without this the three checks
+    // around it would also hold for a run that never reached git at all.
+    expect(unblocked.lines.join("\n")).toContain("Git sources:");
     expect(existsSync(join(gitRoot(home), GIT_LOCK_NAME)), "the git builder released its own lock").toBe(false);
     expect(existsSync(join(root, SIDECARS_LOCK_NAME)), "the CLI released its own take").toBe(false);
   }, 60_000);

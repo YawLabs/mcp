@@ -377,20 +377,29 @@ function filterStringArray(
  *  - user-global only: a project file ships through a checkout; an empty
  *    allow-list there is a deliberate "this repo uses no servers" statement
  *    and keeps its fail-closed meaning.
- *  - file must be otherwise bare: `blocked`/`blockedTools`/`token`/
- *    `apiBase`/`version` beyond the scaffold's own show the user edited
- *    the file, so the empty list may be their deliberate choice too.
- *  - on-disk content must equal the in-memory parse: the load that read it
- *    is minutes old at most (loadYawMcpConfig memoizes nothing here), and
- *    the guard makes the rewrite a read-check-write on the same bytes.
+ *  - file must be otherwise bare: `version` and the retired `token`/
+ *    `apiBase` are the scaffold's own keys and do not count. ANY other key
+ *    (`$schema`, `blocked`, `blockedTools`, `installNudge`, an unknown one)
+ *    shows the user edited the file, so the empty list may be their
+ *    deliberate choice too and is left alone.
+ *  - not under a read-only load (readConfigAt): diagnostics report the
+ *    file as it stands rather than edit it.
+ *
+ *  The shape test cannot tell a hand-written `{ "servers": [] }` (with or
+ *  without `version`) from the scaffold, so that file is healed too, and a
+ *  deliberate lockdown becomes allow-all. That is why readConfigAt pushes a
+ *  warning when the heal fires, naming the file and the spelling that
+ *  survives (any other key beside the list).
+ *
+ *  The rewrite is NOT a read-check-write: it edits the `raw` text this load
+ *  read a moment earlier and writes it back with no re-read, so an edit
+ *  landing in that window is overwritten.
  *
  *  NOT a policy decision reversal: isAllowed keeps its "empty allows
- *  nothing" semantics for every file that arrives with the key set through
- *  any path other than this scaffold. What this heals is the one machine-
- *  written shape that predates the semantics. Runs before resolution so
- *  the very first load after upgrading is already healed. Never throws:
- *  failure to heal degrades to the pre-heal behavior (the refusal message
- *  names the file and the fix).
+ *  nothing" semantics for every file that does not match this shape. Runs
+ *  before resolution so the very first load after upgrading is already
+ *  healed. Never throws: failure to heal degrades to the pre-heal behavior
+ *  (the refusal message names the file and the fix).
  */
 export function isTokenEraEmptyServersScaffold(
   parsed: Record<string, unknown>,
@@ -499,6 +508,13 @@ async function readConfigAt(
       // Re-read the healed object: drop every reference to the removed key
       // so the rest of this function evaluates the file as it now stands.
       obj = heal.obj;
+      // Announced, not just logged: the edit turns "allow nothing" into
+      // "allow everything", and a hand-written bare `{ "servers": [] }` is
+      // indistinguishable from the scaffold. Fires once -- the key is gone
+      // on the next load.
+      warnings.push(
+        `${path}: removed an empty 'servers' list left by an old yaw-mcp installer -- it allowed no servers at all, so every server not denied is allowed again. If you wrote that empty list on purpose, put "servers": [] back beside any other key (for example "blocked": []) and it will be kept.`,
+      );
     }
   }
 

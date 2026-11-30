@@ -16,7 +16,7 @@
 // adapter is what refuses a write into a file Cline could not read.
 
 import { isAbsolute, join, resolve } from "node:path";
-import { defineTarget, type PathBase, type SiteSpec } from "./install-target-model.js";
+import { defineTarget, type ImportView, type PathBase, type SiteSpec } from "./install-target-model.js";
 
 /** The Cline VS Code extension's publisher.extension id, which names its
  *  globalStorage directory. One constant, because it appears in five paths. */
@@ -188,6 +188,20 @@ function normalizeClineEntry(stored: unknown): unknown {
   return { ...(transport as Record<string, unknown>), ...rest };
 }
 
+/** One stored Cline entry as `import` reads it: the folded entry, exactly
+ *  what the no-hook default hands over, plus the one fact that is Cline's own
+ *  spelling -- `disabled: true` is a server the user switched off, and
+ *  `import` writes it `"isActive": false` instead of starting it.
+ *
+ *  Read off the FOLDED entry, so the flag counts in either form; only the
+ *  boolean `true` does, the same type rule `carryClineFields` applies. */
+function clineImportView(stored: Record<string, unknown>): ImportView {
+  const folded = normalizeClineEntry(stored) as Record<string, unknown>;
+  const view: ImportView = { entry: folded };
+  if (folded.disabled === true) view.disabled = true;
+  return view;
+}
+
 export const CLINE_TARGET = defineTarget({
   clientId: "cline",
   label: "Cline",
@@ -201,6 +215,7 @@ export const CLINE_TARGET = defineTarget({
   entry: {
     carry: carryClineFields,
     normalize: normalizeClineEntry,
+    forImport: clineImportView,
   },
   hooks: {
     // Cline's entries can carry `${env:NAME}`, but there is no inputs block

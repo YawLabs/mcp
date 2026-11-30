@@ -17,6 +17,37 @@ The pin is trusted only when its entry still exists, classifies as the app-bundl
 **Added -- doctor's COPIES section**
 
 `yaw-mcp doctor` lists every yaw-mcp copy the machine runs: the bundled one (from the pin), the one doctor runs from, and the tree each client's `oam run` entry launches, each with its `package.json` version. A global or bundled running copy, or a client's tree, on a different version from the bundled one is a warning (exit 2) naming the copy and the command that aligns it; npx and project copies are listed but not compared, since Yaw Terminal does not align them. `doctor --json` carries the same data as `copies`, and each client row gains `launchOamEntry`. On a Yaw Terminal machine the UPGRADE AVAILABLE hint for a global copy points at updating Yaw Terminal (or `upgrade --run --latest`) instead of `upgrade --run`, which would only realign it.
+## 1.2.0
+
+**Added -- a vault unlock is remembered on the device, so a new session no longer asks for the passphrase**
+
+Every MCP client session starts its own yaw-mcp process, and the vault passphrase was held in that process's memory only, so each session -- each pane -- asked again unless the passphrase sat in plaintext in the client config. A passphrase that unlocks the vault, typed into the in-session page or at the new `yaw-mcp secrets unlock`, is now remembered for 30 days (not sliding): the vault KEY, never the passphrase, is sealed by the OS user's protected store (Windows DPAPI, macOS Keychain, Linux Secret Service through `secret-tool` when a D-Bus session exists) and kept beside the vault in `~/.yaw-mcp/vault-unlock.json`. The record is bound to the vault's key slot and re-verified against the vault on every use, so a rotated, recovered or reset vault -- or a record copied from another vault or OS account -- opens nothing; a corrupt, expired or foreign record is treated as "nothing remembered" and the normal prompt appears. A host with no usable store remembers nothing; there is no plaintext fallback. A passphrase supplied through `YAW_MCP_VAULT_PASSPHRASE` is never remembered, by the server or by `secrets unlock`.
+
+The off switch is `YAW_MCP_VAULT_REMEMBER_DAYS=0` (a whole number up to 365 sets the window; any other value is treated as off, with a warning), and `yaw-mcp secrets lock` -- a no-op from the CLI until now -- signs the device out, as do `rotate`, `recover`, `reset` and `recovery new|remove`. The trade-off, stated in the README's threat model: while an unlock is remembered the vault is as strong as the OS login rather than the passphrase, and any process running as the user, including any MCP server yaw-mcp starts, can obtain the vault key. `status --json` and `doctor --json` gain `vault.unlockSource` (`env` / `remembered` / `none`); `status` no longer reports a vault the broker can open as locked, and doctor's locked-vault note names `yaw-mcp secrets unlock` beside the env var.
+
+**Changed -- the forgot-the-passphrase exits say what they do, and `reset` is harder to run by accident**
+
+The in-session passphrase page and its wrong-passphrase message now point at the two ways out: `secrets recover` with the recovery code (nothing lost) and `secrets reset` without it (the stored secrets are given up). `reset` refuses in an AI agent session at a terminal without `--force`, says outright that it recovers nothing, warns when the device still remembers an unlock (the last thing able to read the secrets being wiped), and writes a `vault-reset` audit event. `recover` on a vault with one undecryptable entry no longer tells the user to run `secrets remove` -- which needs the lost passphrase -- and names the entry to delete from the vault file by hand instead; `recover --no-recovery` now writes the `recovery-removed` audit event and prints the notice `rotate` prints. `secrets lock` exits 1 and says so when the remembered unlock could not be removed.
+
+**Fixed -- secrets and tokens kept out of places they could leak**
+
+The diagnostic scrubber treats `passphrase` as a secret name, so `YAW_MCP_VAULT_PASSPHRASE=...` in a warning, a persisted pre-warm failure or a proxy error is redacted like `password` is. An upstream's resources/list or prompts/list error -- at connect and on every list_changed refresh -- is logged through the same secret redactor as tools/list errors. The git askpass helper answers only an https prompt for the repo's own host, so a token is no longer handed to a different host that prompts during clone or checkout.
+
+**Fixed -- launch identity, install and import correctness**
+
+An unknown runner flag (`npx --no-install pkg-a stdio`) no longer promotes the package's first argument to a strong identity shared by unrelated servers -- blocking one namespace blocked the other; both readings are weak, the exact launch is the strong identity, and `--no-install` and podman's `--replace` / `--rmi` / `--no-hosts` are known booleans. On a POSIX global install the persisted `oam run` entry is `dist/index.js` again, not the extensionless `bin/yaw-mcp` shim that heal could never recognise. A Cline server marked `disabled: true` imports as inactive, as a Codex `enabled = false` entry does. An unloadable client config's parse detail stays on one line in doctor rows and refusals. `add --git --project` remedies name the project file instead of advising user-global `remove` / `set`, and Ctrl+C at "Store it now?" exits 130 with nothing written instead of carrying on.
+
+**Fixed -- commands that crashed, hung or misreported**
+
+`doctor --json` exited 1 with no JSON on an out-of-range `savedAt` / `lastUsedAt` in `state.json`; those now emit `null` (`reliability[].lastUsedAt` is `string | null`). Response pruning's trailing-whitespace pass was quadratic on a long interior run of spaces and could freeze the broker for a minute on one tool result; it is a linear scan. `yaw-mcp heal` and the catalog's stale-snapshot note no longer die on an unhandled EPIPE when piped into a reader that exits. `audit` on Windows refuses a spawn config whose command or args contain whitespace or a double quote instead of launching it mis-split and caching the wrong grade, and its doc says it grades the configured command rather than the broker's rewritten launch. The reward grader logs, once, when a sampling request is rejected or times out. The token-era `servers: []` heal now surfaces as a warning, and the config schema and README state the exception.
+
+**Fixed -- `completion powershell` install line and script headers**
+
+The documented `yaw-mcp completion powershell >> $PROFILE` corrupted an existing UTF-8 profile on Windows PowerShell 5.1, which appends UTF-16 with `>>`; the usage, the script header and the README now say `| Add-Content $PROFILE`, and the four generated scripts are pure ASCII.
+
+**Tests -- 40 tests that could not fail, leaked state or depended on the host were made honest**
+
+A read-through of the suite fixed vacuous assertions, tests that passed with the behavior under test deleted, tests that read (and in two cases could rewrite) the developer's real client configs or `~/.yaw-mcp`, unpinned `LOG_LEVEL` / platform assumptions, a real `git clone` of example.com, and release.sh block harnesses that ran without `set -Eeuo pipefail`. No user-facing change.
 
 **Fixed -- a token-era `{"servers": []}` in `~/.yaw-mcp/config.json` no longer locks every server, healed on load**
 

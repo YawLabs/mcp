@@ -414,7 +414,7 @@ describe("renderScript — powershell", () => {
     expect(s).toContain("if ($argIndex -eq 0) { $completions += @('list', 'match') }");
     expect(s).toContain("if ($argIndex -eq 0) { $completions += @('export') }");
     expect(s).toContain(
-      "if ($argIndex -eq 0) { $completions += @('set', 'get', 'list', 'remove', 'lock', 'rotate', 'reset', 'audit', 'recover', 'recovery') }",
+      "if ($argIndex -eq 0) { $completions += @('set', 'get', 'list', 'remove', 'unlock', 'lock', 'rotate', 'reset', 'audit', 'recover', 'recovery') }",
     );
   });
 
@@ -820,6 +820,24 @@ describe("runCompletion", () => {
       // on `lines` rather than on the sink.
       expect(r.lines).toEqual([script]);
     }
+  });
+
+  it("emits pure-ASCII scripts and documents a PowerShell install that appends in the profile's encoding", () => {
+    // Windows PowerShell 5.1 decodes a native command's stdout with the OEM
+    // codepage, so a non-ASCII byte in the script (the header used to carry an
+    // em-dash) lands in the profile as mojibake. And `>> $PROFILE` there
+    // appends UTF-16LE whatever the file already is, so an existing UTF-8
+    // profile ended up NUL-interleaved and the completer did not parse.
+    for (const shell of ["bash", "zsh", "fish", "powershell"] as const) {
+      const nonAscii = renderScript(shell)
+        .split("\n")
+        .filter((l) => /[^\x20-\x7e]/.test(l));
+      expect(nonAscii, `${shell}: non-ASCII or control characters in the generated script`).toEqual([]);
+    }
+    const install = "yaw-mcp completion powershell | Add-Content $PROFILE";
+    expect(COMPLETION_USAGE).toContain(install);
+    expect(renderScript("powershell")).toContain(`# Install: ${install}`);
+    expect(COMPLETION_USAGE).not.toContain(">> $PROFILE");
   });
 
   it("writes distinct scripts for each shell", async () => {

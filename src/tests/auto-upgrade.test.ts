@@ -1463,13 +1463,18 @@ describe("runsUnderNpmConfigPrefix", () => {
 
 /** Every default EXCEPT the fetch and the spawn, injected as no-ops. The
  *  describe below turns the harness guard off to reach the real registry
- *  probe, so these are what keep the memo and lock defaults off the machine. */
+ *  probe, so these are what keep the memo and lock defaults off the machine.
+ *  `npmPrefixImpl` belongs here for the same reason: with the guard off the
+ *  shared npmGlobalPrefix no longer answers null, so a stale global-npm run
+ *  would spawn `npm prefix -g` through the mocked child_process and arm its
+ *  3 s kill timer against a fake child that never closes. */
 const REAL_FETCH_DEPS = {
   checkedRecentlyImpl: () => null,
   recordCheckImpl: () => {},
   attemptedRecentlyImpl: () => false,
   recordAttemptImpl: () => {},
   acquireLockImpl: () => () => {},
+  npmPrefixImpl: async () => null,
 };
 
 /** Minimal duck-typed stand-in for the two members fetchLatestVersion uses. */
@@ -1485,9 +1490,10 @@ describe("fetchLatestVersion -- the built-in registry probe", () => {
     // yaw-mcp spawned by some downstream suite from running a real
     // `npm install -g`. These tests are about the real probe, so the gate
     // is lifted for their duration -- and lifting it lifts the SAME gate on
-    // every other default (the memos, the lock), which is why each call
-    // below injects REAL_FETCH_DEPS: with the harness guard off, an
-    // un-injected default would write a memo into the real tmpdir.
+    // every other default (the memos, the lock, the `npm prefix -g` probe),
+    // which is why each call below injects REAL_FETCH_DEPS: with the harness
+    // guard off, an un-injected default would write a memo into the real
+    // tmpdir or spawn the probe.
     vi.stubEnv("VITEST", "");
   });
 
@@ -1515,6 +1521,12 @@ describe("fetchLatestVersion -- the built-in registry probe", () => {
     // hot path; without a signal the check could stall startup indefinitely.
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(spawnImpl).toHaveBeenCalledWith("npm", PREFIXED_NPM_ARGS, RELEASE_LOCK);
+    // The upgrade spawn is injected, so NOTHING may reach the mocked
+    // child_process. This is the run that gets as far as the `npm prefix -g`
+    // comparison with the harness guard off: a recorded call here is a default
+    // REAL_FETCH_DEPS failed to inject (the probe arms a real 3 s kill timer
+    // on a fake child that has no kill()).
+    expect(cp.calls).toHaveLength(0);
   });
 
   it.each([

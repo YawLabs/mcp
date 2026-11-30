@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { cpus, homedir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
@@ -41,6 +42,7 @@ import {
   VAULT_CHECK_CORRUPT_ERROR,
   VAULT_SLOT_DAMAGED_ERROR,
   vaultCheckCorruptHint,
+  vaultKeyId,
   vaultPath,
   vaultVerifiesPassphrases,
 } from "./secrets-vault.js";
@@ -55,6 +57,7 @@ import {
 } from "./types.js";
 import { sanitizeUpstreamInstructions } from "./upstream-instructions.js";
 import { resolveUvSpawn } from "./uv-bootstrap.js";
+import { recallVaultUnlock, rememberVaultUnlock } from "./vault-remember.js";
 
 /**
  * Thrown when a server's env carries `${secret:...}` refs and NO passphrase
@@ -128,7 +131,9 @@ class InvalidResolvedValueError extends Error {
  *  `process.env` would be one strip-list bug away from every upstream child.
  *  Keeping it here means the child env physically cannot carry it, whatever
  *  the strip list says. Session-scoped by construction -- the process exits,
- *  it is gone; nothing writes it to disk. */
+ *  it is gone; nothing writes the PASSPHRASE to disk. What carries a sign-in
+ *  into the next session is the vault KEY, sealed by the OS user store
+ *  (vault-remember.ts; see unlockForResolve). */
 let sessionVaultPassphrase: string | null = null;
 
 /** Record a passphrase supplied by the user this session. Empty clears, so a
@@ -381,6 +386,32 @@ export async function resolveServerEnv(
   return resolved;
 }
 
+const MASKED_PASSPHRASE_HMAC_KEY = randomBytes(32);
+
+/** The passphrase this process last watched FAIL against a vault that a
+ *  remembered unlock then opened, as an HMAC over the vault's key id and the
+ *  passphrase under a key that exists only in this process -- never the
+ *  passphrase. unlock() caches successes only, so without this every resolve
+ *  in that state re-runs the whole KDF just to fail again; it is also what
+ *  keeps the warning about it to one per process (per vault key and
+ *  passphrase, so a different mistake is still reported). */
+let maskedWrongPassphrase: string | null = null;
+
+/** Null when the vault has no key id to bind to (nothing is memoised then). */
+function wrongPassphraseDigest(vault: Parameters<typeof vaultKeyId>[0], passphrase: string): string | null {
+  try {
+    const keyId = vaultKeyId(vault);
+    if (keyId === null) return null;
+    return createHmac("sha256", MASKED_PASSPHRASE_HMAC_KEY)
+      .update(keyId, "utf8")
+      .update("\0")
+      .update(passphrase, "utf8")
+      .digest("base64");
+  } catch {
+    return null;
+  }
+}
+
 /** resolveServerEnv's passphrase + unlock step, for a vault that holds at
  *  least one entry. Throws the prompt-driving VaultPassphraseRequiredError
  *  ("missing" / "invalid") or the corrupt-marker hand-fix; returns the
@@ -394,6 +425,13 @@ async function unlockForResolve(
 ): Promise<Buffer> {
   const passphrase = vaultPassphrase();
   if (typeof passphrase !== "string" || passphrase.length === 0) {
+    // No passphrase in this process -- but an earlier session may have
+    // unlocked this vault and left a remembered unlock (vault-remember.ts):
+    // the vault key, sealed by the OS user store. It is verified against the
+    // vault before it is returned, and anything stale or unreadable answers
+    // null, which falls through to the prompt exactly as before.
+    const remembered = await recallVaultUnlock(vaultPath(), vault);
+    if (remembered) return remembered;
     // `namespace` rides along with the keys. Without it this line says a
     // server is waiting on the vault without saying WHICH, and on a config
     // with several credentialed servers that is the only fact the reader
@@ -425,6 +463,15 @@ async function unlockForResolve(
   // (vaultCheckCorruptHint), so a failed activation says how to repair it.
   // Anything else here is a decrypt failure, which is what a wrong passphrase
   // looks like.
+  //
+  // A passphrase already seen to fail for this vault key, with a remembered
+  // unlock standing in for it (see the catch below), goes to the remembered
+  // unlock first instead of through the KDF again. If that no longer answers
+  // (expired, `secrets lock`), the passphrase is tried as usual.
+  if (maskedWrongPassphrase !== null && wrongPassphraseDigest(vault, passphrase) === maskedWrongPassphrase) {
+    const remembered = await recallVaultUnlock(vaultPath(), vault);
+    if (remembered) return remembered;
+  }
   let key: Buffer;
   try {
     key = await unlock(vault, passphrase);
@@ -440,6 +487,27 @@ async function unlockForResolve(
     // names the CLI repair (`yaw-mcp secrets recover`); the recovery code
     // itself is never taken over MCP.
     if (msg === VAULT_SLOT_DAMAGED_ERROR) throw new Error(msg);
+    // A wrong passphrase (a stale YAW_MCP_VAULT_PASSPHRASE, say) does not
+    // outrank an unlock this device still remembers for the vault as it is
+    // now: the remembered key is bound to the current key slot and verified.
+    const remembered = await recallVaultUnlock(vaultPath(), vault);
+    if (remembered) {
+      // Said once: otherwise the misconfiguration is invisible until the
+      // remembered unlock expires or is forgotten, and then surfaces as an
+      // "invalid" prompt with nothing in the log leading up to it.
+      const digest = wrongPassphraseDigest(vault, passphrase);
+      if (digest === null || digest !== maskedWrongPassphrase) {
+        maskedWrongPassphrase = digest;
+        log(
+          "warn",
+          sessionVaultPassphrase === null
+            ? "YAW_MCP_VAULT_PASSPHRASE is stale or wrong: it does not unlock the vault. The unlock this device remembers was used instead -- fix or unset the variable"
+            : "The vault passphrase given this session does not unlock the vault. The unlock this device remembers was used instead",
+          { namespace },
+        );
+      }
+      return remembered;
+    }
     log("warn", "Vault passphrase did not unlock the vault", { namespace, keys: refKeys });
     throw new VaultPassphraseRequiredError(
       `vault locked: the passphrase available to yaw-mcp does not unlock the vault (${msg})`,
@@ -448,6 +516,20 @@ async function unlockForResolve(
       "invalid",
       subject,
     );
+  }
+  // A passphrase the user TYPED this session (it verified, or it would not be
+  // the session passphrase) is the sign-in to carry into later sessions:
+  // remember the unlock so the next yaw-mcp process does not ask again. Not
+  // for the env var -- that already persists wherever the operator put it.
+  // One attempt per vault key per process, whatever its outcome.
+  //
+  // NOT awaited: sealing is an OS-store round trip that can take the store's
+  // whole deadline (a locked keyring waiting on its own prompt), and the
+  // server being started needs the key, not the record. rememberVaultUnlock
+  // never rejects (the catch is belt and braces) and copies `key` before its
+  // first await, so the caller is free to zero this one.
+  if (sessionVaultPassphrase !== null && passphrase === sessionVaultPassphrase) {
+    void rememberVaultUnlock(vaultPath(), vault, key).catch(() => undefined);
   }
   return key;
 }
@@ -2799,6 +2881,13 @@ async function connectToUpstreamOnce(
       releaseChains = resolve;
     });
 
+    // Every list-error line below is upstream-written text -- a JSON-RPC error
+    // message or an HTTP error body -- and an upstream can echo the env value
+    // or request header it was just handed. Read lazily, so it sees the map as
+    // it stands when the error arrives; the handlers outlive this function and
+    // keep the closure alive with them.
+    const redactListError = (text: string): string => redactSecretsInOutput(text, resolvedServerEnv);
+
     if (onListChanged) {
       // A chain carries at most TWO steps: the one at its head (in flight, or
       // about to be) plus ONE queued behind it. Serializing alone did not
@@ -2834,7 +2923,7 @@ async function connectToUpstreamOnce(
           } catch (err) {
             log("warn", "Failed to refresh tools from upstream", {
               namespace: config.namespace,
-              error: err instanceof Error ? err.message : String(err),
+              error: redactListError(err instanceof Error ? err.message : String(err)),
             });
           }
         }),
@@ -2856,7 +2945,7 @@ async function connectToUpstreamOnce(
           } catch (err) {
             log("warn", "Failed to refresh resources from upstream", {
               namespace: config.namespace,
-              error: err instanceof Error ? err.message : String(err),
+              error: redactListError(err instanceof Error ? err.message : String(err)),
             });
           }
         }),
@@ -2869,7 +2958,7 @@ async function connectToUpstreamOnce(
           } catch (err) {
             log("warn", "Failed to refresh prompts from upstream", {
               namespace: config.namespace,
-              error: err instanceof Error ? err.message : String(err),
+              error: redactListError(err instanceof Error ? err.message : String(err)),
             });
           }
         }),
@@ -2896,8 +2985,8 @@ async function connectToUpstreamOnce(
         // closedBeforeReady path) observe. The wrapper adds a heartbeat, not
         // concurrency.
         const t = await fetchToolsFromUpstream(client, config.namespace, { allowMissingToolsCapability: true });
-        const r = await fetchResourcesFromUpstream(client, config.namespace);
-        const pr = await fetchPromptsFromUpstream(client, config.namespace);
+        const r = await fetchResourcesFromUpstream(client, config.namespace, { redact: redactListError });
+        const pr = await fetchPromptsFromUpstream(client, config.namespace, { redact: redactListError });
         return [t, r, pr] as const;
       },
     );
@@ -2984,6 +3073,11 @@ export async function disconnectFromUpstream(connection: UpstreamConnection): Pr
  *  what "unsupported capability" means at connect time. */
 export interface FetchListOptions {
   throwOnError?: boolean;
+  /** Applied to the upstream's error text before the swallow path logs it
+   *  (warnSwallowedListError). connectToUpstream passes its secret redactor.
+   *  Not applied to the `throwOnError` throw: that caller logs the message
+   *  itself and redacts it there. */
+  redact?: (text: string) => string;
 }
 
 /** Follow MCP list-endpoint pagination (`nextCursor`) and return the
@@ -3094,7 +3188,7 @@ export async function fetchResourcesFromUpstream(
   } catch (err) {
     // Server may not support resources — that's fine at connect time.
     if (!opts.throwOnError) {
-      warnSwallowedListError(err, namespace, "resources/list");
+      warnSwallowedListError(err, namespace, "resources/list", opts.redact);
       return [];
     }
     const message = err instanceof Error ? err.message : String(err);
@@ -3135,7 +3229,7 @@ export async function fetchPromptsFromUpstream(
   } catch (err) {
     // Server may not support prompts — that's fine at connect time.
     if (!opts.throwOnError) {
-      warnSwallowedListError(err, namespace, "prompts/list");
+      warnSwallowedListError(err, namespace, "prompts/list", opts.redact);
       return [];
     }
     const message = err instanceof Error ? err.message : String(err);
@@ -3158,13 +3252,21 @@ function isMethodNotFound(err: unknown): boolean {
  *  error, a server that has the capability and failed) still yields an empty
  *  inventory, but says so: otherwise a server whose resources or prompts went
  *  missing leaves no trace of why. The message is truncated because it is
- *  upstream-written text of no fixed length. */
-function warnSwallowedListError(err: unknown, namespace: string, endpoint: string): void {
+ *  upstream-written text of no fixed length -- AFTER `redact` has run, since
+ *  the redactor matches whole values and a secret cut at the 300th character
+ *  would no longer match. */
+function warnSwallowedListError(
+  err: unknown,
+  namespace: string,
+  endpoint: string,
+  redact?: (text: string) => string,
+): void {
   if (isMethodNotFound(err)) return;
+  const message = err instanceof Error ? err.message : String(err);
   log("warn", "Upstream list failed at connect; continuing with an empty inventory", {
     namespace,
     endpoint,
-    error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
+    error: (redact ? redact(message) : message).slice(0, 300),
   });
 }
 

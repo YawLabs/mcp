@@ -134,11 +134,26 @@ export function stableSpellingOf(entry: string, deps: StableSpellingDeps = {}): 
   // shell or one process (isSessionScopedPath), and that spelling is worse
   // than the realpathed `entry` it would replace, so it is passed over and
   // the alias walk below gets its turn on `entry`.
+  //
+  // Nor may the spelling be a LINK TO THE FILE ITSELF. A POSIX global install
+  // is launched as `<prefix>/bin/yaw-mcp`, npm's symlink to dist/index.js
+  // (package.json `bin`): same file, durable directory, and still the wrong
+  // thing to persist, because every reader of a stored entry recognises it by
+  // its `node_modules/<pkg>/dist/index.js` shape and would never heal or
+  // re-adopt the shim. A spelling that differs only in its DIRECTORIES keeps
+  // the file name, so requiring the same last segment rules the shim out
+  // without a per-package table.
   const argv1 = deps.argv1 === undefined ? process.argv[1] : deps.argv1;
   if (typeof argv1 === "string" && argv1.length > 0) {
     try {
       const abs = isAbsolute(argv1) ? argv1 : resolve(argv1);
-      if (abs !== entry && !isSessionScopedPath(abs) && realpath(abs) === target) return abs;
+      if (
+        abs !== entry &&
+        lastSegmentOf(abs) === lastSegmentOf(entry) &&
+        !isSessionScopedPath(abs) &&
+        realpath(abs) === target
+      )
+        return abs;
     } catch {
       // argv[1] is not a readable path (a REPL, an eval, a deleted script).
     }
@@ -236,6 +251,13 @@ function aliasSpellingOf(entry: string, target: string, deps: StableSpellingDeps
     }
   }
   return null;
+}
+
+/** The file name of `p`, splitting on either separator: a backslash-spelled
+ *  path has to split the same way on a POSIX host, where `basename` would
+ *  return it whole. */
+function lastSegmentOf(p: string): string {
+  return p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1);
 }
 
 /** True when `p` already carries a trailing separator. `dirname` returns a

@@ -779,15 +779,18 @@ const YAW_ENTRY = { command: "npx", args: ["-y", "@yawlabs/mcp"] };
 
 /** The two shapes the helpers' wording names, applied to a strict-valid body.
  *
- *  The comment is LONGER than the ~10 source bytes V8 quotes into a JSON.parse
- *  "Unexpected token" message. A shorter one (`// c` then a newline) puts that
- *  raw newline -- or any control byte the file holds -- into the violation's
- *  `detail`, which every surface interpolates unescaped, so the one-line row
- *  and refusal split in two. That is a source defect, not a wording rule, and
- *  is not pinned here as if it were behaviour. */
+ *  The first comment is LONGER than the ~10 source bytes V8 quotes into a
+ *  JSON.parse "Unexpected token" message; the two short ones are not, so V8's
+ *  quote runs across the file's own line break. Every surface interpolates the
+ *  violation's `detail` into a one-line row or refusal, so that break has to
+ *  arrive escaped (messageOf in client-config-json.ts) -- raw, it split the row
+ *  and the refusal in two. The byte-for-byte test below pins the single line
+ *  for every shape. */
 const UNLOADABLE_SHAPES = [
   ["a comment", (json: string): string => `// shared with the team -- keep this list short\n${json}`],
   ["a trailing comma", (json: string): string => json.replace(/\}\s*$/, ",}")],
+  ["a short line comment", (json: string): string => `// c\n${json}`],
+  ["a block-comment header", (json: string): string => `/*\n * team config\n */\n${json}`],
 ] as const;
 
 /** The client's own verdict on `raw`. THROWS when the client would load the
@@ -846,6 +849,10 @@ describe("a strict .mcp.json its client cannot load -- doctor and install name o
     const bytes = spoil(PROJECT_SERVERS);
     const path = writeFile(mcpJsonFile(), bytes);
     const problem = unloadableConfigProblem(violationOf(bytes));
+    // One line, whatever bytes of the file the client's parser quoted: the
+    // clause is the middle of a one-line row and a one-line refusal. Asserted
+    // on the clause itself, since both expectations below are built from it.
+    expect(linesOf(problem)).toHaveLength(1);
     const d = await doctor();
     expect(doctorRow(d.text, "Claude Code (project)")).toBe(
       `Claude Code (project): exists but ${problem} -- install refuses to write into it; ${unloadableConfigFix(`run \`${PROJECT_INSTALL}\``)}`,

@@ -15,7 +15,11 @@
 //   the persisted state file (loadStateClassified), and one existsSync on the
 //   vault. It never constructs ConnectServer, so it never spawns an upstream
 //   and never reaches maybeAutoUpgrade (server.ts is the only caller of that).
-//   It never calls loadVault. The bundles WRITE path is the only thing in
+//   It never unlocks the vault, and reads the vault file in exactly one case:
+//   a vault, no passphrase in the env, and a remembered-unlock record beside
+//   it (vault-remember.ts) -- then the record is compared with the vault's
+//   plaintext key slot, with no OS-store call, no spawn, and the record left
+//   exactly as found (see vaultUnlockSource). The bundles WRITE path is the only thing in
 //   local-bundles.ts that takes the cross-process lock, and nothing here is on
 //   it. A test snapshots size+mtime of every file under the config dir across
 //   a run and requires them identical. That is also why
@@ -54,12 +58,13 @@ import { isRemoteEntry, loadLocalBundles, localBundlesPath } from "./local-bundl
 import { createStreamWriter } from "./logger.js";
 import { userConfigDir } from "./paths.js";
 import { isPersistenceDisabled, loadStateClassified, statePath } from "./persistence.js";
-import { collectSecretRefNames, vaultPath } from "./secrets-vault.js";
+import { collectSecretRefNames, loadVault, vaultPath } from "./secrets-vault.js";
 // The text table renders NAME straight out of bundles.json, a file a repo can
 // ship and a badge can write. IMPORTED, never re-spelled: a second hand-rolled
 // copy of the escape logic would drift from the one trust-cmd's tests cover.
 import { displaySafe } from "./trust-cmd.js";
 import { selectFlakyNamespaces } from "./usage-hints.js";
+import { rememberDays, rememberedUnlockLooksUsable, vaultUnlockPath } from "./vault-remember.js";
 
 // tsup substitutes the bare identifier at build time; the typeof guard is what
 // keeps an unbundled run (vitest, tsx) from throwing on it. Same shape as
@@ -159,8 +164,9 @@ export interface StatusPayload {
     exists: boolean;
     /**
      * Would a `${secret:NAME}` ref fail to resolve in a process spawned with
-     * THIS environment: the vault file is present and no passphrase is in the
-     * env. It is NOT a question about a global daemon -- secrets-vault's own
+     * THIS environment: the vault file is present, no passphrase is in the
+     * env, and no remembered unlock looks usable (`unlockSource` is "none").
+     * It is NOT a question about a global daemon -- secrets-vault's own
      * isUnlocked() answers only for the calling process (it reports whether an
      * unlock ran in it), so in a one-shot CLI spawn it is false by
      * construction and would tell a poller nothing.
@@ -169,13 +175,27 @@ export interface StatusPayload {
      * was spawned with. The passphrase belongs in the `env` block of the MCP
      * client entry that launches `yaw-mcp`, so a panel spawning status from a
      * shell can legitimately see locked:true while the serving process is
-     * unlocked. Treat it as "the caller's env cannot unlock it", which is
-     * exactly what doctor's SECRET VAULT section reports as passphraseSet.
+     * unlocked. Treat it as "nothing this caller can see would unlock it",
+     * which is what doctor's SECRET VAULT section reports as unlockSource.
      */
     locked: boolean;
-    /** The raw input to `locked`, never the value. Reported separately so a
+    /** An input to `locked`, never the value. Reported separately so a
      *  consumer can distinguish "no vault" from "vault, no passphrase". */
     passphraseInEnv: boolean;
+    /**
+     * What a broker started with THIS environment would open the vault with:
+     *   "env"        -- YAW_MCP_VAULT_PASSPHRASE is set (the broker uses it
+     *                   and does not consult a remembered unlock).
+     *   "remembered" -- no passphrase, but a remembered unlock (`yaw-mcp
+     *                   secrets unlock`, or an earlier session's prompt) LOOKS
+     *                   usable for this vault: its record is present,
+     *                   unexpired and bound to the vault's current key.
+     *   "none"       -- neither, or there is no vault to open.
+     * Neither positive answer is verified -- status never opens the vault and
+     * never asks the OS store, so a stale passphrase or a record the store
+     * will not open still reads as its source. Additive field.
+     */
+    unlockSource: "env" | "remembered" | "none";
   };
   learning: {
     path: string;
@@ -274,6 +294,30 @@ function successRateOf(usage: NamespaceUsage | undefined): number | null {
 }
 
 /**
+ * `vault.unlockSource`. The env passphrase wins without a look at anything
+ * else, as it does in the broker (upstream.ts unlockForResolve). Otherwise the
+ * vault file is read only when the feature is on and a record sits beside it,
+ * so the common poll (no record) costs one existsSync more than before.
+ * Read-only throughout: rememberedUnlockLooksUsable never asks the OS store
+ * and never deletes a dead record, and an unreadable vault is "none" with no
+ * log line (the onWarning sink) -- doctor is the command that reports it.
+ */
+async function vaultUnlockSource(
+  vaultFile: string,
+  vaultExists: boolean,
+  env: NodeJS.ProcessEnv,
+): Promise<StatusPayload["vault"]["unlockSource"]> {
+  if ((env.YAW_MCP_VAULT_PASSPHRASE ?? "") !== "") return "env";
+  if (!vaultExists || rememberDays(env) === 0 || !existsSync(vaultUnlockPath(vaultFile))) return "none";
+  try {
+    const vault = await loadVault(vaultFile, { onWarning: () => undefined });
+    return vault !== null && (await rememberedUnlockLooksUsable(vaultFile, vault, { env })) ? "remembered" : "none";
+  } catch {
+    return "none";
+  }
+}
+
+/**
  * THE reader. Exported separately from the renderer so an embedded caller (or
  * a future meta-tool) gets the payload without going through stdout, and so
  * the tests assert on the shape rather than on parsed text.
@@ -324,6 +368,7 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
   ]);
   const vaultFile = vaultPath(home);
   const vaultExists = existsSync(vaultFile);
+  const unlockSource = await vaultUnlockSource(vaultFile, vaultExists, env);
 
   const servers = loaded.config?.servers ?? [];
   // config === null with a non-null path is the only unreadable shape:
@@ -396,8 +441,9 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
     vault: {
       path: vaultFile,
       exists: vaultExists,
-      locked: vaultExists && (env.YAW_MCP_VAULT_PASSPHRASE ?? "") === "",
+      locked: vaultExists && unlockSource === "none",
       passphraseInEnv: (env.YAW_MCP_VAULT_PASSPHRASE ?? "") !== "",
+      unlockSource,
     },
     learning: {
       path: learningPath,
@@ -447,14 +493,18 @@ export async function runStatus(opts: StatusCommandOptions = {}): Promise<Status
   }
   const graded = payload.servers.filter((s) => s.grade !== null).length;
   print(`servers:  ${payload.serverCount} total, ${payload.activeCount} active, ${graded} graded`);
-  // Worded as what was actually checked. `locked` is env presence only (this
-  // command never opens the vault), so "unlocked" would be a claim a stale
-  // passphrase makes false; doctor's SECRET VAULT section is what tries it.
+  // Worded as what was actually checked. `locked` is env presence plus a look
+  // at the remembered-unlock record (this command never opens the vault or
+  // asks the OS store), so "unlocked" would be a claim a stale passphrase or
+  // a record the store refuses makes false; doctor's SECRET VAULT section is
+  // what tries a passphrase.
   const vaultState = !payload.vault.exists
     ? "none yet"
     : payload.vault.locked
       ? "present, no passphrase in this env (locked)"
-      : "present, passphrase set (not verified -- `yaw-mcp doctor` checks it unlocks)";
+      : payload.vault.unlockSource === "remembered"
+        ? "present, no passphrase in this env; an unlock is remembered on this device (not verified)"
+        : "present, passphrase set (not verified -- `yaw-mcp doctor` checks it unlocks)";
   print(`vault:    ${vaultState}`);
   const learningState = payload.learning.readable
     ? `${payload.learning.namespaces} namespace${payload.learning.namespaces === 1 ? "" : "s"}, ${payload.learning.calls} calls`

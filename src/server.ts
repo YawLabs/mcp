@@ -212,6 +212,7 @@ import {
 import { fenceUpstreamInstructions } from "./upstream-instructions.js";
 import { buildCoUsageMap, formatReliabilityWarning, formatUsageHint, selectFlakyNamespaces } from "./usage-hints.js";
 import { ensureUv, uvLaunchKind } from "./uv-bootstrap.js";
+import { rememberedUnlockDays } from "./vault-remember.js";
 
 declare const __VERSION__: string;
 
@@ -534,6 +535,13 @@ const SECRET_ASK_TTL_SECONDS = 600;
  *  up: each missing-credential prompt is its namespace's, the vault prompt is
  *  the one vault's. */
 const VAULT_ASK_SUBJECT = "vault";
+
+/** Where a user who no longer HAS the passphrase goes, said wherever this
+ *  server asks for it or turns one down. Both ways out are CLI commands run
+ *  at a terminal: no MCP tool, and not the passphrase page, ever takes a
+ *  recovery code or resets a vault. */
+const VAULT_FORGOT_HINT =
+  "Forgot the passphrase? In a terminal, `yaw-mcp secrets recover` sets a new one with the vault's recovery code and keeps every secret; without a code, `yaw-mcp secrets reset` starts an empty vault (the old file is kept, but its secrets have to be set again).";
 function credentialAskSubject(namespace: string): string {
   return `credential:${namespace}`;
 }
@@ -7165,7 +7173,7 @@ export class ConnectServer {
     return {
       ok: false,
       isChanged: false,
-      message: `Could not load "${namespace}": the passphrase entered does not unlock your local secret vault, which ${vaultRefsClause(lastError)} references.${retryHint}`,
+      message: `Could not load "${namespace}": the passphrase entered does not unlock your local secret vault, which ${vaultRefsClause(lastError)} references.${retryHint} ${VAULT_FORGOT_HINT}`,
     };
   }
 
@@ -7474,11 +7482,24 @@ export class ConnectServer {
     // "locked" reads as though they forgot to set something they did set.
     const invalid = lastError.reason === "invalid";
     const keys = lastError.refKeys.join(", ");
+    const rememberDays = rememberedUnlockDays();
     const why = invalid
       ? `"${namespace}" cannot start: the vault passphrase yaw-mcp has does not unlock your local secret vault (${keys} reference it). The value in YAW_MCP_VAULT_PASSPHRASE is wrong or belongs to a different vault -- fix it there to stop this recurring.`
-      : `"${namespace}" cannot start: ${vaultRefsClause(lastError)} references your local secret vault, which is locked. Set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env to skip this prompt in future sessions.`;
+      : `"${namespace}" cannot start: ${vaultRefsClause(lastError)} references your local secret vault, which is locked. ${
+          rememberDays > 0
+            ? `Once unlocked, this device will try to remember it for ${rememberDays} days, so later sessions need not ask again.`
+            : "Set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env to skip this prompt in future sessions."
+        }`;
+    // What the page promises has to match what resolveServerEnv does with a
+    // verified passphrase: where this host has a store to seal the unlock
+    // with (vault-remember.ts), the vault KEY outlives the session; the
+    // passphrase itself never does. "Will try", not "remembers":
+    // rememberedUnlockDays says a store was found, not that it will seal, and
+    // a seal that fails is not reported back here.
     const keep =
-      "yaw-mcp keeps it in memory for this session only -- it is never written to disk, and never passed to the server being started.";
+      rememberDays > 0
+        ? `yaw-mcp keeps the passphrase in memory for this session only -- it is never written to disk, and never passed to the server being started. So later sessions need not ask again, this device will try to remember the unlock for ${rememberDays} days: the vault key, sealed by your OS user account's protected store. \`yaw-mcp secrets lock\` forgets it.`
+        : "yaw-mcp keeps it in memory for this session only -- it is never written to disk, and never passed to the server being started.";
 
     const entry = await this.collectSecretOnLoopbackPage({
       namespace,
@@ -7488,8 +7509,8 @@ export class ConnectServer {
       page: {
         title: "Unlock your yaw-mcp secret vault",
         intro: invalid
-          ? `The passphrase yaw-mcp was given does not unlock your local secret vault (~/.yaw-mcp/secrets.json), and "${namespace}" needs it. Type the correct passphrase below. ${keep}`
-          : `"${namespace}" needs your local secret vault (~/.yaw-mcp/secrets.json) unlocked. Type its passphrase below. ${keep}`,
+          ? `The passphrase yaw-mcp was given does not unlock your local secret vault (~/.yaw-mcp/secrets.json), and "${namespace}" needs it. Type the correct passphrase below. ${keep} ${VAULT_FORGOT_HINT}`
+          : `"${namespace}" needs your local secret vault (~/.yaw-mcp/secrets.json) unlocked. Type its passphrase below. ${keep} ${VAULT_FORGOT_HINT}`,
         fields: [{ name: VAULT_PAGE_FIELD, label: "Vault passphrase" }],
         doneMessage: "Received. You can close this tab and return to your MCP client.",
       },

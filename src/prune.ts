@@ -282,6 +282,8 @@ function canonicalDecimal(s: string): string | null {
  *  prevent. */
 const INTEGER_LIKE_KEY_RE = /^(?:0|[1-9]\d*)$/;
 
+const CH_TAB = 9;
+const CH_SPACE = 32;
 const CH_QUOTE = 34;
 const CH_BACKSLASH = 92;
 const CH_COMMA = 44;
@@ -541,7 +543,7 @@ function pruneWhitespace(text: string): string {
   const stripped = lines.map((line, i) => {
     if (fenced[i]) return line;
     if (markdown && isHardLineBreak(line, lines[i + 1])) return line;
-    return line.replace(/[ \t]+(?=\r?$)/, "");
+    return stripTrailingWhitespace(line);
   });
 
   // Collapse per contiguous NON-fenced run of lines rather than over the
@@ -559,6 +561,24 @@ function pruneWhitespace(text: string): string {
     i = j;
   }
   return parts.join("\n");
+}
+
+/** Drop the run of spaces/tabs at the end of a line, keeping one trailing \r.
+ *
+ *  A scan from the end, not `line.replace(/[ \t]+(?=\r?$)/, "")`, which it
+ *  replaces byte for byte: that regex retries from every character of an
+ *  INTERIOR whitespace run (each attempt walks to the run's end before the
+ *  lookahead fails), so one line of 'a' + 20k spaces + 'x' measured ~6 s,
+ *  synchronously, and MAX_PRUNE_CHARS allows a run a hundred times longer. */
+function stripTrailingWhitespace(line: string): string {
+  const end = line.endsWith("\r") ? line.length - 1 : line.length;
+  let start = end;
+  while (start > 0) {
+    const c = line.charCodeAt(start - 1);
+    if (c !== CH_SPACE && c !== CH_TAB) break;
+    start--;
+  }
+  return start === end ? line : line.slice(0, start) + line.slice(end);
 }
 
 function collapseBlankRuns(chunk: string): string {

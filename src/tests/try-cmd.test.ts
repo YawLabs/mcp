@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { PassThrough } from "node:stream";
 import type { MockInstance } from "vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { atomicWriteFile } from "../atomic-write.js";
@@ -2983,27 +2984,58 @@ describe("runTryCleanup -- confirmation", () => {
     expect(existsSync(trialMarkerPath("demo", synthHome))).toBe(true);
   });
 
-  it("a yes removes", async () => {
+  it.each(["y", "yes", " YES "])("an answer of %j removes", async (promptAnswer) => {
+    // No `force` here: with it the whole confirmation block is skipped and the
+    // canned answer is never read, which is the "--force" test above again.
     await wire();
     const cap = captureIO();
     const r = await runTryCleanup({
       slug: "demo",
       home: synthHome,
-      force: true,
-      promptAnswer: "y",
+      promptAnswer,
       out: cap.pushOut,
       err: cap.pushErr,
     });
     expect(r.exitCode).toBe(0);
+    // The preview was shown, i.e. this went through the prompt path.
+    expect(cap.text()).toContain('Remove the "demo" trial:');
     expect(existsSync(trialMarkerPath("demo", synthHome))).toBe(false);
+    const client = JSON.parse(readFileSync(join(synthHome, ".claude.json"), "utf8"));
+    expect(client.mcpServers["yaw-mcp-try-demo"]).toBeUndefined();
+    expect(r.written).toContain(join(synthHome, ".claude.json"));
+  });
+
+  it("Ctrl+C at the prompt exits 130 and changes nothing", async () => {
+    await wire();
+    const before = readFileSync(join(synthHome, ".claude.json"), "utf8");
+    const cap = captureIO();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    stdout.resume();
+    // ETX, built from its code so no control byte sits in this source.
+    stdin.write(String.fromCharCode(3));
+    const r = await runTryCleanup({
+      slug: "demo",
+      home: synthHome,
+      isTTY: true,
+      io: { stdin, stdout, terminal: true },
+      out: cap.pushOut,
+      err: cap.pushErr,
+    });
+    expect(r.exitCode, cap.errText()).toBe(130);
+    expect(cap.errText()).toContain("Cancelled. Nothing was removed.");
+    expect(cap.errText()).not.toContain("Aborted");
+    expect(readFileSync(join(synthHome, ".claude.json"), "utf8")).toBe(before);
+    expect(existsSync(trialMarkerPath("demo", synthHome))).toBe(true);
   });
 
   it("does not ask when there is no marker at all", async () => {
+    // No `force`, off a TTY: were the confirmation gate ever moved ahead of the
+    // no-marker return, this would refuse with exit 2 instead of no-opping.
     const cap = captureIO();
     const r = await runTryCleanup({
       slug: "demo",
       home: synthHome,
-      force: true,
       isTTY: false,
       out: cap.pushOut,
       err: cap.pushErr,

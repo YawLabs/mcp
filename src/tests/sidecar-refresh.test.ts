@@ -373,6 +373,14 @@ function tempHome(): string {
   return dir;
 }
 
+// File-level, not inside one describe: tempHome() is called from several
+// describes below, and a drain scoped to one of them left the others' homes
+// behind on every run. `force` because many of these tests assert that NOTHING
+// was written into the directory, so it is often still empty.
+afterEach(() => {
+  for (const dir of tempHomes.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
 describe("maybeRefreshSidecars", () => {
   let prevOptOut: string | undefined;
 
@@ -384,9 +392,6 @@ describe("maybeRefreshSidecars", () => {
   afterEach(() => {
     if (prevOptOut === undefined) delete process.env.YAW_MCP_SIDECAR_REFRESH;
     else process.env.YAW_MCP_SIDECAR_REFRESH = prevOptOut;
-    // `force` because the point of those tests is that NOTHING was written
-    // into the directory, so it is usually still empty.
-    for (const dir of tempHomes.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
   it("does nothing when YAW_MCP_SIDECAR_REFRESH=0", async () => {
@@ -852,20 +857,53 @@ describe("maybeRefreshSidecars", () => {
     // line naming a real path ("Skipping an untrusted .yaw-mcp/ dir outside
     // $HOME") during this suite. Assert the gate directly instead of through a
     // side effect a different guard already prevents.
+    //
+    // The home is deliberately NOT empty: it holds a bundles.json naming a-mcp
+    // and a managed tree with a-mcp 1.0.0 in it. Against an empty home every
+    // unguarded default answers "nothing here" too, and this test could not
+    // tell a guard from its absence.
     const home = tempHome();
-    const specsImpl = vi.fn();
-    const installedVersionImpl = vi.fn();
-    const fetchLatestImpl = vi.fn();
-    const spawnRefreshImpl = vi.fn();
+    mkdirSync(join(home, CONFIG_DIRNAME), { recursive: true });
+    writeFileSync(
+      join(home, CONFIG_DIRNAME, "bundles.json"),
+      JSON.stringify({
+        version: 1,
+        servers: [
+          {
+            id: "1",
+            name: "A",
+            namespace: "a",
+            type: "local",
+            transport: "stdio",
+            command: "npx",
+            args: ["-y", "a-mcp@latest"],
+          },
+        ],
+      }),
+    );
+    const pkgDir = join(sidecarsNodeModules(home), "a-mcp");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "a-mcp", version: "1.0.0" }));
+    // The fixture is real: the ungated loader does see a-mcp in this home, so
+    // "no specs" below can only be the guard's answer.
+    expect((await loadSidecarSpecs(home)).map((s) => s.pkg)).toEqual(["a-mcp"]);
 
-    // hasManagedSidecars NOT injected: its own guard must answer false and
-    // stop the ladder before anything below it can touch the real machine.
-    await expect(maybeRefreshSidecars({ home })).resolves.toBeUndefined();
+    // hasManagedSidecars NOT injected: the tree exists on disk, and the default
+    // must still answer "no tree" and stop the ladder before the config read.
+    // Reddens if step 1b's early return and defaultHasManagedSidecars' guard
+    // both go.
+    const specsImpl = vi.fn(async (): Promise<SidecarSpec[]> => []);
+    await expect(maybeRefreshSidecars({ home, specsImpl })).resolves.toBeUndefined();
     expect(specsImpl).not.toHaveBeenCalled();
 
-    // With the tree forced on, the specs default must still refuse to read a
-    // real bundles.json -- an empty list, so the ladder stops at "nothing
+    // With the tree forced on, the specs default must still refuse to read
+    // bundles.json -- an empty list, so the ladder stops at "nothing
     // configured" rather than planning against the developer's own servers.
+    // Reddens if defaultSpecs loses its guard: a-mcp would be read back and its
+    // installed version asked for.
+    const installedVersionImpl = vi.fn((): string | null => "1.0.0");
+    const fetchLatestImpl = vi.fn(async (): Promise<string | null> => "2.0.0");
+    const spawnRefreshImpl = vi.fn();
     await expect(
       maybeRefreshSidecars({
         home,
@@ -879,6 +917,24 @@ describe("maybeRefreshSidecars", () => {
     expect(installedVersionImpl).not.toHaveBeenCalled();
     expect(fetchLatestImpl).not.toHaveBeenCalled();
     expect(spawnRefreshImpl).not.toHaveBeenCalled();
+
+    // With the tree forced on AND the spec handed over, the installed-version
+    // default must still refuse to read the tree: null means "not installed",
+    // and a package that is not installed is never probed. Reddens if
+    // defaultInstalledVersion loses its guard (it would read 1.0.0 above).
+    const probeLatest = vi.fn(async (): Promise<string | null> => "2.0.0");
+    const spawnAfterProbe = vi.fn();
+    await expect(
+      maybeRefreshSidecars({
+        home,
+        hasManagedSidecarsImpl: () => true,
+        specsImpl: async () => [spec("a-mcp")],
+        fetchLatestImpl: probeLatest,
+        spawnRefreshImpl: spawnAfterProbe,
+      }),
+    ).resolves.toBeUndefined();
+    expect(probeLatest).not.toHaveBeenCalled();
+    expect(spawnAfterProbe).not.toHaveBeenCalled();
   });
 
   it("reads an installed version only for specs the plan can actually move", async () => {

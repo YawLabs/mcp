@@ -444,6 +444,33 @@ describe("yaw-mcp.json manifest", () => {
     expect(asked).toEqual(["fx_token", "extra_key"]);
   }, 180_000);
 
+  it("Ctrl+C at the secret offer stops the add: exit 130, no entry, the build deleted", async () => {
+    const repo = makeRepo(files);
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    // ETX (code 3) is what a terminal delivers for Ctrl+C; typed once the
+    // offer is on screen.
+    stdout.on("data", (c: Buffer) => {
+      if (c.toString().includes("Store it now?")) stdin.write(String.fromCharCode(3));
+    });
+    const asked: string[] = [];
+    const r = await add(["--git", repo.url, "--yes", "--no-start-check", "--env", "EXTRA=${secret:extra_key}"], {
+      isTTY: true,
+      io: { stdin, stdout, terminal: true },
+      storeSecret: async (name) => {
+        asked.push(name);
+        return true;
+      },
+    });
+    expect(r.exitCode, r.err).toBe(130);
+    expect(r.err).toContain("yaw-mcp add: Cancelled. Nothing was written to ");
+    expect(asked).toEqual([]);
+    expect(r.written).toEqual([]);
+    expect(r.out).not.toContain("Added");
+    expect(existsSync(join(home, ".yaw-mcp", "bundles.json"))).toBe(false);
+    expect(existsSync(join(gitRoot(home), "fx_crm"))).toBe(false);
+  }, 180_000);
+
   it("a repo-chosen name never takes over another server, and every add lists the env it binds", async () => {
     const repo = makeRepo(files);
     mkdirSync(join(home, ".yaw-mcp"), { recursive: true });
@@ -1223,7 +1250,42 @@ describe("add collisions and project trust", () => {
     expect(r.exitCode, r.err).toBe(0);
     expect(r.err).toContain(`Note: ${path} was trusted before this edit, so the new contents are trusted too.`);
     expect(r.err).not.toContain("is not trusted on this machine");
+    expect(r.out).toContain("  Update with: yaw-mcp update fx --project\n");
     expect(existsSync(join(home, ".yaw-mcp", "bundles.json"))).toBe(false);
+  }, 180_000);
+
+  it("--project collisions give remedies for the project file, not `remove` on the user's own", async () => {
+    cwd = join(home, "proj");
+    const dir = join(cwd, CONFIG_DIRNAME);
+    mkdirSync(dir, { recursive: true });
+    const path = localBundlesPath(dir);
+    const theirs = [
+      { namespace: "legacy_fx", name: "fx", command: "npx", args: ["-y", "legacy-fx"] },
+      { namespace: "fx_crm", name: "Their CRM", command: "npx", args: ["-y", "their-crm"] },
+    ];
+    const text = JSON.stringify({ version: 1, servers: theirs });
+    writeFileSync(path, text);
+
+    // A typed name the write would keep under another namespace.
+    const repo = makeRepo(NPM_FILES);
+    const named = await add(["fx", "--git", repo.url, "--yes", "--no-start-check", "--project"]);
+    expect(named.exitCode, named.err).toBe(1);
+    expect(named.err).toContain(
+      `Remove that one first (delete its entry from ${path} by hand), or pick another name: yaw-mcp add <name> --git ${repo.url} --project`,
+    );
+
+    // A repo-chosen name that is not slug-shaped, so "remove it first".
+    out = [];
+    err = [];
+    const own = makeRepo({ ...NPM_FILES, "yaw-mcp.json": JSON.stringify({ version: 1, namespace: "fx_crm" }) });
+    const nameless = await add(["--git", own.url, "--yes", "--no-start-check", "--project"]);
+    expect(nameless.exitCode, nameless.err).toBe(1);
+    expect(nameless.err).toContain(
+      `To replace it, remove it first: delete its entry from ${path} by hand. To keep both, pick another name: yaw-mcp add <name> --git ${own.url} --project`,
+    );
+
+    expect(`${named.err}${nameless.err}`).not.toContain("yaw-mcp remove");
+    expect(readFileSync(path, "utf8")).toBe(text);
   }, 180_000);
 });
 

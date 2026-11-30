@@ -30,9 +30,13 @@ describe("persistence.loadStateClassified: warn lines for a parsed but refused s
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "yaw-mcp-state-gaps-"));
     file = join(dir, "state.json");
+    // Pinned: logger.ts resolves LOG_LEVEL from process.env per call, so an
+    // ambient LOG_LEVEL=error would drop the warn lines both tests read.
+    vi.stubEnv("LOG_LEVEL", "warn");
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
   });
 

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type CatalogServer, DEFAULT_CATALOG_URL, type FetchCatalog } from "../catalog.js";
 import {
   ADD_USAGE,
@@ -562,30 +562,52 @@ describe("runAdd", () => {
   });
 
   it("ignores a remote entry's stale env refs, which upstream never reads", async () => {
-    // Unioning env and headers looked harmless and was not: converting an
-    // entry to remote leaves its env behind, and warning about a ref in it
-    // invents a cause -- upstream logs "Ignoring env on a remote server" and
-    // connects anyway, so nothing is refused over it. This is the same
-    // failure doctor's vault section is written to avoid, and the two would
-    // have contradicted each other on the same file.
+    // Unioning env and headers looked harmless and was not: a remote entry's
+    // env is never read -- upstream logs "Ignoring env on a remote server" and
+    // connects anyway -- so warning about a ref in it invents a cause. This is
+    // the same failure doctor's vault section is written to avoid, and the two
+    // would have contradicted each other on the same file.
+    //
+    // The WRITE is stubbed, because no real add can hand the check this shape:
+    // mergeServerEntry deletes env on every conversion to remote (pinned by
+    // "drops the stored launch and env" below). This used to replay that
+    // conversion and assert silence, which the deleted env guaranteed whatever
+    // the check read. The header ref is the control: it proves the check ran
+    // against this entry and the vault lookup is live.
+    const bundles = await import("../local-bundles.js");
+    const spy = vi.spyOn(bundles, "upsertUserBundle").mockResolvedValue({
+      path: join(synthHome, CONFIG_DIRNAME, "bundles.json"),
+      replaced: true,
+      warnings: [],
+      entry: {
+        namespace: "ent",
+        name: "ent",
+        type: "remote",
+        transport: "streamable-http",
+        url: "https://x.test/mcp",
+        env: { TOK: "${secret:staleenvref}" },
+        headers: { Authorization: "Bearer ${secret:liveheaderref}" },
+      },
+    });
     const io2 = captureIO();
-    const common = {
-      slug: "ent",
-      home: synthHome,
-      cwd: synthCwd,
-      env: {},
-      out: (s: string) => io2.out.push(s),
-      err: (s: string) => io2.err.push(s),
-    };
-    await runAdd({ ...common, command: "npx -y m", envOverrides: { TOK: "${secret:absent}" } });
-    const file = join(synthHome, CONFIG_DIRNAME, "bundles.json");
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { servers: Array<Record<string, unknown>> };
-    for (const srv of parsed.servers) delete srv.slug;
-    writeFileSync(file, JSON.stringify(parsed));
-
-    io2.err.length = 0;
-    await runAdd({ ...common, url: "https://x.test/mcp" });
-    expect(io2.err.join("")).not.toContain("not stored in your vault");
+    try {
+      const r = await runAdd({
+        slug: "ent",
+        url: "https://x.test/mcp",
+        home: synthHome,
+        cwd: synthCwd,
+        env: {},
+        out: (s: string) => io2.out.push(s),
+        err: (s: string) => io2.err.push(s),
+      });
+      expect(r.exitCode).toBe(0);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+    const err = io2.err.join("");
+    expect(err).toContain("liveheaderref is referenced by this entry but not stored in your vault");
+    expect(err).not.toContain("staleenvref");
   });
 
   it("warns about a MALFORMED ref, which is the typo half of the case it exists for", async () => {
@@ -944,7 +966,10 @@ describe("runAdd", () => {
       err: (s) => io.err.push(s),
     });
     expect(r.exitCode).toBe(1);
-    expect(io.errText()).toMatch(/remote/i);
+    // The refusal's OWN wording. /remote/i also matched the slug, which every
+    // other refusal of this entry quotes -- "has no install command" included.
+    expect(io.errText()).toContain('"remote-thing" is a remote (HTTP) server');
+    expect(r.written).toEqual([]);
   });
 
   it("errors on an unknown slug", async () => {

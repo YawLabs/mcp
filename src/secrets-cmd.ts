@@ -1,8 +1,8 @@
 // `yaw-mcp secrets <action>` -- manage the encrypted secret vault at
 // ~/.yaw-mcp/secrets.json.
 //
-// Actions: set / get / list / remove / lock / rotate / reset / audit /
-// recover / recovery (new | remove). The vault is local-only; spawn-time
+// Actions: set / get / list / remove / unlock / lock / rotate / reset /
+// audit / recover / recovery (new | remove). The vault is local-only; spawn-time
 // substitution of ${secret:NAME} references in bundles.json env values lives
 // in upstream.ts.
 //
@@ -66,6 +66,7 @@ import {
   VAULT_NO_RECOVERY_ERROR,
   VAULT_WRONG_PASSPHRASE_ERROR,
   VaultEntryCorruptError,
+  VaultEntryUndecryptableError,
   type VaultFile,
   type VaultLoadWarning,
   type VaultPassphraseVerdict,
@@ -75,6 +76,15 @@ import {
 } from "./secrets-vault.js";
 import { CANCELLED, type Cancelled, NO_ECHO, type NoEcho, readLineFromTTY } from "./tty-reader.js";
 import { isRemoteEntry } from "./types.js";
+import {
+  forgetVaultUnlock,
+  type RememberOptions,
+  rememberDays,
+  rememberedUnlockDays,
+  rememberedUnlockLooksUsable,
+  rememberVaultUnlock,
+  vaultUnlockPath,
+} from "./vault-remember.js";
 
 export const SECRETS_USAGE = `Usage: yaw-mcp secrets <action> [args]
 
@@ -103,16 +113,32 @@ Actions:
   remove <name>           Delete an entry. Unrecoverable, so it asks you
                           to confirm on a TTY (bare Enter = no) and refuses
                           without --force when there is no TTY to ask on.
-  lock                    Effectively a NO-OP from the CLI. Forgets the
-                          passphrase cached in THIS process's memory, and
-                          every CLI run is its own short-lived process with
-                          its own cache, so there is nothing left to forget
-                          by the time it runs. It CANNOT reach a yaw-mcp
+  unlock                  Sign in once for later sessions: checks the
+                          passphrase, then has this device REMEMBER the
+                          unlock (see "Remembered unlock" below), so a
+                          yaw-mcp your MCP client starts afterwards does not
+                          ask for it. Stores nothing in the vault and needs
+                          an OS credential store to seal the unlock with;
+                          where there is none it refuses, and
+                          YAW_MCP_VAULT_PASSPHRASE is the way instead. A
+                          passphrase taken from YAW_MCP_VAULT_PASSPHRASE is
+                          checked but NEVER remembered: that run exits 1
+                          and says so (unset it and re-run at a terminal to
+                          sign in). Exit 1 too when nothing was remembered
+                          for any other reason.
+  lock                    Sign out: forgets the unlock this device
+                          remembered, so the next yaw-mcp session asks for
+                          the passphrase again. Beyond that it is a no-op
+                          from the CLI: it also forgets the key cached in
+                          THIS process's memory, and every CLI run is its
+                          own short-lived process. It CANNOT reach a yaw-mcp
                           server that is already running (that one keeps its
                           own cached key until it exits), does NOT change the
                           vault on disk (which only ever holds ciphertext),
                           and does NOT revoke anything. To cut off a running
-                          server, stop the server.
+                          server, stop the server. Exits 1, and says the
+                          device is still signed in, when the remembered
+                          unlock could not be removed.
   rotate                  Re-encrypt every entry under a NEW passphrase and
                           a fresh data key: the old passphrase, any old
                           recovery code and any backup of the old file
@@ -142,7 +168,8 @@ Actions:
                           YAW_MCP_VAULT_PASSPHRASE when it is set -- with a
                           new recovery code at a terminal. Asks you to type
                           RESET first, and refuses without --force when
-                          there is no TTY to ask on. Refuses when the
+                          there is no TTY to ask on or an AI agent is
+                          driving (CLAUDECODE or AI_AGENT set). Refuses when the
                           passphrase it is given already opens the vault:
                           that is \`rotate\`, not a reset.
   recover [--file <path>] Get back into a vault whose passphrase is
@@ -250,6 +277,24 @@ Passphrase:
   NEW passphrase comes from YAW_MCP_VAULT_PASSPHRASE_NEW (or a TTY
   confirm-twice prompt).
 
+Remembered unlock:
+  A passphrase that unlocks the vault -- typed at the in-session prompt your
+  MCP client shows, or at \`yaw-mcp secrets unlock\` -- is remembered by this
+  device for 30 days, so each new session does not ask again. A passphrase
+  taken from YAW_MCP_VAULT_PASSPHRASE is never remembered. What is kept
+  is the vault's KEY, never the passphrase, in ~/.yaw-mcp/vault-unlock.json,
+  sealed by your OS user account's protected store (Windows DPAPI, the macOS
+  Keychain, the Secret Service on Linux -- which needs secret-tool and a
+  D-Bus session); with no such store nothing is remembered. A copy of the
+  file is useless off this account, but while an unlock is remembered ANY
+  process running as you -- every MCP server yaw-mcp starts included -- can
+  obtain the vault key, and with it every secret in the vault.
+  \`yaw-mcp secrets lock\` forgets it, and so does every rotate, recover,
+  reset and \`recovery\` change (they re-key the vault).
+  YAW_MCP_VAULT_REMEMBER_DAYS sets the number of days (a whole number 0-365;
+  more is capped at 365); 0 turns it off, and so does any value that is not
+  a whole number, with a warning.
+
 Recovery code:
   Creating a vault at a terminal (the first set, or reset) shows a recovery
   code -- YAWR- and seven groups of four -- ONCE, and asks you to type two of
@@ -264,7 +309,9 @@ Recovery code:
 Forgot the passphrase?
   With the recovery code: \`yaw-mcp secrets recover\` keeps every entry and
   sets a new passphrase. Without one there is no way back in: the file holds
-  only ciphertext, and nothing else -- no server, no account -- can open it.
+  only ciphertext, and there is no server or account behind it. An unlock
+  this device still remembers keeps yaw-mcp's servers reading the secrets
+  until it expires, but it cannot show an entry or set a new passphrase.
   \`yaw-mcp secrets reset\` is then the way back to a working vault: it
   moves the old file aside (kept, in case the passphrase turns up), lists
   the entry names you have to set again, and starts an empty vault under a
@@ -278,6 +325,7 @@ export const SECRETS_ACTIONS = [
   "get",
   "list",
   "remove",
+  "unlock",
   "lock",
   "rotate",
   "reset",
@@ -326,6 +374,10 @@ export interface SecretsCommandOptions {
   secretFilter?: string;
   /** For `audit`: filter to one server namespace. */
   serverFilter?: string;
+  /** Test hook for the remembered unlock (`unlock`, `lock`, and the
+   *  forgetting every re-key does): the sealer, env and clock
+   *  vault-remember.ts would otherwise take from the host. */
+  rememberOptions?: RememberOptions;
   /** Test hooks. */
   home?: string;
   /** Where `set` looks for a project bundles.json when it reports which
@@ -916,6 +968,36 @@ function unlockErrorMessage(err: unknown, path: string, vault?: VaultFile | null
     return `${msg}. If it is forgotten, \`yaw-mcp secrets reset\` moves this vault aside and starts a new one (the old file is kept).`;
   }
   return msg;
+}
+
+/** Forget the unlock this device remembered for the vault at `path`, after a
+ *  command REPLACED the vault's key (rotate, reset, recover, `recovery new`,
+ *  `recovery remove`). Not load-bearing for correctness -- the record is bound
+ *  to the old key slot, so the next look would discard it as stale -- but a
+ *  key for a vault the user just re-keyed (often because the old passphrase
+ *  leaked or was forgotten) should not sit on disk until then: it still opens
+ *  a backup of the old file. Never throws. */
+async function forgetRememberedUnlock(path: string, opts: SecretsCommandOptions): Promise<ForgetOutcome> {
+  return await forgetVaultUnlock(path, opts.rememberOptions);
+}
+
+/** What forgetVaultUnlock answers: "cleared" (a record existed and is gone),
+ *  "none" (nothing to forget) or "failed" (a record is still on disk). */
+type ForgetOutcome = Awaited<ReturnType<typeof forgetVaultUnlock>>;
+
+/** After a re-key: one line saying this device was signed out, only when a
+ *  remembered unlock was really cleared -- and one on `err` when its record
+ *  could not be removed. Human output only: the --json envelopes of the
+ *  re-keying commands are unchanged. */
+function signedOutNotice(io: SecretsIo, json: boolean | undefined, forgot: ForgetOutcome, path: string): void {
+  if (json) return;
+  if (forgot === "cleared") {
+    io.out("This device was signed out: the unlock it remembered was for the old key and has been forgotten.\n");
+  } else if (forgot === "failed") {
+    io.err(
+      `yaw-mcp secrets: warning -- could not remove ${vaultUnlockPath(path)}, the unlock this device remembered for the OLD key. Delete it by hand.\n`,
+    );
+  }
 }
 
 /** Standard result for a ^C at any prompt (passphrase, value, or
@@ -1992,18 +2074,54 @@ export async function runSecrets(
   // only thing it can clear, and the process is about to exit anyway. The
   // output says exactly that -- "Vault locked." read as a revocation, and
   // the bare {locked:true} envelope let a script believe one had happened.
+  //
+  // What it DOES do across processes is sign out: it forgets the unlock this
+  // device remembered (vault-remember.ts), so the next session asks again.
   if (opts.action === "lock") {
     lock();
+    const forgot = await forgetVaultUnlock(path, opts.rememberOptions);
+    if (forgot === "failed") {
+      // The record is still on disk, so the sign-out did not happen: saying
+      // "forgot" (or exiting 0) here would be a claim the next session
+      // disproves by opening the vault without asking.
+      const recordPath = vaultUnlockPath(path);
+      return failResult(
+        io,
+        opts.json,
+        "lock",
+        `could not remove the unlock this device remembered (${recordPath}) -- this device is still signed in, and a yaw-mcp session started now may open the vault without asking.`,
+        {
+          detail:
+            "Delete that file by hand (close whatever holds it open, or fix its permissions), or re-run. The passphrase cache of this process was cleared.",
+          fields: {
+            locked: true,
+            scope: "this-process",
+            remembered_unlock_cleared: false,
+            reason: "remembered-unlock-not-removed",
+            remembered_unlock_path: recordPath,
+            running_servers_affected: false,
+            vault_changed: false,
+          },
+        },
+      );
+    }
+    const forgotten = forgot === "cleared";
     if (opts.json) {
+      // `scope` is how far the lock reached: forgetting a remembered unlock is
+      // device-wide (every later session), a bare cache clear is this process.
       io.out(
-        `${JSON.stringify({ ok: true, locked: true, scope: "this-process", running_servers_affected: false, vault_changed: false })}\n`,
+        `${JSON.stringify({ ok: true, locked: true, scope: forgotten ? "this-device" : "this-process", remembered_unlock_cleared: forgotten, running_servers_affected: false, vault_changed: false })}\n`,
       );
     } else {
       io.out(
-        "Passphrase cache cleared for this process only. A running yaw-mcp server keeps its own cached key until it exits, and the vault on disk is unchanged.\n",
+        `${forgotten ? "Forgot the unlock this device remembered: the next yaw-mcp session asks for the passphrase again. " : ""}Passphrase cache cleared for this process only. A running yaw-mcp server keeps its own cached key until it exits, and the vault on disk is unchanged.\n`,
       );
     }
     return { exitCode: 0 };
+  }
+
+  if (opts.action === "unlock") {
+    return await runSecretsUnlock(opts, io);
   }
 
   // rotate resolves BOTH passphrases itself (current + new), so it runs
@@ -2409,6 +2527,120 @@ export async function runSecrets(
   }
 }
 
+/** `secrets unlock`: check the passphrase against the vault and have this
+ *  device remember the unlock (vault-remember.ts), so a yaw-mcp started
+ *  afterwards -- every MCP client session starts one -- does not ask. The
+ *  terminal twin of the in-session prompt, and the only one a client without
+ *  elicitation has. Writes nothing to the vault. */
+async function runSecretsUnlock(opts: SecretsCommandOptions, io: SecretsIo): Promise<SecretsCommandResult> {
+  const path = vaultPath(opts.home ?? homedir());
+  const loaded = await safeLoadVault(path, io, opts.json, "unlock");
+  if (!loaded.ok) return loaded.result;
+  const vault = loaded.vault;
+  if (!vault || !vaultVerifiesPassphrases(vault)) {
+    return failResult(io, opts.json, "unlock", `No vault to unlock at ${path}.`, {
+      detail: "Run `yaw-mcp secrets set <name>` to create one.",
+    });
+  }
+  schemaBehindNotice(io, vault, path, opts.json);
+  // Refused BEFORE the passphrase prompt: a host that cannot remember has
+  // nothing to do with what would be typed.
+  const days = rememberedUnlockDays(opts.rememberOptions);
+  if (days === 0) {
+    const off = rememberDays(opts.rememberOptions?.env) === 0;
+    return failResult(
+      io,
+      opts.json,
+      "unlock",
+      off
+        ? "remembering an unlock is turned off (YAW_MCP_VAULT_REMEMBER_DAYS=0, or a value that is not a whole number)."
+        : "this machine has no OS credential store yaw-mcp can seal an unlock with, so there is nothing to remember it in.",
+      {
+        detail: off
+          ? "Unset it, or set a whole number of days (1-365), and re-run."
+          : "Set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env instead.",
+      },
+    );
+  }
+  const passphrase = await resolvePassphrase(opts, io);
+  if (passphrase === CANCELLED) return cancelledResult(io, opts.json, "unlock");
+  if (passphrase === NO_ECHO) {
+    return failResult(
+      io,
+      opts.json,
+      "unlock",
+      noEchoRefusal("Passphrase required.", "Set YAW_MCP_VAULT_PASSPHRASE instead."),
+    );
+  }
+  if (passphrase === null) {
+    return failResult(
+      io,
+      opts.json,
+      "unlock",
+      promptUnavailableMessage(opts, "Passphrase required.", "YAW_MCP_VAULT_PASSPHRASE", {
+        confirm: false,
+        supplied: opts.passphrase,
+      }),
+    );
+  }
+  let key: Buffer;
+  try {
+    key = await unlock(vault, passphrase);
+  } catch (err) {
+    return failResult(io, opts.json, "unlock", unlockErrorMessage(err, path, vault));
+  }
+  // A passphrase that came from the env is verified (above) and NOT
+  // remembered, as in the broker (unlockForResolve in upstream.ts): it
+  // already persists wherever the operator put it, and remembering it here
+  // would leave a key on disk that outlives the variable's removal. Same
+  // test as resolvePassphrase's precedence: the opts hook is not the env var.
+  const fromEnv = opts.passphrase === undefined && (process.env.YAW_MCP_VAULT_PASSPHRASE ?? "").length > 0;
+  let kept = false;
+  try {
+    if (!fromEnv) kept = await rememberVaultUnlock(path, vault, key, opts.rememberOptions);
+  } finally {
+    key.fill(0);
+    // This process has no further use for the key it just derived.
+    lock();
+  }
+  if (fromEnv) {
+    return failResult(
+      io,
+      opts.json,
+      "unlock",
+      "YAW_MCP_VAULT_PASSPHRASE opens the vault, but a passphrase supplied through the env is never remembered -- nothing was remembered.",
+      {
+        detail:
+          "To sign this device in, unset YAW_MCP_VAULT_PASSPHRASE and re-run `yaw-mcp secrets unlock` at a terminal, which asks for the passphrase.",
+        fields: { remembered: false, reason: "env-passphrase" },
+      },
+    );
+  }
+  if (!kept) {
+    // rememberVaultUnlock answers false without saying why, and the pre-check
+    // above already ruled out "off" and "no store": what is left is a seal the
+    // store did not make or a record that could not be written.
+    return failResult(
+      io,
+      opts.json,
+      "unlock",
+      `the passphrase is right, but the unlock could not be remembered: the OS credential store did not seal it, or ${vaultUnlockPath(path)} could not be written -- nothing was remembered.`,
+      {
+        detail:
+          "Re-run (YAW_MCP_LOG_LEVEL=debug logs the cause), or set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env instead.",
+      },
+    );
+  }
+  if (opts.json) {
+    io.out(`${JSON.stringify({ ok: true, unlocked: true, remembered_days: days })}\n`);
+  } else {
+    io.out(
+      `Vault unlocked. This device remembers it for ${days} days: a yaw-mcp session started from now on does not ask for the passphrase. \`yaw-mcp secrets lock\` forgets it.\n`,
+    );
+  }
+  return { exitCode: 0 };
+}
+
 /**
  * Re-encrypt the whole vault under a new passphrase.
  *
@@ -2582,6 +2814,9 @@ async function runSecretsRotate(opts: SecretsCommandOptions, io: SecretsIo): Pro
     // Drop the stale key derived from the OLD passphrase. The salt changed,
     // so the next secrets command must re-derive against the new passphrase.
     lock();
+    // And the unlock this device remembered: it holds the OLD data key, which
+    // the re-keyed vault no longer answers to (see forgetRememberedUnlock).
+    const forgot = await forgetRememberedUnlock(path, opts);
 
     const count = Object.keys(rotated.entries).length;
     await auditVaultEvents(home, [
@@ -2602,6 +2837,7 @@ async function runSecretsRotate(opts: SecretsCommandOptions, io: SecretsIo): Pro
       // documented deployment) the next command reads the env, not a TTY.
       io.out("Vault locked -- the next secrets command needs the NEW passphrase.\n");
     }
+    signedOutNotice(io, opts.json, forgot, path);
     const envKeyed = opts.passphrase === undefined && (process.env.YAW_MCP_VAULT_PASSPHRASE ?? "").length > 0;
     rotateVaultNudge(io, path, opts.json, envKeyed);
     if (hadCode && issuedCode === undefined) recoveryDroppedNotice(io, path, opts.json);
@@ -2782,6 +3018,17 @@ function guardFailedMessage(subject: string, path: string, cause: string): strin
   return `could not check ${subject} against the vault at ${path} (${cause}) -- nothing was changed.`;
 }
 
+/** What a reset costs on a device that still remembers an unlock for the
+ *  vault: the last thing that can read its entries. Said before anything
+ *  changes -- in the preamble at a terminal, on `err` under --force. The
+ *  CLI has no path that reads entries with the remembered key, so the way
+ *  to keep a value is to take it from where it is in use. */
+const REMEMBERED_UNLOCK_RESET_LINES = [
+  "This device still remembers an unlock for this vault: until it expires, yaw-mcp servers started here can still read these secrets.",
+  "A reset discards that too. Copy out anything you need first (from the server that uses it, say):",
+  "this CLI cannot read an entry without the passphrase or a recovery code.",
+] as const;
+
 /** What the TTY user reads before typing RESET: what the vault holds, where
  *  it goes, what a reset costs, and where the new passphrase will come from.
  *  Written to the PROMPT stream -- it is part of the dialogue, like the
@@ -2793,6 +3040,7 @@ function resetPreamble(
   backup: string,
   names: Awaited<ReturnType<typeof readVaultEntryNames>>,
   envKeyed: boolean,
+  remembered = false,
 ): string {
   const lines: string[] = [];
   if ("names" in names) {
@@ -2805,6 +3053,8 @@ function resetPreamble(
   } else {
     lines.push(`The vault at ${path} could not be read (${names.unreadable}).`);
   }
+  lines.push("A reset does NOT recover anything: without the passphrase or a recovery code, these secrets are lost.");
+  if (remembered) lines.push(...REMEMBERED_UNLOCK_RESET_LINES);
   lines.push(`It will be moved to ${backup} -- it still opens under its old passphrase, should that turn up --`);
   lines.push("and an empty vault will be started in its place. Every entry has to be set again.");
   lines.push(
@@ -3007,15 +3257,40 @@ async function runSecretsReset(opts: SecretsCommandOptions, io: SecretsIo): Prom
     recoveryAvailableNotice(io, json, oldRecovery.created, "names" in names ? names.names.length : null);
   }
 
+  // A device that still remembers an unlock for THIS vault can still read it
+  // (the broker does, in running sessions): the user is told before they
+  // consent, since the reset forgets that unlock. Read-only look -- nothing
+  // here opens the vault with the remembered key.
+  const remembered = vault !== null && (await rememberedUnlockLooksUsable(path, vault, opts.rememberOptions));
+
   // Named once, before the preamble, so the path the user is shown is the
   // path the copy lands at (copyVaultAside only adds a suffix on EEXIST).
   const at = new Date();
   const envKeyed = opts.passphrase === undefined && (process.env.YAW_MCP_VAULT_PASSPHRASE ?? "").length > 0;
 
   if (!opts.force) {
+    // An AI agent session is refused like a run with no terminal, even on a
+    // TTY: the typed RESET is there to be a HUMAN's deliberate act, and an
+    // agent that can type it has confirmed nothing. --force is the explicit
+    // opt-in on both paths. (Off a TTY the refusal below already covers it,
+    // in or out of an agent, with the wording scripts know.)
+    const agent = isInteractiveTTY(opts) ? agentSessionVar(opts) : null;
+    if (agent !== null) {
+      return failResult(
+        io,
+        json,
+        "reset",
+        `refusing to reset the vault from an AI agent session (${agent} is set) without --force.`,
+        {
+          exitCode: 2,
+          detail:
+            "A reset gives up every entry in the vault (the old file is moved aside, not deleted, but nothing opens it without its passphrase or recovery code). Run `yaw-mcp secrets reset` yourself, at a terminal, or re-run with --force.",
+        },
+      );
+    }
     if (isInteractiveTTY(opts)) {
       const out = promptStream(opts);
-      out.write(resetPreamble(path, resetBackupPath(path, at), names, envKeyed));
+      out.write(resetPreamble(path, resetBackupPath(path, at), names, envKeyed, remembered));
       const answer = await readLineFromTTY(termStreams(opts).stdin, out, "Type RESET to continue: ", true);
       if (answer === CANCELLED) return cancelledResult(io, json, "reset");
       if (answer.trim().toLowerCase() !== "reset") return abortedResult(io, json, "reset");
@@ -3031,6 +3306,15 @@ async function runSecretsReset(opts: SecretsCommandOptions, io: SecretsIo): Prom
             "Re-run with --force to reset it. The old vault is moved aside, not deleted, and every entry has to be set again.",
         },
       );
+    }
+  } else if (remembered) {
+    // --force skips the preamble, not the fact.
+    if (json) {
+      io.err(
+        `${JSON.stringify({ warning: "remembered-unlock-discarded", hint: REMEMBERED_UNLOCK_RESET_LINES.join(" ") })}\n`,
+      );
+    } else {
+      io.err(`yaw-mcp secrets reset: ${REMEMBERED_UNLOCK_RESET_LINES.join(" ")}\n`);
     }
   }
 
@@ -3100,8 +3384,16 @@ async function runSecretsReset(opts: SecretsCommandOptions, io: SecretsIo): Prom
     );
     return fail(`could not write the new vault at ${path} (${cause}) -- the old vault is untouched.${stray}`);
   }
+  const forgot = await forgetRememberedUnlock(path, opts);
 
-  if (issuedCode !== undefined) await auditVaultEvents(home, ["recovery-issued"]);
+  // The vault-level trail rotate and recover leave: what happened to the
+  // vault, the code issued for the new one, and -- when the old vault had a
+  // code and the new one has none -- that the vault no longer has one.
+  await auditVaultEvents(home, [
+    "vault-reset",
+    ...(issuedCode !== undefined ? (["recovery-issued"] as const) : []),
+    ...(oldRecovery?.state === "set" && issuedCode === undefined ? (["recovery-removed"] as const) : []),
+  ]);
 
   if (json) {
     io.out(
@@ -3135,6 +3427,7 @@ async function runSecretsReset(opts: SecretsCommandOptions, io: SecretsIo): Prom
       io.out(`Could not read the old vault's entry names (${names.unreadable}); the file is kept at ${movedTo}.\n`);
     }
   }
+  signedOutNotice(io, json, forgot, path);
   resetVaultNudge(io, path, json, envKeyed);
   if (noCodeBlocker !== null) noRecoveryCodeNudge(io, json, noCodeBlocker);
   return { exitCode: 0 };
@@ -3321,6 +3614,12 @@ async function runSecretsRecover(opts: SecretsCommandOptions, io: SecretsIo): Pr
       recovered = built.vault;
       issuedCode = built.recoveryCode;
     } catch (err) {
+      // rekeyVault words this one for recover (no `secrets remove`, which
+      // needs the lost passphrase); it cannot name the file, so that is added
+      // here.
+      if (err instanceof VaultEntryUndecryptableError) {
+        return fail(`${err.message} The vault file is ${source}; nothing was changed.`);
+      }
       return fail(err instanceof Error ? err.message : String(err));
     }
     const unconfirmed = await confirmRecoveryCodeOrFail(
@@ -3345,10 +3644,16 @@ async function runSecretsRecover(opts: SecretsCommandOptions, io: SecretsIo): Pr
     if (failed) return failed;
     // Any cached key belongs to a file that no longer exists.
     lock();
+    const forgot = await forgetRememberedUnlock(path, opts);
+    // recover only runs on a vault that HAS a code (status "set" above), so
+    // a recovery that issued none dropped it -- the same event, and the same
+    // notice below, rotate --no-recovery gives.
+    const droppedCode = issuedCode === undefined;
     await auditVaultEvents(home, [
       "recovery-used",
       "vault-rekeyed",
       ...(issuedCode !== undefined ? (["recovery-issued"] as const) : []),
+      ...(droppedCode ? (["recovery-removed"] as const) : []),
     ]);
 
     const count = Object.keys(recovered.entries).length;
@@ -3377,6 +3682,7 @@ async function runSecretsRecover(opts: SecretsCommandOptions, io: SecretsIo): Pr
       );
       if (issuedCode !== undefined && !fromCopy) io.out("A new recovery code replaced it.\n");
     }
+    signedOutNotice(io, json, forgot, path);
     // recover never READS YAW_MCP_VAULT_PASSPHRASE: `envKeyed` only says it is
     // still set (to the lost/old value) for the prose nudge. The JSON line's
     // passphrase_source names where the NEW passphrase came from, same
@@ -3388,6 +3694,7 @@ async function runSecretsRecover(opts: SecretsCommandOptions, io: SecretsIo): Pr
       passphrase_source: newFromEnv ? "env" : "prompt",
       stale_env_set: envKeyed,
     });
+    if (droppedCode) recoveryDroppedNotice(io, path, json);
     return { exitCode: 0 };
   } finally {
     key.fill(0);
@@ -3523,6 +3830,7 @@ async function runSecretsRecovery(opts: SecretsCommandOptions, io: SecretsIo): P
     const failed = await saveVaultOrReport(path, rekeyed, io, json, label);
     lock();
     if (failed) return failed;
+    const forgot = await forgetRememberedUnlock(path, opts);
     await auditVaultEvents(home, [sub === "new" ? "recovery-issued" : "recovery-removed", "vault-rekeyed"]);
 
     const count = Object.keys(rekeyed.entries).length;
@@ -3544,6 +3852,7 @@ async function runSecretsRecovery(opts: SecretsCommandOptions, io: SecretsIo): P
     } else {
       io.out(`Removed the recovery code from the vault at ${path} (${reenc}); the old code no longer opens it.\n`);
     }
+    signedOutNotice(io, json, forgot, path);
     vaultUpgradedNotice(io, vault.version, path, json);
     return { exitCode: 0 };
   } finally {

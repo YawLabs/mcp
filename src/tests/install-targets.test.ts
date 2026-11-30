@@ -1366,8 +1366,14 @@ describe("isProjectLocalEntry", () => {
   it("handles Windows separators and drive-letter case", () => {
     // process.cwd() and a resolved module path can disagree on drive-letter
     // case on Windows; a case-sensitive compare would silently never warn.
+    // Platform pinned: the case fold is win32-only, so the default
+    // (process.platform) made this assertion fail on a Linux/macOS runner.
     expect(
-      isProjectLocalEntry("C:\\Users\\j\\repo\\node_modules\\@yawlabs\\mcp\\dist\\index.js", "c:\\users\\j\\repo"),
+      isProjectLocalEntry(
+        "C:\\Users\\j\\repo\\node_modules\\@yawlabs\\mcp\\dist\\index.js",
+        "c:\\users\\j\\repo",
+        "win32",
+      ),
     ).toBe(true);
     expect(isProjectLocalEntry("C:/Users/j/repo/node_modules/@yawlabs/mcp/dist/index.js", "C:\\Users\\j\\repo")).toBe(
       true,

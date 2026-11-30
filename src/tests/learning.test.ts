@@ -134,6 +134,10 @@ describe("LearningStore", () => {
       // An over-range reward is clamped to 1.0 of credit per dispatch, and an
       // over-sized delta is clamped to the dispatch count.
       for (let i = 0; i < 5; i++) store.recordOutcome("solo", 7);
+      // Checked BEFORE adjustSucceeded: that call clamps to dispatched on its
+      // own, so asserting only after it would pass with recordOutcome's clamp
+      // removed (succeeded would be 35 here).
+      expect(store.get("solo")).toMatchObject({ dispatched: 5, succeeded: 5 });
       store.adjustSucceeded("solo", 100);
       const u = store.get("solo");
       expect(u?.dispatched).toBe(5);
@@ -141,6 +145,17 @@ describe("LearningStore", () => {
       const factor = store.boostFactor("solo");
       expect(Number.isFinite(factor)).toBe(true);
       expect(factor).toBeGreaterThanOrEqual(1.0);
+    });
+
+    it("recordOutcome banks 0 credit for a negative or non-finite reward", () => {
+      // The lower half of the same clamp: a negative reward must not pull
+      // succeeded below 0, and NaN/Infinity must not poison the sum (NaN would
+      // make every later rate NaN). Each still counts as one dispatch.
+      for (const reward of [-3, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const store = new LearningStore();
+        store.recordOutcome("ns", reward);
+        expect(store.get("ns"), String(reward)).toMatchObject({ dispatched: 1, succeeded: 0 });
+      }
     });
 
     it("clamps a loaded succeeded > dispatched snapshot instead of inflating dispatched", () => {

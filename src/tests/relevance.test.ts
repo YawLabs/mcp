@@ -193,6 +193,12 @@ describe("closed-class stopwords in the query", () => {
   });
 
   it("gives every short closed-class word zero score against an identifier segment", () => {
+    // Every non-fragment entry of SUB_FLOOR_STOPWORDS, not a sample of them:
+    // a word left out of this list is a word whose stripping nothing pins.
+    const words = "a an as at by in of on to up if or so i he it me my us we am be is no".split(" ");
+    // Same-shaped short words that are deliberately NOT stopwords (`do` and
+    // `go` are named as absent in relevance.ts; `q` is just a 1-char segment).
+    const controls = ["do", "go", "q"];
     const withPrepositionTools = [
       {
         namespace: "misc",
@@ -209,15 +215,25 @@ describe("closed-class stopwords in the query", () => {
           { name: "look_at_logs", description: "Tail" },
           { name: "list_my_issues", description: "Mine" },
           { name: "notify_me_on_reply", description: "Ping" },
+          // The hand-written names above only carry ten of the words. A word
+          // with no tool-name segment has no IDF entry and ranks [] whether or
+          // not it is a stopword, so every word (and every control) gets a
+          // tool that carries it as a whole segment.
+          ...[...words, ...controls].map((w) => ({ name: `probe_${w}_segment`, description: "Probe" })),
         ],
       },
       ...corpus,
     ];
-    // Every non-fragment entry of SUB_FLOOR_STOPWORDS, not a sample of them:
-    // a word left out of this list is a word whose stripping nothing pins.
-    const words = "a an as at by in of on to up if or so i he it me my us we am be is no".split(" ");
     for (const word of words) {
       expect(rankServers(word, withPrepositionTools), `"${word}" must not score`).toEqual([]);
+    }
+    // The premise of the loop above: a 1-2 char segment of a generated tool
+    // name IS a scoring term unless the stopword filter strips it.
+    for (const control of controls) {
+      expect(
+        rankServers(control, withPrepositionTools).map((r) => r.namespace),
+        `"${control}" must score`,
+      ).toEqual(["misc"]);
     }
   });
 

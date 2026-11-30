@@ -76,11 +76,18 @@ async function heal(over: Record<string, unknown> = {}): Promise<HealedEntry[]> 
 }
 
 /** The whole sweep result, for the cases that assert on what it DECLINED to
- *  read as well as on what it repaired. */
+ *  read as well as on what it repaired.
+ *
+ *  `env: {}` by default: left unset, the sweep falls back to process.env and
+ *  follows an ambient CLAUDE_CONFIG_DIR / CODEX_HOME / CLINE_* /
+ *  CONTINUE_GLOBAL_DIR to the developer's REAL client configs whatever `home`
+ *  says -- and re-points a stale entry it finds there at this file's temp-dir
+ *  stub. A case that wants a redirect passes its own `env`. */
 function healResult(over: Record<string, unknown> = {}) {
   return healStaleBrokerEntries({
     home,
     cwd: home,
+    env: {},
     oamProbe: probe,
     resolveOamEntry: () => liveEntry,
     ...over,

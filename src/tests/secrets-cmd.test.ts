@@ -3654,6 +3654,8 @@ describe("runSecrets -- the prose arms and the get side channels", () => {
       ok: true,
       locked: true,
       scope: "this-process",
+      // Nothing was remembered for this vault, so there was nothing to forget.
+      remembered_unlock_cleared: false,
       running_servers_affected: false,
       vault_changed: false,
     });
@@ -4105,7 +4107,13 @@ describe("runSecrets reset", () => {
     const stdin = new FakeTTYStdin(["RESET\r", `${NEW_PASS}\r`, `${NEW_PASS}\r`]);
     const stdout = ttyStdout();
     const r = await runSecrets(
-      { action: "reset", home, io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout },
+      },
       io,
     );
     expect(r.exitCode).toBe(0);
@@ -4163,7 +4171,13 @@ describe("runSecrets reset", () => {
     const stdin = new FakeTTYStdin([answer]);
     const stdout = ttyStdout();
     const r = await runSecrets(
-      { action: "reset", home, io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout },
+      },
       io,
     );
     expect(r.exitCode).toBe(1);
@@ -4177,7 +4191,13 @@ describe("runSecrets reset", () => {
     await seed();
     const stdin = new FakeTTYStdin(["reset\r", `${NEW_PASS}\r`, `${NEW_PASS}\r`]);
     const r = await runSecrets(
-      { action: "reset", home, io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() },
+      },
       io,
     );
     expect(r.exitCode).toBe(0);
@@ -4189,7 +4209,13 @@ describe("runSecrets reset", () => {
     const before = await seed();
     const stdin = new FakeTTYStdin([String.fromCharCode(3)]);
     const r = await runSecrets(
-      { action: "reset", home, io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() },
+      },
       io,
     );
     expect(r.exitCode).toBe(130);
@@ -4278,6 +4304,8 @@ describe("runSecrets reset", () => {
       const typed = await runSecrets(
         {
           action: "reset",
+          env: {},
+          noRecovery: true,
           home,
           io: {
             stdin: new FakeTTYStdin(["RESET\r", `${NEW_PASS}\r`, `${NEW_PASS}\r`]) as unknown as NodeJS.ReadableStream,
@@ -4303,7 +4331,13 @@ describe("runSecrets reset", () => {
     const stdin = new FakeTTYStdin([]);
     const stdout = ttyStdout();
     const r = await runSecrets(
-      { action: "reset", home, io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout },
+      },
       io,
     );
     expect(r.exitCode).toBe(1);
@@ -4335,7 +4369,13 @@ describe("runSecrets reset", () => {
     const before = await seed();
     const stdin = new FakeTTYStdin(["RESET\r", `${OLD_PASS}\r`, `${OLD_PASS}\r`]);
     const r = await runSecrets(
-      { action: "reset", home, io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() },
+      },
       io,
     );
     expect(r.exitCode).toBe(1);
@@ -4350,7 +4390,13 @@ describe("runSecrets reset", () => {
     const stdin = new FakeTTYStdin(["RESET\r"]);
     const stdout = ttyStdout();
     const r = await runSecrets(
-      { action: "reset", home, io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout },
+      },
       io,
     );
     expect(r.exitCode).toBe(0);
@@ -4467,7 +4513,13 @@ describe("runSecrets reset", () => {
     process.env.YAW_MCP_VAULT_PASSPHRASE = OLD_PASS;
     const stdout = ttyStdout();
     const env = await runSecrets(
-      { action: "reset", home, io: { stdin: new FakeTTYStdin([]) as unknown as NodeJS.ReadableStream, stdout } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: new FakeTTYStdin([]) as unknown as NodeJS.ReadableStream, stdout },
+      },
       io,
     );
     expect(env.exitCode).toBe(1);
@@ -4483,6 +4535,8 @@ describe("runSecrets reset", () => {
     const typed = await runSecrets(
       {
         action: "reset",
+        env: {},
+        noRecovery: true,
         home,
         io: {
           stdin: new FakeTTYStdin(["RESET\r", `${OLD_PASS}\r`, `${OLD_PASS}\r`]) as unknown as NodeJS.ReadableStream,
@@ -4512,7 +4566,13 @@ describe("runSecrets reset", () => {
       return deliver();
     };
     const r = await runSecrets(
-      { action: "reset", home, io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() },
+      },
       io,
     );
     expect(r.exitCode).toBe(1);
@@ -4528,7 +4588,13 @@ describe("runSecrets reset", () => {
     // no-echo passphrase read is what refuses, without reading a byte.
     const stdin = new RawRefusingTTYStdin(["RESET\r", `${NEW_PASS}\r`]);
     const r = await runSecrets(
-      { action: "reset", home, io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() } },
+      {
+        action: "reset",
+        env: {},
+        noRecovery: true,
+        home,
+        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout: ttyStdout() },
+      },
       io,
     );
     expect(r.exitCode).toBe(1);
@@ -4784,7 +4850,9 @@ describe("runSecrets --json -- every stderr line is a JSON object", () => {
     const r = await runSecrets(
       {
         action,
-        ...(action === "reset" ? {} : { name: "GH" }),
+        // reset refuses an AI agent session before its RESET prompt, and this
+        // suite may well run under one (CLAUDECODE): a human's env here.
+        ...(action === "reset" ? { env: {}, noRecovery: true } : { name: "GH" }),
         ...(action === "set" ? { value: "ghp-new" } : {}),
         // reset's passphrase is the NEW vault's: the old one would be
         // refused by the already-opens guard before RESET is asked for.

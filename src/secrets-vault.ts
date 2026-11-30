@@ -62,8 +62,11 @@
 // CALLING PROCESS ONLY -- so a `yaw-mcp secrets lock` CLI run, being its own
 // short-lived process, cannot reach the cache of a yaw-mcp server that is
 // already running (that one keeps its key until it exits; see the `lock`
-// entry in secrets-cmd.ts's help). Otherwise the cache dies with the process,
-// and nothing persists across processes.
+// entry in secrets-cmd.ts's help). Otherwise the cache dies with the process.
+// THIS module persists nothing across processes; the opt-out "remembered
+// unlock" that does (the key, sealed by the OS user-scoped store, so a new
+// session need not ask again) lives in vault-remember.ts and reaches this
+// module only through vaultKeyId and unlockWithKey.
 //
 // The vault is local-only: it is never uploaded anywhere. Every
 // operation reads and writes the on-disk file above.
@@ -86,6 +89,7 @@ import {
 import {
   canonicalJson,
   copyKey,
+  DEK_LEN,
   decryptEntry,
   defaultKdf,
   deriveKey,
@@ -355,6 +359,19 @@ export class VaultEntryCorruptError extends Error {
   constructor(entryName: string) {
     super(`vault corrupt at entry ${entryName}`);
     this.name = "VaultEntryCorruptError";
+    this.entryName = entryName;
+  }
+}
+
+/** Thrown by rekeyVault when the key is PROVEN (the check marker verifies)
+ *  and one entry still does not decrypt: the entry is the damaged thing.
+ *  Carries the name so a caller can add what only it knows (the file's path)
+ *  without parsing the message. */
+export class VaultEntryUndecryptableError extends Error {
+  readonly entryName: string;
+  constructor(entryName: string, message: string) {
+    super(message);
+    this.name = "VaultEntryUndecryptableError";
     this.entryName = entryName;
   }
 }
@@ -1224,6 +1241,50 @@ export function isUnlocked(): boolean {
   return cachedKey !== null;
 }
 
+/** The identity of the key that opens `vault`, or null when the vault has no
+ *  settled key (nothing in it verifies a passphrase, so the next `set`
+ *  establishes one). It is what a remembered unlock (vault-remember.ts) is
+ *  bound to: the v3 form is unlock's own cache identity (vault_id, slot salt
+ *  and slot digest), so every re-key -- rotate, recover, `recovery new`,
+ *  `recovery remove`, reset -- changes it and a key remembered for the old
+ *  vault is recognisably stale. v1/v2 are keyed by scrypt(passphrase, salt),
+ *  so the salt names the key. Not secret: every part is plaintext in the
+ *  vault file. */
+export function vaultKeyId(vault: VaultFile): string | null {
+  assertCoherentVault(vault);
+  if (isV3Vault(vault)) return v3CacheId(vault);
+  if (!vaultVerifiesPassphrases(vault)) return null;
+  return `v2|${vault.salt}`;
+}
+
+/** Thrown by unlockWithKey when the supplied key does not open the vault. */
+export const VAULT_KEY_MISMATCH_ERROR = "the supplied key does not open this vault";
+
+/** Unlock `vault` with a raw KEY rather than a passphrase: the DEK on v3, the
+ *  scrypt-derived key on v1/v2 -- what unlock() returned for this vault
+ *  earlier and a remembered unlock handed back. The key is VERIFIED against
+ *  the vault's contents exactly as unlock() verifies the key it derives; any
+ *  verdict other than a clean match (a wrong key, a corrupt check marker, a
+ *  vault with nothing to verify against) throws VAULT_KEY_MISMATCH_ERROR, so
+ *  the caller falls back to asking for the passphrase, whose path words those
+ *  cases properly. Returns the caller's OWN copy; never touches the module
+ *  cache (there is no passphrase to fingerprint). */
+export function unlockWithKey(vault: VaultFile, key: Buffer): Buffer {
+  assertCoherentVault(vault);
+  if (key.length !== DEK_LEN) throw new Error(VAULT_KEY_MISMATCH_ERROR);
+  if (isV3Vault(vault)) {
+    if (verifyV3Contents(vault, key) !== "ok") throw new Error(VAULT_KEY_MISMATCH_ERROR);
+    return copyKey(key);
+  }
+  if (!vaultVerifiesPassphrases(vault)) throw new Error(VAULT_KEY_MISMATCH_ERROR);
+  try {
+    verifyKey(vault, key);
+  } catch {
+    throw new Error(VAULT_KEY_MISMATCH_ERROR);
+  }
+  return copyKey(key);
+}
+
 /** Does `vault` hold anything a passphrase can be checked AGAINST? A vault
  *  with no check marker and no entries has nothing for unlock() to verify, so
  *  it accepts every passphrase -- and "it unlocked" means nothing there. The
@@ -1491,8 +1552,16 @@ export async function rekeyVault(
         plaintext.set(name, decryptBound(vault, entry, currentKey, vaultEntryAad(vault, name)));
       } catch {
         if (vault.check) {
-          throw new Error(
-            `${op} aborted: entry "${name}" failed to decrypt, but the passphrase is right (the vault's check marker verifies under it) -- the entry is corrupt, or was written under a different passphrase than the rest of the vault. Remove it (\`yaw-mcp secrets remove ${name}\`), set it again, and re-run ${op}.`,
+          // Worded per operation. `recover` holds the recovery code, not the
+          // passphrase: "the passphrase is right" is not what was proven, and
+          // `secrets remove` -- which asks for the passphrase the user is here
+          // because they lost -- is advice they cannot follow. The by-hand
+          // delete is the same fix VaultEntryCorruptError's hint gives.
+          throw new VaultEntryUndecryptableError(
+            name,
+            op === "recover"
+              ? `${op} aborted: entry "${name}" failed to decrypt, but the recovery code is right (the vault's check marker verifies under the key it unwraps) -- the entry is corrupt, or was written under a different key than the rest of the vault. \`yaw-mcp secrets remove\` needs the passphrase, so delete the "${name}" key from "entries" in the vault file by hand (keep a copy of the file first), re-run ${op}, and set it again afterwards.`
+              : `${op} aborted: entry "${name}" failed to decrypt, but the passphrase is right (the vault's check marker verifies under it) -- the entry is corrupt, or was written under a different passphrase than the rest of the vault. Remove it (\`yaw-mcp secrets remove ${name}\`), set it again, and re-run ${op}.`,
           );
         }
         throw new Error(`${op} aborted: entry "${name}" failed to decrypt under the current passphrase`);

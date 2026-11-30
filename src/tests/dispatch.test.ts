@@ -25,6 +25,7 @@ vi.mock("../upstream.js", async (importOriginal) => {
   };
 });
 
+import { DISPATCH_MAX_BUDGET } from "../meta-tools.js";
 import { queryCoverage } from "../relevance.js";
 import {
   AUTO_ACTIVATE_COVERAGE_MIN_SERVERS,
@@ -84,6 +85,18 @@ function makeConnection(
 function getPrivate(server: ConnectServer) {
   return server as any;
 }
+
+// handleDispatch ends in the real appendFoundryTrace (not mocked here), which
+// appends to ~/.yaw-mcp/foundry.jsonl under the real home whenever the opt-in
+// YAW_MCP_FOUNDRY is exported. Pin it off for every test in the file, so a
+// shell that has it set does not get this file's intents in its eval corpus.
+beforeEach(() => {
+  vi.stubEnv("YAW_MCP_FOUNDRY", "");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("handleDispatch", () => {
   let server: ConnectServer;
@@ -359,6 +372,11 @@ describe("handleDispatch", () => {
 
   it("clamps an absurd budget request to 10", async () => {
     const priv = getPrivate(server);
+    // Both load caps off (0 disables each). The default 6-server cap would
+    // otherwise stop the connects at 6 whatever the budget resolved to, and
+    // the clamp under test would never be the limit that bites.
+    priv.serverCap = 0;
+    priv.toolTokenCap = 0;
     // Build a corpus where many servers share a term so rank returns many
     const servers = Array.from({ length: 15 }, (_, i) =>
       makeServerConfig({
@@ -374,7 +392,7 @@ describe("handleDispatch", () => {
     );
     const result = await priv.handleDispatch("common-term", 999);
     expect(result.isError).toBeUndefined();
-    expect(vi.mocked(connectToUpstream).mock.calls.length).toBeLessThanOrEqual(10);
+    expect(vi.mocked(connectToUpstream)).toHaveBeenCalledTimes(DISPATCH_MAX_BUDGET);
   });
 
   it("surfaces the ActivationError message when a server fails to connect", async () => {
@@ -1253,29 +1271,39 @@ describe("routing confidence in the dispatch and discover handlers", () => {
     priv.config = {
       configVersion: "v1",
       servers: [
-        makeServerConfig({ id: "gh-id", namespace: "gh", name: "GitHub", description: "Repos and issues" }),
-        makeServerConfig({ id: "sl-id", namespace: "slack", name: "Slack", description: "Issues and team messages" }),
+        // Twins, as in the close-runner-up test above: beta is a runner-up
+        // the fallback WOULD take if alpha had failed to start, so the cap
+        // refusal is the only thing keeping dispatch from trying it.
+        makeServerConfig({ id: "a-id", namespace: "alpha", name: "GitHub", description: "Repos and issues" }),
+        makeServerConfig({ id: "b-id", namespace: "beta", name: "GitHub", description: "Repos and issues" }),
         makeServerConfig({ id: "fs-id", namespace: "fs", name: "Filesystem", description: "Local files" }),
       ],
     };
+    // The single slot is taken, so the winner is refused at the cap.
     priv.connections.set("other", makeConnection("other", [{ name: "t" }]));
     vi.mocked(connectToUpstream).mockImplementation(async (cfg: UpstreamServerConfig) =>
       makeConnection(cfg.namespace, [{ name: "tool_one" }]),
     );
+    const ranked = await priv.routingCandidates("github issue", priv.config.servers);
+    expect(ranked.map((r: RoutingCandidate) => r.namespace)).toEqual(["alpha", "beta"]);
+    expect(runnerUpCanReplace(ranked[0], ranked[1])).toBe(true);
     const capped = await priv.handleDispatch("github issue", 1);
     expect(vi.mocked(connectToUpstream)).not.toHaveBeenCalled();
+    expect(capped.isError).toBe(true);
+    expect(capped.content[0].text).toMatch(/^alpha \(score [0-9.]+\): .*1-server concurrent cap/m);
     expect(capped.content[0].text).not.toContain("runner-up tried");
+    expect(capped.content[0].text).not.toMatch(/^beta \(/m);
 
     // fs shares no word with the intent, so it is not a candidate at all:
-    // the gh failure stands alone rather than loading an unrelated server.
+    // the alpha failure stands alone rather than loading an unrelated server.
     priv.serverCap = 10;
     priv.connections.delete("other");
-    priv.config.servers = priv.config.servers.filter((s: UpstreamServerConfig) => s.namespace !== "slack");
+    priv.config.servers = priv.config.servers.filter((s: UpstreamServerConfig) => s.namespace !== "beta");
     vi.mocked(connectToUpstream).mockRejectedValue(
       new ActivationError("docker daemon is not running", "install_failure"),
     );
     const lone = await priv.handleDispatch("github issue", 1);
-    expect(new Set(vi.mocked(connectToUpstream).mock.calls.map((c) => c[0].namespace))).toEqual(new Set(["gh"]));
+    expect(new Set(vi.mocked(connectToUpstream).mock.calls.map((c) => c[0].namespace))).toEqual(new Set(["alpha"]));
     expect(lone.isError).toBe(true);
     expect(lone.content[0].text).not.toContain("runner-up tried");
   });
