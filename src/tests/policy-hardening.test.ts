@@ -97,7 +97,10 @@ describe("a project config can only narrow the global allow-list", () => {
 
 describe("a damaged policy fails closed", () => {
   it("treats an explicit empty allow-list as allow nothing", async () => {
-    write(home, CONFIG_FILENAME, { servers: [] });
+    // NOT the bare token-era scaffold: the loader heals that shape (a global
+    // file whose only keys are the installer's), so this fixture carries a
+    // human marker key to keep testing the deliberate fail-closed reading.
+    write(home, CONFIG_FILENAME, { blocked: [], servers: [] });
     const profile = toProfile(await load());
     expect(spawnGateVerdict(SSH, profile, null)?.kind).toBe("profile");
   });

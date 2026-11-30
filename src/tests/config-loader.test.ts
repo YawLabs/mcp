@@ -431,13 +431,71 @@ describe("loadYawMcpConfig — non-string servers/blocked entries (fix F1)", () 
     expect(w).not.toContain("'$schema'");
   });
 
-  it("a genuinely empty servers array is preserved, and allows nothing", async () => {
-    writeConfig(synthHome, CONFIG_FILENAME, { servers: [] });
+  it("a bare user-global { servers: [] } is the token-era installer scaffold and is healed (key removed on disk, servers undefined)", async () => {
+    // Pre-1.0 `yaw-mcp install` seeded ~/.yaw-mcp/config.json with
+    // { version, token }; an empty `servers` in it was a harmless no-op
+    // until the fail-closed policy change made "Set means set" -- upgrading
+    // installs then lost every server with no warning. The loader heals the
+    // machine-written shape: key removed from disk and memory, before any
+    // policy evaluation.
+    const p = writeConfigRaw(
+      synthHome,
+      CONFIG_FILENAME,
+      JSON.stringify({ version: 1, token: "mcp_pat_aaaa", servers: [] }),
+    );
+    const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
+    expect(r.servers).toBeUndefined();
+    expect(isAllowed(r, "github")).toBe(true);
+    // Healed on disk: the key is gone from the file itself.
+    expect(readFileSync(p, "utf8")).not.toContain('"servers"');
+    // The scaffold's token still gets its deprecation warning -- the heal
+    // removes the empty allow-list, not the user's cleanup task.
+    expect(r.warnings.some((x) => x.includes("'token'"))).toBe(true);
+  });
+
+  it("a bare user-global { servers: [] } with NO other keys is also healed (install never wrote one, but the shape has no human marker)", async () => {
+    const p = writeConfigRaw(synthHome, CONFIG_FILENAME, JSON.stringify({ servers: [] }));
+    const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
+    expect(r.servers).toBeUndefined();
+    expect(isAllowed(r, "github")).toBe(true);
+    expect(readFileSync(p, "utf8")).not.toContain('"servers"');
+  });
+
+  it("a hand-authored empty allow-list (any other key present) is preserved and still allows nothing", async () => {
+    // The fail-closed semantics are untouched for a file a person wrote:
+    // any key beyond the scaffold's own (`$schema`, `blocked`, `blockedTools`,
+    // `installNudge`, ...) marks the empty list as deliberate.
+    writeConfig(synthHome, CONFIG_FILENAME, { $schema: "https://example.com/schema.json", servers: [] });
     const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
     expect(r.servers).toEqual([]);
-    expect(r.warnings).toEqual([]);
-    expect(r.policyErrors).toBeUndefined();
     expect(isAllowed(r, "github")).toBe(false);
+    expect(readFileSync(join(synthHome, CONFIG_DIRNAME, CONFIG_FILENAME), "utf8")).toContain('"servers"');
+  });
+
+  it("a project-scope empty allow-list is preserved (only the user-global file heals)", async () => {
+    writeConfig(synthCwd, CONFIG_FILENAME, { servers: [] });
+    const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
+    expect(r.servers).toEqual([]);
+    expect(isAllowed(r, "github")).toBe(false);
+  });
+
+  it("a populated global allow-list is untouched by the heal", async () => {
+    const p = writeConfig(synthHome, CONFIG_FILENAME, { version: 1, servers: ["github"] });
+    const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
+    expect(r.servers).toEqual(["github"]);
+    expect(readFileSync(p, "utf8")).toContain('"servers"');
+  });
+
+  it("a read-only diagnostic load reports the scaffold without editing the file", async () => {
+    const p = writeConfigRaw(
+      synthHome,
+      CONFIG_FILENAME,
+      JSON.stringify({ version: 1, token: "mcp_pat_aaaa", servers: [] }),
+    );
+    const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {}, readOnly: true });
+    expect(r.servers).toEqual([]);
+    expect(r.warnings.some((x) => x.includes("'token'"))).toBe(true);
+    expect(readFileSync(p, "utf8")).toContain('"servers"');
   });
 });
 

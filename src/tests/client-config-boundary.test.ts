@@ -83,6 +83,8 @@ const RULES: Rule[] = [
       "src/jsonc.ts": "the splicer the adapter delegates to; it declares editJsoncEntry/removeJsoncEntry",
       "src/install-targets.ts": "declares findLegacyEntry, which doctor asks",
       "src/doctor-cmd.ts": NOT_YET_MIGRATED,
+      "src/config-loader.ts":
+        "heals the token-era empty-servers scaffold in ~/.yaw-mcp/config.json (yaw-mcp's own file, read with parseJsonc in the same function)",
     },
     positive: [
       "const c = readNested(root, path);",

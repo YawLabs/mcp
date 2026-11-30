@@ -4,6 +4,12 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Fixed -- a token-era `{"servers": []}` in `~/.yaw-mcp/config.json` no longer locks every server, healed on load**
+
+Pre-1.0 `yaw-mcp install` seeded `~/.yaw-mcp/config.json` with `{ version, token }`, and machines that carried that scaffold forward had an empty `servers` array sitting in their user-global config -- a harmless no-op under the old policy code, which treated a non-empty list as the only meaningful one. The fail-closed policy change (1.1.x) made "Set means set: an explicit empty list allows nothing", so those machines lost every installed server at their next MCP client restart, silently: the meta-tool refusal named the file but nothing surfaced the shape as a machine-written leftover.
+
+The loader now heals exactly that shape at load, before any policy evaluation: a USER-GLOBAL `config.json` whose only keys are the installer's own (`servers: []`, plus `version` and the retired `token` / `apiBase`) gets the `servers` key removed on disk and in memory, and every server loads. Three guards keep the fail-closed semantics intact everywhere they are a real decision: a project- or local-scope empty allow-list still allows nothing (a shipped repo may well mean it); a user-global file carrying ANY other key (`$schema`, `blocked`, `blockedTools`, `installNudge`, ...) keeps the deliberate reading -- only the bare installer shape heals; and a read-only diagnostic load (`YAW_MCP_READONLY_DIAGNOSTICS`) reports rather than edits, like every other config write. The heal is one-way and idempotent: after it, the file holds no `servers` key and no scaffold to re-detect.
+
 ## 1.1.18
 
 **Changed -- the oam floor moves to 0.22.0, and the hostable node flags gain --title and --env-file**

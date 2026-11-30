@@ -36,8 +36,9 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { atomicWriteFile } from "./atomic-write.js";
 import { closestNames } from "./fuzzy.js";
-import { parseJsonc } from "./jsonc.js";
+import { parseJsonc, removeJsoncEntry } from "./jsonc.js";
 import { jsonErrorLocation, NAMESPACE_RE } from "./local-bundles.js";
 import { log } from "./logger.js";
 import { migrateLegacyConfigPaths, type PendingLegacyMigration, planLegacyConfigMigration } from "./migrate.js";
@@ -360,11 +361,89 @@ function filterStringArray(
   return kept;
 }
 
+/** One-time heal for the token-era installer scaffold. Pre-1.0
+ *  `yaw-mcp install` seeded `~/.yaw-mcp/config.json` with
+ *  `{ version, token }` (composeYawMcpConfig, retired in d0a68d1) --
+ *  an empty `servers` was a harmless no-op in that file until the
+ *  fail-closed policy change (2026-11-20) made "Set means set: an explicit
+ *  empty list allows nothing" (isAllowed below). Upgrading installs then
+ *  lost EVERY server, silently: nothing wrote the key, nothing warned
+ *  about it, and the only surface naming it was a meta-tool refusal.
+ *
+ *  This heal deletes a `servers` key that carries an empty array from the
+ *  USER-GLOBAL file only, when the file holds nothing else that makes the
+ *  list a real policy decision. Narrowed three ways on purpose:
+ *
+ *  - user-global only: a project file ships through a checkout; an empty
+ *    allow-list there is a deliberate "this repo uses no servers" statement
+ *    and keeps its fail-closed meaning.
+ *  - file must be otherwise bare: `blocked`/`blockedTools`/`token`/
+ *    `apiBase`/`version` beyond the scaffold's own show the user edited
+ *    the file, so the empty list may be their deliberate choice too.
+ *  - on-disk content must equal the in-memory parse: the load that read it
+ *    is minutes old at most (loadYawMcpConfig memoizes nothing here), and
+ *    the guard makes the rewrite a read-check-write on the same bytes.
+ *
+ *  NOT a policy decision reversal: isAllowed keeps its "empty allows
+ *  nothing" semantics for every file that arrives with the key set through
+ *  any path other than this scaffold. What this heals is the one machine-
+ *  written shape that predates the semantics. Runs before resolution so
+ *  the very first load after upgrading is already healed. Never throws:
+ *  failure to heal degrades to the pre-heal behavior (the refusal message
+ *  names the file and the fix).
+ */
+export function isTokenEraEmptyServersScaffold(
+  parsed: Record<string, unknown>,
+  deprecationKeysPresent: string[] = [],
+): boolean {
+  if (!("servers" in parsed)) return false;
+  if (!Array.isArray(parsed.servers) || parsed.servers.length !== 0) return false;
+  for (const key of Object.keys(parsed)) {
+    if (key === "servers") continue;
+    // `version` and retired `token`/`apiBase` are the scaffold's own keys
+    // (and its later edits), so their presence does not make the empty
+    // list a human choice. Anything else does.
+    if (key === "version" || deprecationKeysPresent.includes(key)) continue;
+    return false;
+  }
+  return true;
+}
+
+/** Remove a token-era empty `servers` scaffold from the user-global config,
+ *  on disk and in the returned object. Returns the healed object (without
+ *  the key) and whether anything was written. Never throws for logical
+ *  reasons (missing key, non-empty list); disk errors are swallowed and
+ *  logged: the file still loads, just unhealed. */
+export async function healTokenEraEmptyServers(
+  globalPath: string,
+  obj: Record<string, unknown>,
+  raw: string,
+  deprecationKeysPresent: string[],
+): Promise<{ obj: Record<string, unknown>; healed: boolean }> {
+  if (!isTokenEraEmptyServersScaffold(obj, deprecationKeysPresent)) return { obj, healed: false };
+  try {
+    const nextRaw = removeJsoncEntry(raw, [], "servers");
+    await atomicWriteFile(globalPath, nextRaw);
+    log("info", "yaw-mcp config: healed token-era empty servers scaffold", { path: globalPath });
+    // Drop the key itself, not just its value: `"servers" in obj` staying
+    // true with an undefined value would confuse any presence check.
+    const { servers: _removed, ...rest } = obj;
+    return { obj: rest, healed: true };
+  } catch (err) {
+    log("warn", "yaw-mcp config: could not write the scaffold heal -- file loads unhealed", {
+      path: globalPath,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { obj, healed: false };
+  }
+}
+
 async function readConfigAt(
   path: string,
   scope: ConfigScope,
   warnings: string[],
   errors: PolicyError[],
+  readOnly = false,
 ): Promise<LoadedConfigFile | null> {
   let raw: string;
   try {
@@ -401,7 +480,27 @@ async function readConfigAt(
     policyProblem(path, "the top level must be a JSON object.", warnings, errors);
     return null;
   }
-  const obj = parsed as Record<string, unknown>;
+  let obj = parsed as Record<string, unknown>;
+
+  // One-time heal of the token-era installer scaffold (see the function's
+  // own comment): a user-global file whose only meaningful key is an empty
+  // `servers` array predates the fail-closed "empty allows nothing" policy
+  // and locks its owner out of every server on 1.1.x+. Deleted on disk, in
+  // place, before any policy evaluation -- so the load that detects it is
+  // already healed. User-global only: project and local scopes keep the
+  // deliberate fail-closed reading of an empty allow-list. Skipped under
+  // read-only diagnostics, which report rather than edit; the scaffold's
+  // leftover `token`/`apiBase` keys (the deprecation warning below still
+  // fires for them) are exactly what makes the file recognizable.
+  if (scope === "global" && !readOnly) {
+    const staleKeysNow = DEPRECATED_KEYS.filter((k) => k in obj);
+    const heal = await healTokenEraEmptyServers(path, obj, raw, staleKeysNow);
+    if (heal.healed) {
+      // Re-read the healed object: drop every reference to the removed key
+      // so the rest of this function evaluates the file as it now stands.
+      obj = heal.obj;
+    }
+  }
 
   const version = typeof obj.version === "number" ? obj.version : undefined;
   // A PRESENT but wrong-typed version (`"version": "2"` -- the likeliest
@@ -594,7 +693,9 @@ export async function loadYawMcpConfig(opts: LoadConfigOptions = {}): Promise<Re
   const projectPath = projectConfigDir ? join(projectConfigDir, CONFIG_FILENAME) : null;
   const globalPath = join(globalDir, CONFIG_FILENAME);
 
-  const local = localPath ? await readConfigAt(localPath, "local", warnings, policyErrors) : null;
+  const local = localPath
+    ? await readConfigAt(localPath, "local", warnings, policyErrors, opts.readOnly === true)
+    : null;
   if (local) loadedFiles.push(local);
 
   // Belt and braces against double-loading the user-global dir as project
@@ -609,10 +710,12 @@ export async function loadYawMcpConfig(opts: LoadConfigOptions = {}): Promise<Re
   const normalizeDir = (d: string): string => normalizeForCompare(resolve(d));
   const projectIsGlobal = projectConfigDir !== null && normalizeDir(projectConfigDir) === normalizeDir(globalDir);
   const project =
-    projectIsGlobal || !projectPath ? null : await readConfigAt(projectPath, "project", warnings, policyErrors);
+    projectIsGlobal || !projectPath
+      ? null
+      : await readConfigAt(projectPath, "project", warnings, policyErrors, opts.readOnly === true);
   if (project) loadedFiles.push(project);
 
-  const global = await readConfigAt(globalPath, "global", warnings, policyErrors);
+  const global = await readConfigAt(globalPath, "global", warnings, policyErrors, opts.readOnly === true);
   if (global) loadedFiles.push(global);
 
   const policyWarnings = loadedFiles.flatMap((f) => (f.unknownKeysWarning ? [f.unknownKeysWarning] : []));

@@ -1173,7 +1173,7 @@ describe("runAudit obeys the allow/deny policy", () => {
     ["a blocked namespace", '{ "blocked": ["ssh"] }', "ssh", "not allowed by the project profile"],
     ["the same server under another namespace", '{ "blocked": ["ssh"] }', "ssh2", "command:/srv/ssh.js"],
     ["an identity entry", '{ "blocked": ["command:/srv/ssh.js"] }', "ssh", "not allowed"],
-    ["an empty allow-list", '{ "servers": [] }', "ssh", "not allowed"],
+    ["an empty allow-list", '{ "installNudge": true, "servers": [] }', "ssh", "not allowed"],
     ["a broken policy file", "{", "ssh", "no MCP server may start"],
   ])("does not start the server for %s", async (_name, config, namespace, text) => {
     const r = await audit(config, namespace);
