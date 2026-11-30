@@ -35,15 +35,21 @@ class Pane {
   readonly packs = new PackDetector();
   readonly toolCache = new Map<string, PersistedToolCacheEntry>();
   readonly sync: StateSync;
+  /** Test seam: runs at the top of every exportCurrent the StateSync makes,
+   *  i.e. at the moment a save takes its snapshot. */
+  onExport: (() => void) | null = null;
 
   constructor(file: string, lockWaitMs?: number) {
     this.sync = new StateSync(
       {
-        exportCurrent: () => ({
-          learning: this.learning.exportSnapshot(),
-          packHistory: this.packs.exportSnapshot(),
-          toolCache: Object.fromEntries(this.toolCache),
-        }),
+        exportCurrent: () => {
+          this.onExport?.();
+          return {
+            learning: this.learning.exportSnapshot(),
+            packHistory: this.packs.exportSnapshot(),
+            toolCache: Object.fromEntries(this.toolCache),
+          };
+        },
         applyMerged: (merged) => {
           this.learning.loadSnapshot(merged.learning);
           this.packs.loadSnapshot(merged.packHistory);
@@ -200,14 +206,29 @@ describe("StateSync: two panes, interleaved", () => {
     const a = new Pane(file);
     await a.start(file);
     a.learning.recordOutcome("gh", 1);
-    const saving = a.save();
-    // Lands after save() took its snapshot (the lock + re-read are async).
-    await Promise.resolve();
-    a.learning.recordOutcome("gh", 1);
-    expect(await saving).toBe(true);
+    // The window is "after save() exported its snapshot, before it refreshed
+    // memory" -- the awaited file write. Recording from the test body cannot
+    // hit it (the lock + re-read come BEFORE the snapshot, so anything
+    // recorded a tick after save() starts is simply in the snapshot), so the
+    // record is queued from inside the snapshot export itself and runs while
+    // the write is awaited.
+    let exports = 0;
+    a.onExport = () => {
+      if (++exports === 1) queueMicrotask(() => a.learning.recordOutcome("gh", 1));
+    };
+    expect(await a.save()).toBe(true);
+    a.onExport = null;
+    // Premise: the second call missed the snapshot, so it is not on disk...
+    expect(readState(file).learning.gh.dispatched).toBe(11);
+    // ...and the post-save refresh kept it in memory instead of overwriting
+    // memory with what was written.
     expect(a.learning.get("gh")?.dispatched).toBe(12);
+    expect(a.learning.get("gh")?.succeeded).toBe(10);
+    // It lands on the next save, once.
     expect(await a.save()).toBe(true);
     expect(readState(file).learning.gh.dispatched).toBe(12);
+    expect(readState(file).learning.gh.succeeded).toBe(10);
+    expect(a.learning.get("gh")?.dispatched).toBe(12);
   });
 });
 

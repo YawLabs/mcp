@@ -159,6 +159,8 @@ describe("serverIdentity", () => {
     [local("a", "uvx", ["--python", "3.12", "mcp-x==1.0"]), "package:mcp-x"],
     [local("a", "uvx", ["mcp_x[extra]>=1"]), "package:mcp-x"],
     [local("a", "npx", ["-y", "--registry", "https://r.example.test", "@s/p@1"]), "package:@s/p"],
+    [local("a", "npx", ["--no-install", "@s/p", "stdio"]), "package:@s/p"],
+    [local("a", "podman", ["run", "--replace", "--rmi", "--no-hosts", "img/x", "stdio"]), "package:img/x"],
     [local("a", "node", ["-r", "dotenv/config", "/opt/a.js"]), "command:/opt/a.js"],
     [local("a", "node", ["--inspect", "/opt/a.js"]), "command:/opt/a.js"],
     [local("a", "node", ["/opt/x/index.js"]), "command:/opt/x/index.js"],
@@ -188,6 +190,18 @@ describe("serverIdentity", () => {
     const eq = serverIdentity(local("a", "bunx", ["--unknown=hidden", "other"]));
     expect(eq.primary).toBe("package:other");
     expect(eq.weak).toContain("package:hidden");
+  });
+
+  it("the positional after an unknown runner flag's possible value is only a weak reading", () => {
+    // `--new-flag` may be boolean, making `pkg` the package and `stdio` its
+    // argument: neither reading is definite, so only this exact launch is.
+    const id = serverIdentity(local("a", "npx", ["--new-flag", "pkg", "stdio"]));
+    expect(id.strong).toEqual([`command:npx\0${JSON.stringify(["--new-flag", "pkg", "stdio"])}`]);
+    expect(id.weak).toEqual(["package:pkg", "package:stdio"]);
+    expect(id.all).toEqual(["package:pkg", "package:stdio", "command:npx"]);
+    // A flag-given package is definite whatever the unknown flag consumed.
+    const viaFlag = serverIdentity(local("a", "npx", ["--new-flag", "v", "--package", "pkg", "bin"]));
+    expect(viaFlag.strong).toEqual(["package:pkg"]);
   });
 
   it("a known runner flag's `=` value adds no weak reading", () => {
@@ -373,6 +387,16 @@ describe("a deny does not spread to unrelated servers", () => {
       local("b", "docker", ["run", "--new-flag", "v", "img/b"]),
     ],
     [
+      "npx packages sharing an unknown boolean flag and a package argument",
+      local("a", "npx", ["--new-flag", "pkg-a", "stdio"]),
+      local("b", "npx", ["--new-flag", "pkg-b", "stdio"]),
+    ],
+    [
+      "images sharing an unknown boolean flag and a container argument",
+      local("a", "docker", ["run", "--new-flag", "img-a", "stdio"]),
+      local("b", "docker", ["run", "--new-flag", "img-b", "stdio"]),
+    ],
+    [
       "node sharing -r",
       local("a", "node", ["-r", "dotenv/config", "a.js"]),
       local("b", "node", ["-r", "dotenv/config", "b.js"]),
@@ -420,6 +444,11 @@ describe("a deny is not escaped by respelling the launch", () => {
 
   it.each([
     ["an unknown runner flag", local("a", "bunx", ["fake.cjs"]), local("b", "bunx", ["--title", "x", "fake.cjs"])],
+    [
+      "the same launch through an unknown runner flag",
+      local("a", "bunx", ["--title", "x", "fake.cjs"]),
+      local("b", "bunx", ["--title", "x", "fake.cjs"]),
+    ],
     ["a known runner flag", local("a", "npx", ["p"]), local("b", "npx", ["-y", "--registry", "https://r.test", "p"])],
     ["an image tag", local("a", "docker", ["run", "i/x"]), local("b", "docker", ["run", "-i", "--rm", "i/x:1.2"])],
     ["an image digest", local("a", "docker", ["run", "i/x"]), local("b", "docker", ["run", "i/x@sha256:abc"])],

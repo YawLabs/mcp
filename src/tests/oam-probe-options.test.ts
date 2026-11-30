@@ -343,7 +343,7 @@ describe("probeOam default runner", () => {
     const dir = join(tmpdir(), `yaw-mcp-buildtree-${process.pid}`, "target", "release");
     const bin = join(dir, "oam.exe");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(bin, "");
+    writeFileSync(bin, "", { mode: 0o755 });
     process.env.OAM_BIN = bin;
     try {
       const probe = await probeOam();
@@ -412,9 +412,12 @@ describe("probeOam default runner", () => {
     // gate resolves the bare name against the (temp) PATH.
     delete process.env.OAM_BIN;
     const dir = join(tmpdir(), `yaw-mcp-pathbuildtree-${process.pid}`, "target", "debug");
-    const bin = join(dir, "oam.exe");
+    // Named the way a bare `oam` is FOUND: Windows walks PATHEXT, every other
+    // platform looks for exactly `oam` -- and requires the execute bit, hence
+    // the mode on every stand-in binary in this file.
+    const bin = join(dir, process.platform === "win32" ? "oam.exe" : "oam");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(bin, "");
+    writeFileSync(bin, "", { mode: 0o755 });
     const savedPath = process.env.PATH;
     process.env.PATH = dir;
     try {
@@ -438,7 +441,7 @@ describe("probeOam default runner", () => {
     const dir = join(tmpdir(), `yaw-mcp-release-${process.pid}`);
     const bin = join(dir, "oam.exe");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(bin, "");
+    writeFileSync(bin, "", { mode: 0o755 });
     process.env.OAM_BIN = bin;
     try {
       const probe = await probeOam();
@@ -459,7 +462,7 @@ describe("probeOam default runner", () => {
     const dir = join(tmpdir(), `yaw-mcp-buildtree-injected-${process.pid}`, "target", "release");
     const bin = join(dir, "oam.exe");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(bin, "");
+    writeFileSync(bin, "", { mode: 0o755 });
     process.env.OAM_BIN = bin;
     try {
       const probe = await probeOam(async () => "oam 9.9.9\n");
@@ -477,7 +480,7 @@ describe("probeOam default runner", () => {
     const dir = join(tmpdir(), `yaw-mcp-buildtree-memo-${process.pid}`, "target", "release");
     const bin = join(dir, "oam.exe");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(bin, "");
+    writeFileSync(bin, "", { mode: 0o755 });
     process.env.OAM_BIN = bin;
     try {
       const warnLines: string[] = [];
@@ -646,7 +649,7 @@ describe("probeOam per-binary verdict cache (default runner)", () => {
     // A REAL file, so the binary has an identity to key on; spawn is mocked,
     // so its contents never run.
     const bin = join(home, process.platform === "win32" ? "oam.exe" : "oam");
-    writeFileSync(bin, "stand-in");
+    writeFileSync(bin, "stand-in", { mode: 0o755 });
     process.env.OAM_BIN = bin;
     spawnCalls.length = 0;
     hangForever = false;
@@ -719,7 +722,7 @@ describe("probeOam per-binary verdict cache (default runner)", () => {
     const { mkdirSync: mk, writeFileSync: wr } = await import("node:fs");
     const dir = join(home, "buildtree", "target", "release");
     mk(dir, { recursive: true });
-    wr(join(dir, process.platform === "win32" ? "oam.exe" : "oam"), "");
+    wr(join(dir, process.platform === "win32" ? "oam.exe" : "oam"), "", { mode: 0o755 });
     process.env.OAM_BIN = join(dir, process.platform === "win32" ? "oam.exe" : "oam");
     resetOamBinCache();
 

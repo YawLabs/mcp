@@ -56,6 +56,22 @@ import { BROKER_BUNDLE_HOOK_TIMEOUT_MS, useBrokerBundle } from "./broker-bundle.
  *  headroom for a contended box. */
 const DEADLINE_MS = 30_000;
 
+/** The client-config redirects readClientEnv (client-config.ts) honours
+ *  whatever HOME says. Stripped from every child here, with APPDATA and
+ *  LOCALAPPDATA pinned into the temp home and the serve-start heal pass off:
+ *  otherwise the spawned broker resolves the developer's REAL Claude / Codex /
+ *  Cline / Continue configs from the ambient env and re-points a stale entry
+ *  it finds there. */
+const CLIENT_REDIRECT_ENV = [
+  "CLAUDE_CONFIG_DIR",
+  "CLINE_DATA_DIR",
+  "CLINE_DIR",
+  "CLINE_MCP_SETTINGS_PATH",
+  "CODEX_HOME",
+  "CONTINUE_GLOBAL_DIR",
+  "XDG_CONFIG_HOME",
+] as const;
+
 let workDir: string;
 let bundlePath: string;
 let releaseBundle: () => Promise<void> = async () => {};
@@ -174,13 +190,23 @@ describe("a real client, a real broker and a real upstream complete a tool call"
     for (const k of Object.keys(childEnv)) {
       if (k.startsWith("YAW_MCP_")) delete childEnv[k];
     }
+    for (const k of CLIENT_REDIRECT_ENV) delete childEnv[k];
 
     const run = (destroyStdout: boolean): Promise<{ code: number | null; stderr: string }> =>
       new Promise((resolve) => {
         const proc = spawn(process.execPath, [bundlePath, "doctor"], {
           cwd: home,
           stdio: ["ignore", "pipe", "pipe"],
-          env: { ...childEnv, HOME: home, USERPROFILE: home, YAW_MCP_AUTO_UPGRADE: "0", YAW_MCP_SIDECAR_REFRESH: "0" },
+          env: {
+            ...childEnv,
+            HOME: home,
+            USERPROFILE: home,
+            APPDATA: join(home, "AppData", "Roaming"),
+            LOCALAPPDATA: join(home, "AppData", "Local"),
+            YAW_MCP_AUTO_UPGRADE: "0",
+            YAW_MCP_AUTO_HEAL: "0",
+            YAW_MCP_SIDECAR_REFRESH: "0",
+          },
         });
         let stderr = "";
         proc.stderr.on("data", (c: Buffer) => {
@@ -244,6 +270,7 @@ describe("a real client, a real broker and a real upstream complete a tool call"
     for (const k of Object.keys(childEnv)) {
       if (k.startsWith("YAW_MCP_")) delete childEnv[k];
     }
+    for (const k of CLIENT_REDIRECT_ENV) delete childEnv[k];
 
     const child = spawn(process.execPath, [bundlePath], {
       cwd: home,
@@ -252,7 +279,10 @@ describe("a real client, a real broker and a real upstream complete a tool call"
         ...childEnv,
         HOME: home,
         USERPROFILE: home,
+        APPDATA: join(home, "AppData", "Roaming"),
+        LOCALAPPDATA: join(home, "AppData", "Local"),
         YAW_MCP_AUTO_UPGRADE: "0",
+        YAW_MCP_AUTO_HEAL: "0",
         YAW_MCP_SIDECAR_REFRESH: "0",
         YAW_MCP_DISABLE_PERSISTENCE: "1",
         LOG_LEVEL: "info",

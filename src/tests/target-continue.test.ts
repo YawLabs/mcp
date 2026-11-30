@@ -490,6 +490,9 @@ describe("install creates the file it owns", () => {
     const written: string[] = [];
     for (const os of ["linux", "macos", "windows"] as const) {
       // A fresh home per OS: the point is the CREATE path, not an overwrite.
+      // The one being replaced is removed first -- afterEach only ever sees
+      // the last value of `home`.
+      rmSync(home, { recursive: true, force: true });
       home = mkdtempSync(join(tmpdir(), "yaw-mcp-continue-home-"));
       const { result } = await install({ os });
       expect(result.exitCode, os).toBe(0);

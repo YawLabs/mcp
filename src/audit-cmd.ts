@@ -18,8 +18,8 @@
 //   1  no server with that namespace in bundles.json
 //   2  nothing was graded: the allow/deny policy refuses the server or is
 //      broken; the server isn't a stdio/command server (nothing to spawn); it is a git-sourced server not built on this machine
-//      (upstream.ts gitBuildMissing); on Windows its command/args carry a cmd.exe metacharacter
-//      the shell-spawned suite would split on (findCmdMetacharToken); its
+//      (upstream.ts gitBuildMissing); on Windows its command/args carry a cmd.exe metacharacter,
+//      whitespace or a double quote the shell-spawned suite would split on (findCmdMetacharToken); its
 //      env references a ${secret:NAME} the vault could not resolve (locked,
 //      missing name); or the suite ran and failed
 //   3  the suite RAN and produced a grade, but grades.json could not be
@@ -52,8 +52,13 @@ export interface AuditReport {
   suiteVersion?: string;
 }
 
-/** The stdio target one audit run spawns: the server's spawn config as the
- *  broker would start it. `cwd` is set only for a server that has one -- a
+/** The stdio target one audit run spawns: the server's CONFIGURED command and
+ *  args, with the env resolved as the broker resolves it. Not the broker's
+ *  launch line: the broker rewrites the command first (upstream.ts --
+ *  resolveUvSpawn, then the oam and managed-sidecar rewrites) and audit applies
+ *  none of those, so a `uvx` server is graded through whatever `uvx` is on
+ *  PATH. Deliberate for now: resolveUvSpawn reaches ensureUv, which probes and
+ *  can download uv. `cwd` is set only for a server that has one -- a
  *  git-sourced server, whose build directory the loader derives (types.ts,
  *  UpstreamServerConfig.cwd) and the broker spawns in. */
 export interface AuditTarget {
@@ -105,17 +110,26 @@ export interface AuditCommandResult {
  *  would reject ordinary percent-encoded URL args for no gain. */
 const CMD_METACHAR_RE = /[&|<>^()]/;
 
+/** Not metacharacters, but just as fatal to an UNQUOTED join: whitespace inside
+ *  a token becomes an argument boundary (`C:\Program Files\nodejs\node.exe`
+ *  runs `C:\Program`), and a `"` is consumed as quoting rather than delivered.
+ *  Refused instead of wrapped in quotes: quoting is only sound once every `"`
+ *  and trailing backslash in the token is escaped for the child's own argv
+ *  parser, on top of cmd's rules, and a wrong guess caches a wrong letter. */
+const CMD_UNQUOTED_SPLIT_RE = /[\s"]/;
+
 /**
- * First token of a stdio spawn config that carries a cmd.exe metacharacter, or
- * undefined when every token is safe to hand to a `shell: true` spawn on
- * Windows. The command itself is checked alongside the args: it is joined into
- * the same command line, so a metacharacter there splits it just as readily.
+ * First token of a stdio spawn config that carries a cmd.exe metacharacter,
+ * whitespace or a double quote, or undefined when every token is safe to hand
+ * to a `shell: true` spawn on Windows. The command itself is checked alongside
+ * the args: it is joined into the same command line, so a metacharacter or a
+ * space there splits it just as readily.
  *
  * Exported for tests -- the caller's branch is win32-only, and this is the part
  * whose character set has to be asserted directly.
  */
 export function findCmdMetacharToken(command: string, args: readonly string[]): string | undefined {
-  return [command, ...args].find((t) => CMD_METACHAR_RE.test(t));
+  return [command, ...args].find((t) => CMD_METACHAR_RE.test(t) || CMD_UNQUOTED_SPLIT_RE.test(t));
 }
 
 // Flags whose VALUE (the very next arg) carries a credential / secret.
@@ -420,7 +434,9 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
   // unquoted `&` / `|` / `<` / `>` / `^` / `(` / `)` anywhere in the spawn
   // config is parsed by cmd rather than passed through: at best the audited
   // command is truncated and graded F for a failure yaw-mcp caused, at worst
-  // the tail after an `&` runs as a second command. Refuse BEFORE resolving
+  // the tail after an `&` runs as a second command. The same unquoted join
+  // splits a token at any whitespace inside it and eats a `"`, so those are
+  // refused here too (CMD_UNQUOTED_SPLIT_RE). Refuse BEFORE resolving
   // vault refs below, so a target we will not spawn never unlocks the vault.
   //
   // Refuse rather than escape. install-targets' escapeCmdArg solves the
@@ -446,8 +462,16 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
       const shown = scrubForWarning(idx <= 0 ? offender : (redactSecretArgs(rawArgs)[idx - 1] ?? "<redacted>"));
       const flag =
         idx > 1 && shown === "<redacted>" ? ` (the value after ${scrubForWarning(rawArgs[idx - 2] ?? "")})` : "";
+      // A token with both kinds is reported as the metacharacter: that is the
+      // one that can run a second command.
+      const [what, effect] = CMD_METACHAR_RE.test(offender)
+        ? ["a cmd.exe metacharacter (& | < > ^ parentheses)", "which would split the command line at that character"]
+        : [
+            "whitespace or a double quote",
+            "joined with plain spaces and no quoting, so that token would not reach the server as one argument",
+          ];
       printErr(
-        `yaw-mcp audit: "${namespace}" cannot be audited on Windows -- its spawn config contains a cmd.exe metacharacter (& | < > ^ parentheses) in ${JSON.stringify(shown)}${flag}. The compliance suite spawns stdio targets through cmd.exe here, which would split the command line at that character. Rework the server's command/args in bundles.json to drop it, or audit this server on macOS/Linux.`,
+        `yaw-mcp audit: "${namespace}" cannot be audited on Windows -- its spawn config contains ${what} in ${JSON.stringify(shown)}${flag}. The compliance suite spawns stdio targets through cmd.exe here, ${effect}. Rework the server's command/args in bundles.json to drop it, or audit this server on macOS/Linux.`,
       );
       return { exitCode: 2 };
     }

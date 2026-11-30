@@ -1934,6 +1934,37 @@ describe("runDoctor — --json", () => {
     expect(parsed.reliability[0].lastUsedAt).toMatch(/T/);
   });
 
+  it("reports null instead of throwing on a stamp past the Date range", async () => {
+    // 1e20 ms is above the 8.64e15 a Date can hold, so toISOString() throws
+    // RangeError; the loader accepts both stamps as finite numbers.
+    mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
+    writeFileSync(
+      join(synthHome, ".yaw-mcp", STATE_FILENAME),
+      JSON.stringify({
+        version: STATE_SCHEMA_VERSION,
+        savedAt: 1e20,
+        learning: { flaky: { dispatched: 10, succeeded: 3, lastUsedAt: 1e20 } },
+        packHistory: [],
+      }),
+    );
+    const cap = captureOut();
+    const r = await runDoctor({
+      cwd: synthCwd,
+      home: synthHome,
+      env: {},
+      os: "linux",
+      out: cap.out,
+      json: true,
+      skipRegistryCheck: true,
+    });
+    const parsed = JSON.parse(r.lines[0]);
+    expect(parsed.state.status).toBe("ok");
+    expect(parsed.state.savedAt).toBeNull();
+    expect(parsed.state.learningEntries).toBe(1);
+    expect(parsed.reliability).toHaveLength(1);
+    expect(parsed.reliability[0].lastUsedAt).toBeNull();
+  });
+
   it("records the env overrides block with null for unset vars", async () => {
     const cap = captureOut();
     const r = await runDoctor({

@@ -292,11 +292,18 @@ export function createNoSamplingNotice(consequence: string): {
  *  returns null here, and nothing else tells the user the opt-in is inert. */
 const graderNotice = createNoSamplingNotice("YAW_MCP_REWARD_GRADER has no effect and the heuristic reward stands");
 
-/** Test hook: let the grader's one-time notice fire again. The routing
+/** Same once-per-process rule for a sampling request that FAILS on a client
+ *  that does advertise sampling (declined, errored, timed out): a client that
+ *  refuses one grade refuses them all, so a line per graded call would be the
+ *  same sentence on every uncertain outcome. */
+let samplingFailureLogged = false;
+
+/** Test hook: let the grader's one-time notices fire again. The routing
  *  tiebreak's notice is a separate flag with its own hook of the same name in
  *  sampling-rank.ts. */
 export function resetNoSamplingNotice(): void {
   graderNotice.reset();
+  samplingFailureLogged = false;
 }
 
 /** The slice of the downstream client a sampling helper uses. server.ts
@@ -345,28 +352,36 @@ export async function gradeOutcomeViaSampling(server: SamplingPeer, ctx: GraderC
     if (!text) return null;
     return parseGrade(text);
   } catch (err) {
-    log("warn", "Reward grader sampling failed", { error: err instanceof Error ? err.message : String(err) });
+    if (!samplingFailureLogged) {
+      samplingFailureLogged = true;
+      log("warn", "Reward grader sampling failed; the heuristic reward stands (logged once per process)", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     return null;
   }
 }
 
-// Resolve to null after ms rather than hang the (background) grade forever.
+// Reject after ms rather than hang the (background) grade forever.
 // BACKSTOP only: the real deadline is the RequestOptions timeout passed to
 // createMessage above, which cancels the request client-side. This wrapper
-// covers a transport/mock that ignores RequestOptions, and keeps the
-// resolve-null (never-throw) contract local.
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
-  return new Promise<T | null>((resolve) => {
-    const timer = setTimeout(() => resolve(null), ms);
+// covers a transport/mock that ignores RequestOptions. It REJECTS -- on its
+// own deadline and on a rejection of `p` alike -- so the caller's catch can
+// say the grade failed; resolving null here made a declined or timed-out
+// request indistinguishable from a reply with no content, and silent. The
+// never-throw contract is kept by that catch, not here.
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`sampling request timed out after ${ms}ms`)), ms);
     if (typeof timer === "object" && timer && "unref" in timer) (timer as { unref: () => void }).unref();
     p.then(
       (v) => {
         clearTimeout(timer);
         resolve(v);
       },
-      () => {
+      (err) => {
         clearTimeout(timer);
-        resolve(null);
+        reject(err);
       },
     );
   });

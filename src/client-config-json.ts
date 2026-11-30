@@ -61,6 +61,7 @@ import {
   positionAt,
 } from "./client-config-values.js";
 import { debom, duplicateJsoncKeyOnPath, editJsoncEntry, parseJsonc, removeJsoncEntry } from "./jsonc.js";
+import { DISPLAY_CONTROL_SOURCE } from "./tty-reader.js";
 
 /** U+FEFF, built from its code point rather than written as an escape: a
  *  typed escape sequence in a source file is one backslash level away from
@@ -205,8 +206,26 @@ function describeJsonLocation(absolute: string, addr: EntryAddress): string {
   return `${absolute} under ${segments[0]}[${JSON.stringify(segments[1])}]${tail}`;
 }
 
+const DISPLAY_CONTROL_RE_G = new RegExp(DISPLAY_CONTROL_SOURCE, "g");
+
+/** A parser's complaint as ONE printable line.
+ *
+ *  V8 quotes about ten bytes of the source into an "Unexpected token" message
+ *  (`Unexpected token '/', "/*<LF> * team"... is not valid JSON`), so a file
+ *  that opens with a short comment puts its own line break -- or any control
+ *  byte it holds -- into the message. Every surface interpolates this text
+ *  into a one-line row or refusal, so the controls are spelled as escapes
+ *  here, where the detail is built, rather than beside each print. The class
+ *  is the one the rest of the CLI treats as "a terminal may act on this"
+ *  (tty-reader.ts). */
 function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  const message = err instanceof Error ? err.message : String(err);
+  return message.replace(DISPLAY_CONTROL_RE_G, (c) => {
+    // JSON.stringify names the C0 controls (LF, TAB, ...) and leaves the rest
+    // of the class raw; those get the numeric form.
+    const named = JSON.stringify(c).slice(1, -1);
+    return named !== c ? named : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  });
 }
 
 /** One parse of `raw` by the CLIENT's own parser -- `JSON.parse` -- for the

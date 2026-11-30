@@ -29,6 +29,7 @@ import {
   healStaleBrokerEntries,
   type HealOptions as SweepOptions,
 } from "./heal-entries.js";
+import { createStreamWriter } from "./logger.js";
 
 export interface HealOptions {
   json?: boolean;
@@ -106,17 +107,21 @@ export async function runHeal(
   options: HealOptions = {},
   sweep: (opts: SweepOptions) => Promise<HealResult> = healStaleBrokerEntries,
 ): Promise<{ exitCode: number }> {
+  // Guarded writers, not the raw streams: `yaw-mcp heal | head -1` must end
+  // with this command's own exit code, not an unhandled EPIPE.
+  const out = createStreamWriter(process.stdout);
+  const err = createStreamWriter(process.stderr);
   let result: HealResult;
   try {
     result = await sweep({ dryRun: options.dryRun });
-  } catch (err) {
+  } catch (e) {
     // The sweep already catches per-file problems; reaching here means
     // something unexpected went wrong for the whole run. Say so rather than
     // letting it escape as a bare non-zero exit: the app maps ANY non-zero to
     // "skipped (exit N)" -- the same line an older broker that does not know
     // this verb produces -- so an unreported throw would read as a benign
     // no-op forever.
-    process.stderr.write(`yaw-mcp heal: ${err instanceof Error ? err.message : String(err)}\n`);
+    err(`yaw-mcp heal: ${e instanceof Error ? e.message : String(e)}\n`);
     return { exitCode: 1 };
   }
   const { healed, unhealable, failed } = result;
@@ -128,12 +133,12 @@ export async function runHeal(
   const readOnly = result.skipped === "read-only";
   if (readOnly) {
     if (options.json === true) {
-      process.stdout.write(
+      out(
         `${JSON.stringify({ healed, unhealable, failed, count: 0, dryRun: options.dryRun === true, readOnly: true }, null, 2)}\n`,
       );
     }
     if (options.quiet !== true) {
-      process.stderr.write(
+      err(
         "yaw-mcp heal: not checked -- YAW_MCP_READONLY_DIAGNOSTICS is set, so no config was read or written; unset it to sweep.\n",
       );
     }
@@ -148,7 +153,7 @@ export async function runHeal(
   const exitCode = failed.length > 0 ? 1 : 0;
   const reportFailures = (afterTranscript: boolean): void => {
     if (failed.length === 0) return;
-    process.stderr.write(`${afterTranscript ? "\n" : ""}${describeFailures(failed, options.dryRun === true)}`);
+    err(`${afterTranscript ? "\n" : ""}${describeFailures(failed, options.dryRun === true)}`);
   };
 
   if (options.json === true) {
@@ -167,7 +172,7 @@ export async function runHeal(
     // checked". `readOnly`, `failed` and `project` are the newest fields; the
     // others keep their meaning, so a reader that knows only those reads what
     // it always did.
-    process.stdout.write(
+    out(
       `${JSON.stringify({ healed, unhealable, failed, count: healed.length, dryRun: options.dryRun === true, readOnly: false }, null, 2)}\n`,
     );
     reportFailures(false);
@@ -184,12 +189,12 @@ export async function runHeal(
       // contradict it. (A config it could not check at all is listed below
       // too, and does not suppress this line.)
       if (failed.length === 0) {
-        process.stdout.write("No stale yaw-mcp entries found.\n");
+        out("No stale yaw-mcp entries found.\n");
         printed = true;
       }
     } else {
       const verb = options.dryRun === true ? "Would re-point" : "Re-pointed";
-      process.stdout.write(
+      out(
         `${verb} ${healed.length} stale ${healed.length === 1 ? "entry" : "entries"}:\n${healed.map(describe).join("\n")}\n` +
           (options.dryRun === true ? "" : "\nRestart the affected client(s) to pick this up.\n"),
       );
@@ -200,7 +205,7 @@ export async function runHeal(
     // user sitting on a dead entry in one of them would otherwise be told
     // everything was fine. `doctor` explains each shape and its by-hand fix.
     if (unhealable.length > 0) {
-      process.stdout.write(
+      out(
         `${printed ? "\n" : ""}${unhealable.length} config${unhealable.length === 1 ? "" : "s"} could not be checked:\n` +
           `${unhealable.map((u) => `  ${u.clientId} (${u.scope}): ${where(u)} -- ${u.reason}`).join("\n")}\n` +
           "Run `yaw-mcp doctor` for what each one needs.\n",

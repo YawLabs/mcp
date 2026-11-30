@@ -148,7 +148,7 @@ const REDACTED = "<redacted>";
 // these to "only when the value looks random": that is attempt 2 again.
 const SECRET_KEY_NAMES =
   "api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|" +
-  "private[-_]?key|secret|password|passwd|pwd|token|authorization|auth|credential|signature|sig";
+  "private[-_]?key|secret|password|passwd|pwd|pass[-_]?phrase|token|authorization|auth|credential|signature|sig";
 
 // REDACT WHOLE, DO NOT CLASSIFY. Three attempts tried to tell a diagnostic
 // value from a credential and each was wrong in a different direction:

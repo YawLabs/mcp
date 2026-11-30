@@ -325,6 +325,9 @@ describe("loadYawMcpConfig — bad files are reported as policy errors", () => {
     const token = "zq9Xv7Kp2Lm4Rt8Wn3Yb6Hc1Jd5Fg0";
     writeConfigRaw(synthCwd, LOCAL_CONFIG_FILENAME, `{\n  "servers": [${token}]\n}\n`);
     const written: string[] = [];
+    // Pinned: logger.ts resolves LOG_LEVEL from process.env per call, so an
+    // ambient LOG_LEVEL=error would drop the warn line this test reads.
+    vi.stubEnv("LOG_LEVEL", "warn");
     const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
       written.push(String(chunk));
       return true;
@@ -333,6 +336,7 @@ describe("loadYawMcpConfig — bad files are reported as policy errors", () => {
       await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
     } finally {
       spy.mockRestore();
+      vi.unstubAllEnvs();
     }
     const stderr = written.join("");
     expect(stderr).toContain("at line 2, column 15");
@@ -461,6 +465,31 @@ describe("loadYawMcpConfig — non-string servers/blocked entries (fix F1)", () 
     expect(readFileSync(p, "utf8")).not.toContain('"servers"');
   });
 
+  it("the heal is announced in warnings, once, with the way to keep a deliberate empty list", async () => {
+    // The heal turns "allow nothing" into "allow everything" on disk, and a
+    // hand-written bare { servers: [] } has the same shape as the scaffold.
+    // An info log alone never reaches doctor or mcp_connect_health, so the
+    // person who meant the lockdown would not be told it was removed.
+    const p = writeConfigRaw(synthHome, CONFIG_FILENAME, JSON.stringify({ servers: [] }));
+    const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
+    const healWarnings = r.warnings.filter((x) => x.includes("removed an empty 'servers' list"));
+    expect(healWarnings).toHaveLength(1);
+    expect(healWarnings[0]).toContain(p);
+    expect(healWarnings[0]).toContain('"blocked": []');
+    // One-time: the key is gone, so the next load has nothing to announce.
+    const again = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
+    expect(again.warnings.some((x) => x.includes("removed an empty 'servers' list"))).toBe(false);
+  });
+
+  it("the spelling the heal warning recommends really does survive the heal", async () => {
+    const p = writeConfigRaw(synthHome, CONFIG_FILENAME, JSON.stringify({ servers: [], blocked: [] }));
+    const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
+    expect(r.servers).toEqual([]);
+    expect(isAllowed(r, "github")).toBe(false);
+    expect(readFileSync(p, "utf8")).toContain('"servers"');
+    expect(r.warnings.some((x) => x.includes("removed an empty 'servers' list"))).toBe(false);
+  });
+
   it("a hand-authored empty allow-list (any other key present) is preserved and still allows nothing", async () => {
     // The fail-closed semantics are untouched for a file a person wrote:
     // any key beyond the scaffold's own (`$schema`, `blocked`, `blockedTools`,
@@ -495,6 +524,7 @@ describe("loadYawMcpConfig — non-string servers/blocked entries (fix F1)", () 
     const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {}, readOnly: true });
     expect(r.servers).toEqual([]);
     expect(r.warnings.some((x) => x.includes("'token'"))).toBe(true);
+    expect(r.warnings.some((x) => x.includes("removed an empty 'servers' list"))).toBe(false);
     expect(readFileSync(p, "utf8")).toContain('"servers"');
   });
 });

@@ -261,11 +261,17 @@ async function runEntry(
       // "is there a newer version" check against the registry). It sits in
       // this object rather than in childEnv because the scrub above would
       // delete it; spreading `env` last still lets a case override it.
+      //
+      // LOG_LEVEL is pinned because the scrub above only reaches YAW_MCP_*
+      // names and logger.ts also honours the unprefixed one: an inherited
+      // LOG_LEVEL=warn or =error drops the info-level "yaw-mcp startup" line
+      // the boot case asserts on.
       env: {
         ...childEnv,
         HOME: workDir,
         USERPROFILE: workDir,
         YAW_MCP_AUTO_UPGRADE: "0",
+        LOG_LEVEL: "info",
         ...env,
       },
       stdio: ["ignore", "pipe", "pipe"],

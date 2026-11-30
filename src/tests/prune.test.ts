@@ -126,6 +126,23 @@ describe("pruneContent", () => {
     expect(r.bytesPruned).toBeLessThan(r.bytesRaw);
   });
 
+  it("strips a trailing run in linear time when the line also has a long INTERIOR run", () => {
+    // The old `/[ \t]+(?=\r?$)/` retried from every character of the interior
+    // run: quadratic, ~6 s at 20k spaces, so this size never finished. The
+    // interior run is content and stays; only the trailing run goes (it is
+    // also what gets the block past the savings gate). Bound is generous --
+    // the scan itself is well under a millisecond. The text is compared with
+    // === because a failing toBe would diff two 200k-char strings.
+    const interior = `a${" ".repeat(200_000)}x`;
+    for (const eol of ["\n", "\r\n"]) {
+      const raw = `${interior}${" \t".repeat(5_000)}${eol}${interior}${" ".repeat(10_000)}`;
+      const started = performance.now();
+      const r = pruneContent([{ type: "text", text: raw }]);
+      expect(performance.now() - started).toBeLessThan(2_000);
+      expect(r.content[0].text === `${interior}${eol}${interior}`).toBe(true);
+    }
+  });
+
   it("keeps LF-only collapse output LF (no CRLF introduced)", () => {
     const raw = "a   \n\n\n\n\nb                    ";
     const r = pruneContent([{ type: "text", text: raw }]);

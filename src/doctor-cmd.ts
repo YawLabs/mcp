@@ -441,7 +441,8 @@ export interface DoctorJsonSnapshot {
     dispatched: number;
     succeeded: number;
     successRate: number;
-    lastUsedAt: string;
+    /** Null when the persisted stamp is outside the range a Date can hold. */
+    lastUsedAt: string | null;
   }>;
   clients: ClientProbeResult[];
   shellShadows: ShadowHit[];
@@ -1577,6 +1578,15 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
   return { exitCode, lines, snapshot: { version: VERSION, config, clients } };
 }
 
+/** ISO string for a persisted epoch-ms stamp, or null when it is outside the
+ *  range a Date can hold (toISOString throws RangeError there). state.json is
+ *  hand-editable and its loader bounds neither stamp from above, so one
+ *  nanosecond-scale value would otherwise reject the whole --json run. */
+function isoOrNull(ms: number): string | null {
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 // JSON counterpart to runDoctor. Same collectors as the text path (so the
 // two surfaces cannot drift on a fact), but NOT the same order of
 // collection: the text path interleaves its reads with printing, and this
@@ -1715,7 +1725,7 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
       status: statePeek.kind,
       detail: null,
       path: stateFilePath,
-      savedAt: fresh ? null : new Date(persisted.savedAt).toISOString(),
+      savedAt: fresh ? null : isoOrNull(persisted.savedAt),
       learningEntries: fresh ? 0 : Object.keys(persisted.learning).length,
       packHistoryEntries: fresh ? 0 : persisted.packHistory.length,
       toolCacheEntries: fresh ? 0 : Object.keys(persisted.toolCache).length,
@@ -1738,7 +1748,7 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
           // a clean diagnostic; successRate stays computed from the raw value.
           succeeded: Math.round(usage.succeeded * 1000) / 1000,
           successRate: usage.succeeded / usage.dispatched,
-          lastUsedAt: new Date(usage.lastUsedAt).toISOString(),
+          lastUsedAt: isoOrNull(usage.lastUsedAt),
         });
       }
     }

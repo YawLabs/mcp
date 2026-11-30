@@ -30,15 +30,21 @@ import { describe, expect, it } from "vitest";
 
 const SRC_DIR = fileURLToPath(new URL("..", import.meta.url));
 
-/** The two shapes that were swept, spelled without the `opts.out ??` prefix so
- *  the scan also catches them assigned any other way. A writer built straight
- *  onto the process stream is the defect regardless of what it is named. */
-const RAW_WRITER_PATTERNS = [
-  "process.stdout.write(s)",
-  "process.stderr.write(s)",
-  "process.stdout.write(`${s}",
-  "process.stderr.write(`${s}",
-];
+/** ANY call that writes straight to a process stream, whatever is passed to
+ *  it. The scan used to match four literals whose argument was spelled `s`,
+ *  so a direct `process.stdout.write(\`...\`)` call (heal-cmd.ts had eight)
+ *  and a default writer whose parameter had another name (catalog.ts's
+ *  `(line: string) => process.stderr.write(...)`) both passed it. */
+const RAW_WRITE = /process\.(?:stdout|stderr)\.write\(/g;
+
+/** Every raw write in one source file, as `file:line: text`. */
+function rawWrites(file: string): string[] {
+  const src = readFileSync(join(SRC_DIR, file), "utf8");
+  return [...src.matchAll(RAW_WRITE)].map((m) => {
+    const line = src.slice(0, m.index).split("\n").length;
+    return `${file}:${line}: ${src.split("\n")[line - 1].trim()}`;
+  });
+}
 
 /** Files exempt, each for a stated reason rather than by convenience.
  *
@@ -58,10 +64,7 @@ describe("CLI output survives a consumer that stops reading", () => {
 
     for (const file of readdirSync(SRC_DIR)) {
       if (!file.endsWith(".ts") || EXEMPT.has(file)) continue;
-      const src = readFileSync(join(SRC_DIR, file), "utf8");
-      for (const pattern of RAW_WRITER_PATTERNS) {
-        if (src.includes(pattern)) offenders.push(`${file}: ${pattern}`);
-      }
+      offenders.push(...rawWrites(file));
     }
 
     expect(
@@ -96,5 +99,13 @@ describe("CLI output survives a consumer that stops reading", () => {
     // A floor, so a refactor that removes the defaults wholesale cannot leave
     // this test passing vacuously over an empty list.
     expect(withDefaults.length).toBeGreaterThan(10);
+  });
+
+  it("the scan pattern still matches the shapes it exists to catch", () => {
+    // The scan above passes over an empty match list, so a pattern that
+    // stopped matching would pass it too. The exempt files are known to hold
+    // raw writes; finding them proves the regex and the directory walk work.
+    expect(rawWrites("logger.ts").length).toBeGreaterThan(0);
+    expect(rawWrites("index.ts").length).toBeGreaterThan(0);
   });
 });

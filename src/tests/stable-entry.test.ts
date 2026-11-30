@@ -26,6 +26,36 @@ function fakeDeps(over: Record<string, unknown> = {}): StableSpellingDeps {
   };
 }
 
+/** A case whose paths are backslash-spelled. stable-entry.ts takes `dirname`,
+ *  `isAbsolute` and `resolve` from the HOST's node:path, and under POSIX rules
+ *  a backslash is not a separator: `dirname("C:\\app\\1.0.0\\x")` is ".", so
+ *  the alias walk has no ancestors and a drive-letter argv[1] is resolved
+ *  against the cwd. There the cases expecting a rewrite fail and the ones
+ *  expecting a no-op pass without reaching any gate -- so they run only where
+ *  they can fail, and "the same tree, spelled with forward slashes" below
+ *  covers each of them on every host. */
+const winIt = it.runIf(process.platform === "win32");
+
+/** fakeDeps' tree with forward slashes: /app/1.0.0 is the real dir and
+ *  /app/current links to it. An absolute path under either host's rules. */
+const P_VER = "/app/1.0.0";
+const P_CUR = "/app/current";
+const P_ENTRY = `${P_VER}/node_modules/@y/m/dist/index.js`;
+const P_ALIASED = `${P_CUR}/node_modules/@y/m/dist/index.js`;
+function posixDeps(over: Partial<StableSpellingDeps> = {}): StableSpellingDeps {
+  return {
+    argv1: undefined,
+    realpath: (p: string): string => {
+      const r = p.startsWith(P_CUR) ? P_VER + p.slice(P_CUR.length) : p;
+      if (r.startsWith(P_VER) || r === "/app" || r === "/") return r;
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    },
+    readdir: (p: string): string[] => (p === "/app" ? ["1.0.0", "current"] : []),
+    isSymlink: (p: string): boolean => p === P_CUR,
+    ...over,
+  };
+}
+
 describe("isEphemeralMountPath", () => {
   it("flags a macOS App Translocation path", () => {
     expect(isEphemeralMountPath("/private/var/folders/x/AppTranslocation/ABC-123/d/Yaw.app/Contents/Resources")).toBe(
@@ -43,7 +73,7 @@ describe("isEphemeralMountPath", () => {
 });
 
 describe("stableSpellingOf", () => {
-  it("prefers the argv[1] spelling when it names the same file", () => {
+  winIt("prefers the argv[1] spelling when it names the same file", () => {
     // The bundled-app case: the launcher used the junction, so argv[1] already
     // carries the durable spelling while import.meta.url was realpathed.
     const deps = fakeDeps({ argv1: "C:\\app\\current\\node_modules\\@y\\m\\dist\\index.js" });
@@ -52,7 +82,7 @@ describe("stableSpellingOf", () => {
     );
   });
 
-  it("ignores argv[1] when it names a DIFFERENT file", () => {
+  winIt("ignores argv[1] when it names a DIFFERENT file", () => {
     const deps = fakeDeps({
       argv1: `C:${String.fromCharCode(92)}somewhere${String.fromCharCode(92)}else.js`,
     });
@@ -123,21 +153,58 @@ describe("stableSpellingOf", () => {
     });
   });
 
-  it("finds a sibling link pointing at an ancestor when argv[1] is useless", () => {
+  describe("an argv[1] that is npm's bin symlink to the entry", () => {
+    // A POSIX global install runs as `<prefix>/bin/yaw-mcp`, a symlink to
+    // dist/index.js. Same file and a durable directory, so identity and the
+    // session-directory refusal both pass it -- but a stored entry is
+    // recognised by its node_modules/<pkg>/dist/index.js shape, and the shim
+    // would never be healed or re-adopted.
+    const ENTRY = "/usr/local/lib/node_modules/@yawlabs/mcp/dist/index.js";
+    const BIN = "/usr/local/bin/yaw-mcp";
+
+    it("keeps the entry rather than persisting the shim", () => {
+      const deps: StableSpellingDeps = {
+        argv1: BIN,
+        realpath: (p: string): string => (p === BIN ? ENTRY : p),
+        readdir: () => [],
+        isSymlink: () => false,
+      };
+      expect(stableSpellingOf(ENTRY, deps)).toBe(ENTRY);
+    });
+
+    it("still lets the alias walk improve the entry", () => {
+      const VER = "/opt/node/v22.1.0";
+      const CUR = "/opt/node/default";
+      const entry = `${VER}/lib/node_modules/@yawlabs/mcp/dist/index.js`;
+      const bin = `${CUR}/bin/yaw-mcp`;
+      const deps: StableSpellingDeps = {
+        argv1: bin,
+        realpath: (p: string): string => {
+          if (p === bin) return entry;
+          return p.startsWith(CUR) ? VER + p.slice(CUR.length) : p;
+        },
+        readdir: (p: string): string[] => (p === "/opt/node" ? ["v22.1.0", "default"] : []),
+        isSymlink: (p: string): boolean => p === CUR,
+      };
+      expect(stableSpellingOf(entry, deps)).toBe(`${CUR}/lib/node_modules/@yawlabs/mcp/dist/index.js`);
+    });
+  });
+
+  winIt("finds a sibling link pointing at an ancestor when argv[1] is useless", () => {
     const deps = fakeDeps({ argv1: undefined });
     expect(stableSpellingOf("C:\\app\\1.0.0\\node_modules\\@y\\m\\dist\\index.js", deps)).toBe(
       "C:\\app\\current\\node_modules\\@y\\m\\dist\\index.js",
     );
   });
 
-  it("is a no-op when no link resolves to any ancestor", () => {
+  winIt("is a no-op when no link resolves to any ancestor", () => {
     const deps = fakeDeps({ readdir: () => [], isSymlink: () => false, argv1: undefined });
     expect(stableSpellingOf("C:\\app\\1.0.0\\node_modules\\@y\\m\\dist\\index.js", deps)).toBe(
       "C:\\app\\1.0.0\\node_modules\\@y\\m\\dist\\index.js",
     );
   });
 
-  it("never returns a path naming a different file", () => {
+  winIt("never returns a path naming a different file", () => {
     // A sibling link exists but the rewritten path resolves elsewhere: the
     // realpath-identity gate must reject it rather than redirect the entry.
     const deps = fakeDeps({
@@ -149,7 +216,7 @@ describe("stableSpellingOf", () => {
     );
   });
 
-  it("is a no-op when the entry itself cannot be realpathed", () => {
+  winIt("is a no-op when the entry itself cannot be realpathed", () => {
     const deps = fakeDeps({
       realpath: () => {
         throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
@@ -160,7 +227,7 @@ describe("stableSpellingOf", () => {
     );
   });
 
-  it("survives a readdir that throws", () => {
+  winIt("survives a readdir that throws", () => {
     const deps = fakeDeps({
       argv1: undefined,
       readdir: () => {
@@ -174,7 +241,7 @@ describe("stableSpellingOf", () => {
 });
 
 describe("stableSpellingOf -- regressions found on a real filesystem", () => {
-  it("never aliases a non-version ancestor, even when realpath says it is the same file", () => {
+  winIt("never aliases a non-version ancestor, even when realpath says it is the same file", () => {
     // Windows ships a hidden legacy junction: C:\Documents and Settings -> C:\Users.
     // It resolves to the same file, so realpath identity ACCEPTS it -- but its
     // ACL denies traversal to most processes, so persisting it hands the
@@ -201,7 +268,7 @@ describe("stableSpellingOf -- regressions found on a real filesystem", () => {
     expect(stableSpellingOf(entry, deps)).toBe(entry);
   });
 
-  it("walks deepest-first so the nearest version alias wins", () => {
+  winIt("walks deepest-first so the nearest version alias wins", () => {
     const deps = fakeDeps({ argv1: undefined });
     const got = stableSpellingOf("C:\\app\\1.0.0\\node_modules\\@y\\m\\dist\\index.js", deps);
     expect(got).toContain("current");
@@ -237,7 +304,7 @@ describe("stableSpellingOf -- version directory at a filesystem root", () => {
     isSymlink: (p: string): boolean => p === "C:\\current",
   };
 
-  it("aliases it to the sibling link rather than skipping it", () => {
+  winIt("aliases it to the sibling link rather than skipping it", () => {
     expect(stableSpellingOf("C:\\1.0.0\\dist\\index.js", deps)).toBe("C:\\current\\dist\\index.js");
   });
 
@@ -249,6 +316,101 @@ describe("stableSpellingOf -- version directory at a filesystem root", () => {
       isSymlink: (p: string): boolean => p === "/current",
     };
     expect(stableSpellingOf("/1.0.0/dist/index.js", posix)).toBe("/current/dist/index.js");
+  });
+});
+
+describe("stableSpellingOf -- the same tree, spelled with forward slashes", () => {
+  // The twins of every `winIt` case above (the root one already has its own,
+  // "does the same on a POSIX root"), on paths both hosts' path rules read
+  // the same way.
+  it("prefers the argv[1] spelling when it names the same file", () => {
+    expect(stableSpellingOf(P_ENTRY, posixDeps({ argv1: P_ALIASED }))).toBe(P_ALIASED);
+  });
+
+  it("ignores argv[1] when it names a DIFFERENT file", () => {
+    // Same file NAME and a path that exists, so the realpath comparison is the
+    // only thing standing between this argv[1] and the result.
+    const other = "/somewhere/node_modules/@y/m/dist/index.js";
+    const base = posixDeps();
+    const deps = posixDeps({
+      argv1: other,
+      realpath: (p: string): string => (p === other ? other : (base.realpath as (q: string) => string)(p)),
+    });
+    // Falls through to the alias walk, which still finds the link.
+    expect(stableSpellingOf(P_ENTRY, deps)).toBe(P_ALIASED);
+  });
+
+  it("finds a sibling link pointing at an ancestor when argv[1] is useless", () => {
+    expect(stableSpellingOf(P_ENTRY, posixDeps())).toBe(P_ALIASED);
+  });
+
+  it("is a no-op when no link resolves to any ancestor", () => {
+    expect(stableSpellingOf(P_ENTRY, posixDeps({ readdir: () => [], isSymlink: () => false }))).toBe(P_ENTRY);
+  });
+
+  it("never returns a path naming a different file", () => {
+    // The sibling link DOES resolve to the version directory, but the path
+    // rewritten through it resolves elsewhere: only the identity check on the
+    // candidate keeps the entry from being redirected.
+    const deps = posixDeps({
+      realpath: (p: string): string => {
+        if (p === P_CUR) return P_VER;
+        return p.startsWith(`${P_CUR}/`) ? "/totally/other.js" : p;
+      },
+    });
+    expect(stableSpellingOf(P_ENTRY, deps)).toBe(P_ENTRY);
+  });
+
+  it("is a no-op when the entry itself cannot be realpathed", () => {
+    const deps = posixDeps({
+      realpath: () => {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+    });
+    expect(stableSpellingOf(P_ENTRY, deps)).toBe(P_ENTRY);
+  });
+
+  it("survives a readdir that throws", () => {
+    const deps = posixDeps({
+      readdir: () => {
+        throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      },
+    });
+    expect(stableSpellingOf(P_ENTRY, deps)).toBe(P_ENTRY);
+  });
+
+  it("never aliases a non-version ancestor, even when realpath says it is the same file", () => {
+    // The legacy-junction case above with nothing Windows about it: /home has
+    // a sibling link that resolves to it, and "home" is not a version.
+    const entry = "/home/me/app/dist/index.js";
+    const deps: StableSpellingDeps = {
+      argv1: undefined,
+      realpath: (p: string): string => (p.startsWith("/legacy") ? `/home${p.slice("/legacy".length)}` : p),
+      readdir: (p: string): string[] => (p === "/" ? ["home", "legacy"] : []),
+      isSymlink: (p: string): boolean => p === "/legacy",
+    };
+    expect(stableSpellingOf(entry, deps)).toBe(entry);
+  });
+
+  it("walks deepest-first so the nearest version alias wins", () => {
+    // Two version directories on the way down, each with a sibling link.
+    const entry = "/opt/2.0.0/app/1.0.0/dist/index.js";
+    const links: Record<string, string> = {
+      "/opt/latest": "/opt/2.0.0",
+      "/opt/2.0.0/app/current": "/opt/2.0.0/app/1.0.0",
+    };
+    const deps: StableSpellingDeps = {
+      argv1: undefined,
+      realpath: (p: string): string => {
+        let r = p;
+        for (const [link, to] of Object.entries(links)) if (r.startsWith(link)) r = to + r.slice(link.length);
+        return r;
+      },
+      readdir: (p: string): string[] =>
+        p === "/opt" ? ["2.0.0", "latest"] : p === "/opt/2.0.0/app" ? ["1.0.0", "current"] : [],
+      isSymlink: (p: string): boolean => p in links,
+    };
+    expect(stableSpellingOf(entry, deps)).toBe("/opt/2.0.0/app/current/dist/index.js");
   });
 });
 

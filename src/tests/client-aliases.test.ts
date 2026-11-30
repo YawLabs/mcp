@@ -7,9 +7,13 @@
 // than a property of one of them -- a claim that only the alias resolves
 // "correctly" would pass just as well if the canonical spelling had moved.
 //
-// Hermetic: no file is read or written, every path is resolved from an
-// explicit `home` / `projectDir`, and the two end-to-end installs use
-// `mkdtempSync` directories torn down in `afterEach`. Absolute-path
+// Hermetic: outside the end-to-end block no file is read or written and every
+// path is resolved from an explicit `home` / `projectDir`. The end-to-end
+// runs use `mkdtempSync` directories torn down in `afterEach`, and every
+// one of them passes `cwd` plus, for install, the `oamProbe` and
+// `bundlesSummary` seams -- without those runInstall spawns the host's own
+// `oam --version` and walks up from the real process.cwd() looking for a
+// `.yaw-mcp/`, so the bytes written would depend on the machine. Absolute-path
 // expectations are built with `join` from node:path, never a POSIX literal,
 // because `join` is what the code under test uses and a literal would agree
 // only on the platforms that are not this one.
@@ -29,8 +33,16 @@ import {
 import { effectiveConfigFormat } from "../client-config.js";
 import { renderScript } from "../completion-cmd.js";
 import { parseImportArgs } from "../import-cmd.js";
-import { INSTALL_USAGE, parseInstallArgs, parseUninstallArgs, runInstall, runUninstall } from "../install-cmd.js";
+import {
+  type BundlesSummary,
+  INSTALL_USAGE,
+  parseInstallArgs,
+  parseUninstallArgs,
+  runInstall,
+  runUninstall,
+} from "../install-cmd.js";
 import { INSTALL_TARGETS, type InstallOS, resolveInstallPath } from "../install-targets.js";
+import type { OamProbe } from "../oam-spawn.js";
 import { parseTryArgs } from "../try-cmd.js";
 
 /** The ONE literal list of alias ids in the suite. `clientChoices`, the
@@ -312,6 +324,28 @@ function captureIo() {
   };
 }
 
+/** The machine facts runInstall would otherwise read off the host: an oam
+ *  that is not there (so the launch entry is the npx one on every box, and no
+ *  `oam --version` is spawned) and an empty bundles.json (so nothing walks up
+ *  from the real process.cwd()). Same stubs as client-config-remedy.test.ts
+ *  and install-cmd.test.ts. Each run also passes its own project dir as `cwd`;
+ *  runUninstall takes `cwd` alone, having neither read to seam. */
+const OAM_ABSENT = async (): Promise<OamProbe> => ({
+  bin: null,
+  binPath: null,
+  version: null,
+  belowMin: false,
+  failure: null,
+  failureDetail: null,
+});
+const BUNDLES_EMPTY = (): BundlesSummary => ({
+  state: "empty",
+  count: 0,
+  path: "/synth/.yaw-mcp/bundles.json",
+  warnings: [],
+});
+const HOST_SEAMS = { oamProbe: OAM_ABSENT, bundlesSummary: BUNDLES_EMPTY };
+
 /** Replace EVERY occurrence of the twin project dir with a placeholder, so the
  *  two runs' output can be compared verbatim. split/join rather than
  *  `String.replace`, which takes only the first match with a string pattern --
@@ -345,8 +379,9 @@ describe("installing through either spelling writes the same bytes", () => {
 
     const a = captureIo();
     const c = captureIo();
-    const ra = await runInstall({ ...parsedAlias.options, home: synthHome, os: "macos", io: a.io });
-    const rc = await runInstall({ ...parsedClient.options, home: synthHome, os: "macos", io: c.io });
+    const at = { home: synthHome, os: "macos" as const, ...HOST_SEAMS };
+    const ra = await runInstall({ ...parsedAlias.options, ...at, cwd: projAlias, io: a.io });
+    const rc = await runInstall({ ...parsedClient.options, ...at, cwd: projClient, io: c.io });
 
     expect(ra.exitCode).toBe(0);
     expect(rc.exitCode).toBe(ra.exitCode);
@@ -399,7 +434,7 @@ describe("installing through either spelling writes the same bytes", () => {
       const p = parseInstallArgs(install(dir));
       expect(p.ok).toBe(true);
       if (!p.ok) return;
-      await runInstall({ ...p.options, home: synthHome, os: "macos", io: captureIo().io });
+      await runInstall({ ...p.options, home: synthHome, os: "macos", cwd: dir, ...HOST_SEAMS, io: captureIo().io });
     }
 
     const ua = parseUninstallArgs(["mcp", "-y", "--project-dir", projAlias]);
@@ -409,8 +444,8 @@ describe("installing through either spelling writes the same bytes", () => {
 
     const a = captureIo();
     const c = captureIo();
-    const ra = await runUninstall({ ...ua.options, home: synthHome, os: "macos", io: a.io });
-    const rc = await runUninstall({ ...uc.options, home: synthHome, os: "macos", io: c.io });
+    const ra = await runUninstall({ ...ua.options, home: synthHome, os: "macos", cwd: projAlias, io: a.io });
+    const rc = await runUninstall({ ...uc.options, home: synthHome, os: "macos", cwd: projClient, io: c.io });
 
     expect(ra.exitCode).toBe(0);
     expect(rc.exitCode).toBe(ra.exitCode);
@@ -431,11 +466,10 @@ describe("installing through either spelling writes the same bytes", () => {
     // Done line for an entry that will never load.
     //
     // Whether install refuses is the claude-code project SCOPE's call, through
-    // `strictJson` on its InstallScopeSpec -- this test asserts only that both
-    // spellings get the SAME answer, which is the alias's whole contract. It
-    // stays honest whichever way that flag is set: today the scope declares no
-    // strictness and both spellings write, and the day the row sets the flag
-    // both spellings refuse. What it forbids is the two diverging.
+    // `strictJson` on its InstallScopeSpec, and that row declares
+    // `strictJson: true` -- so install refuses, and this test pins the
+    // refusal on the alias spelling and then that the canonical spelling gets
+    // the SAME answer, which is the alias's whole contract.
     const LF = String.fromCharCode(10);
     const SLASH = String.fromCharCode(47);
     const jsonc = ["{", `  ${SLASH}${SLASH} shared with my team`, '  "mcpServers": {}', "}", ""].join(LF);
@@ -450,11 +484,20 @@ describe("installing through either spelling writes the same bytes", () => {
 
     const a = captureIo();
     const c = captureIo();
-    const ra = await runInstall({ ...pa.options, home: synthHome, os: "macos", io: a.io });
-    const rc = await runInstall({ ...pc.options, home: synthHome, os: "macos", io: c.io });
+    const at = { home: synthHome, os: "macos" as const, ...HOST_SEAMS };
+    const ra = await runInstall({ ...pa.options, ...at, cwd: projAlias, io: a.io });
+    const rc = await runInstall({ ...pc.options, ...at, cwd: projClient, io: c.io });
 
-    expect(ra.exitCode).toBe(rc.exitCode);
-    expect(readOrNull(join(projAlias, ".mcp.json"))).toBe(readOrNull(join(projClient, ".mcp.json")));
+    // The refusal itself, on the alias spelling: exit 1, the user's file left
+    // byte-for-byte as they wrote it, and stderr saying why. Without these the
+    // equalities below hold just as well when both spellings WRITE.
+    expect(ra.exitCode).toBe(1);
+    expect(readOrNull(join(projAlias, ".mcp.json"))).toBe(jsonc);
+    expect(a.stderr()).toContain("refusing to write into it");
+    expect(readOrNull(join(projAlias, ".claude", "settings.json"))).toBeNull();
+
+    expect(rc.exitCode).toBe(ra.exitCode);
+    expect(readOrNull(join(projClient, ".mcp.json"))).toBe(readOrNull(join(projAlias, ".mcp.json")));
     expect(scrub(a.stdout(), projAlias)).toBe(scrub(c.stdout(), projClient));
     expect(scrub(a.stderr(), projAlias)).toBe(scrub(c.stderr(), projClient));
   });

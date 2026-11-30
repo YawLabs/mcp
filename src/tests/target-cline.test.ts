@@ -653,8 +653,7 @@ describe("the Cline-owned fields on our entry", () => {
     // in Cline's schema, annotated there as "preserved as-is"
     // (apps/vscode/src/services/mcp/schemas.ts:21-27). The row does not carry
     // them, so an entry of ours that has one reads as DRIFT and `--repair`
-    // drops it. Nothing consumes that today -- import-cmd has not adopted the
-    // core -- and it is recorded here so the next change to the row is a
+    // drops it. It is recorded here so the next change to the row is a
     // decision rather than a discovery.
     expect(row.entry?.carry?.({ remoteConfigured: true, oauth: { t: 1 }, metadata: { a: "b" } })).toEqual({});
   });
@@ -1046,17 +1045,29 @@ describe("the cline row as data", () => {
     expect(row.hooks?.importVariables).toBe("cline-env");
   });
 
-  it("imports a stored entry as its folded self, and carries no `disabled` mapping yet", () => {
-    // As committed the row has no `forImport` hook, so `importViewOf` falls
-    // back to the normalised entry: the nested transport form imports as a
-    // launchable server (which is the part that matters), and a
-    // `disabled: true` entry imports ACTIVE. Nothing consumes this today --
-    // import-cmd still carries its own walk -- and the mapping is owed before
-    // it does.
+  it("imports a stored entry as its folded self, and a switched-off one as disabled", () => {
+    // The nested transport form imports as a launchable server, and nothing
+    // about an entry that is not switched off says otherwise.
     const stored = JSON.parse(NESTED_WIN).mcpServers.mcp as Record<string, unknown>;
     const view = importViewOf(stored, row.entry);
     expect(view.entry.command).toBe("cmd");
     expect(view.disabled).toBeUndefined();
+
+    // `disabled: true` is Cline's spelling of a server the user switched off.
+    // runImport writes a view's `disabled` as `"isActive": false`, so without
+    // the row's `forImport` mapping `yaw-mcp import cline` would start a
+    // server its owner had stopped. The MUTATION this pins: delete `forImport`
+    // from the row and the next two go red.
+    expect(importViewOf({ command: "x", disabled: true }, row.entry).disabled).toBe(true);
+    // The flag sits beside the nested transport, not inside it, in that form.
+    expect(importViewOf({ transport: { command: "x" }, disabled: true }, row.entry)).toEqual({
+      entry: { command: "x", disabled: true },
+      disabled: true,
+    });
+    // Only the boolean counts, as for `carry`: a `disabled: "yes"` is the
+    // user's to fix, and `false` is a server that is on.
+    expect(importViewOf({ command: "x", disabled: "yes" }, row.entry).disabled).toBeUndefined();
+    expect(importViewOf({ command: "x", disabled: false }, row.entry).disabled).toBeUndefined();
   });
 
   it("keeps its notes ASCII, and says only what is verified", () => {

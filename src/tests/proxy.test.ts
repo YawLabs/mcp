@@ -457,8 +457,29 @@ describe("buildToolList — cross-namespace name collisions", () => {
   });
 
   it("builds its ownership table without logging the collision a second time", () => {
+    // collide() only has a TOOL collision, so on its own the prompt and
+    // resource builders would have nothing to stay quiet about. Add one of
+    // each: gh:review_pr / gh_review:pr flatten to one prompt name, and the
+    // resource uri is forced (see the gateway test above for why).
+    const connections = collide();
+    const ghReview = makeConnection("gh_review", [], ["z"], ["pr"]);
+    const gh = connections.get("gh");
+    if (!gh) throw new Error("collide() lost its gh connection");
+    ghReview.resources[0].namespacedUri = gh.resources[0].namespacedUri;
+    connections.set("gh_review", ghReview);
+
+    // Control: the route builders, asked directly, DO warn about all three --
+    // otherwise the silence below proves nothing about the `quiet` argument.
+    const loud = withCapturedStderr(() => {
+      buildToolRoutes(connections);
+      buildPromptRoutes(connections);
+      buildResourceRoutes(connections);
+    }).writes.join("");
+    expect(loud).toContain("Tool route collision");
+    expect(loud).toContain("Prompt route collision");
+    expect(loud).toContain("Resource route collision");
+
     const { writes } = withCapturedStderr(() => {
-      const connections = collide();
       buildToolList(connections);
       buildPromptList(connections);
       buildResourceList(connections);

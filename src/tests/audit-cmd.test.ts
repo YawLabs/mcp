@@ -257,6 +257,9 @@ describe("runAudit", () => {
       home,
       cwd: home,
       json: true,
+      // Pinned: on win32 the cmd.exe gate refuses a `"` in an arg before any
+      // output is produced, and this test is about the stdout shape.
+      platform: "linux",
       out: io.push,
       err: io.pushErr,
       runner: async () => ({ grade: "B", score: 80 }),
@@ -706,6 +709,9 @@ describe("runAudit preamble redaction", () => {
       namespace: "ctxlint",
       home,
       cwd: home,
+      // Pinned: the header arg carries a space, which the win32 cmd.exe gate
+      // refuses before the preamble this test reads is printed.
+      platform: "linux",
       out: io.push,
       err: io.pushErr,
       runner: async () => ({ grade: "A", score: 100 }),
@@ -743,6 +749,8 @@ describe("runAudit preamble redaction", () => {
       namespace: "ctxlint",
       home,
       cwd: home,
+      // Pinned for the same reason as the test above (a space, a `"`, an `&`).
+      platform: "linux",
       out: io.push,
       err: io.pushErr,
       runner: async (target) => {
@@ -891,11 +899,23 @@ describe("cmd.exe metacharacter gate", () => {
     it("passes ordinary spawn configs, percent signs included", () => {
       expect(findCmdMetacharToken("node", ["x.js", "--mcp-server"])).toBeUndefined();
       expect(findCmdMetacharToken("npx", ["-y", "@scope/pkg", "/tmp/dir"])).toBeUndefined();
-      expect(findCmdMetacharToken("node", ['--config={"port":1}'])).toBeUndefined();
+      expect(findCmdMetacharToken("node", ["--config={port:1}", "a,b;c=d"])).toBeUndefined();
       // `%` is deliberately NOT in the set: cmd expands %VAR% before any escape
       // processing (so refusing is the only lever and it is too blunt), and a
       // percent-encoded URL arg is the common, harmless case.
       expect(findCmdMetacharToken("node", ["https://example.com/%7Bid%7D"])).toBeUndefined();
+    });
+
+    it("finds a token the unquoted join would split or re-quote: whitespace or a double quote", () => {
+      // Not metacharacters, same outcome: the tokens are space-joined with no
+      // quoting, so a space inside one becomes an argument boundary and a `"`
+      // is consumed as quoting instead of arriving in the child's argv.
+      expect(findCmdMetacharToken("C:\\Program Files\\nodejs\\node.exe", ["x.js"])).toBe(
+        "C:\\Program Files\\nodejs\\node.exe",
+      );
+      expect(findCmdMetacharToken("node", ["C:\\Users\\Jane Doe\\srv.js"])).toBe("C:\\Users\\Jane Doe\\srv.js");
+      expect(findCmdMetacharToken("node", ["a\tb"])).toBe("a\tb");
+      expect(findCmdMetacharToken("node", ['--config={"port":1}'])).toBe('--config={"port":1}');
     });
   });
 
@@ -990,6 +1010,58 @@ describe("cmd.exe metacharacter gate", () => {
       expect(r.exitCode).toBe(2);
       expect(ran).toBe(false);
       expect(io.err.join("\n")).toContain("srv&calc");
+    });
+
+    it("refuses a whitespace- or quote-bearing token on win32, and says so rather than blaming a metacharacter", async () => {
+      // The suite's shell spawn would run `C:\Program` with `Files\...` as its
+      // first argument and cache the resulting F against a healthy server.
+      home = makeHome([
+        { namespace: "spaced", type: "local", command: "C:\\Program Files\\nodejs\\node.exe", args: ["x.js"] },
+        { namespace: "quoted", type: "local", command: "node", args: ["x.js", '--config={"port":1}'] },
+      ]);
+      for (const namespace of ["spaced", "quoted"]) {
+        const io = captureIO();
+        let ran = false;
+        const r = await runAudit({
+          namespace,
+          home,
+          cwd: home,
+          platform: "win32",
+          out: io.push,
+          err: io.pushErr,
+          runner: async () => {
+            ran = true;
+            return { grade: "A", score: 100 };
+          },
+        });
+        expect(r.exitCode).toBe(2);
+        expect(ran).toBe(false);
+        const err = io.err.join("\n");
+        expect(err).toContain("whitespace or a double quote");
+        expect(err).not.toContain("cmd.exe metacharacter");
+        expect(err).toContain(namespace === "spaced" ? "Program Files" : "port");
+        expect(await readGradesCache(home)).toEqual({});
+      }
+    });
+
+    it("does NOT refuse a whitespace-bearing token off win32", async () => {
+      home = makeHome([{ namespace: "ctxlint", type: "local", command: "node", args: ["/home/jane doe/srv.js"] }]);
+      const io = captureIO();
+      let seen: string[] | null = null;
+      const r = await runAudit({
+        namespace: "ctxlint",
+        home,
+        cwd: home,
+        platform: "linux",
+        out: io.push,
+        err: io.pushErr,
+        runner: async (target) => {
+          seen = target.args;
+          return { grade: "A", score: 100 };
+        },
+      });
+      expect(r.exitCode).toBe(0);
+      expect(seen).toEqual(["/home/jane doe/srv.js"]);
     });
 
     it("refuses BEFORE resolving vault refs, so a target it will not spawn never unlocks the vault", async () => {

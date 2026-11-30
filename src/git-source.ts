@@ -110,13 +110,8 @@ function isBareUsername(user: string): boolean {
 
 // `printable` (one line) and `asciiLines` (several) make repo-supplied text
 // safe for a terminal. They live in the leaf module ascii.ts, which imports
-// nothing, so a module this file itself imports could take them without a
-// cycle (none does yet: this file is the only importer). Re-exported here for
-// the callers that take them from this module.
-// The loader's path-segment splitter, re-exported so a caller comparing a
-// stored or manifest subdir with the tidy one a build records (see
-// `tidySubdir` in buildLocked) can take it from the module that tidies.
-export { asciiLines, printable, relativeSegments };
+// nothing. Re-exported here for the callers that take them from this module.
+export { asciiLines, printable };
 
 /** A ref a user may name after `#`: a branch, a tag or a (short) SHA. */
 export function gitRefProblem(ref: string): string | null {
@@ -355,7 +350,7 @@ export interface GitRunContext {
   env: NodeJS.ProcessEnv;
   interactive: boolean;
   /** HTTPS token from the vault, handed to git through GIT_ASKPASS only. */
-  token?: { value: string; username: string; askpass: string };
+  token?: { value: string; username: string; host: string; askpass: string };
 }
 
 interface GitRunResult {
@@ -376,6 +371,7 @@ function gitOverlay(ctx: GitRunContext): Record<string, string> {
     out.GIT_ASKPASS = ctx.token.askpass;
     out.YAW_MCP_GIT_TOKEN = ctx.token.value;
     out.YAW_MCP_GIT_USERNAME = ctx.token.username;
+    out.YAW_MCP_GIT_HOST = ctx.token.host;
   }
   return out;
 }
@@ -1213,6 +1209,13 @@ export function tokenUsername(spec: GitSpec): string {
 
 /** Write the GIT_ASKPASS helper: it prints the username or the token from the
  *  env vars set only on that git child, so the token never touches a file.
+ *  It answers only a prompt for the repo's own host over https
+ *  (YAW_MCP_GIT_HOST, GitSpec.host: lowercased, no port) and prints nothing
+ *  for any other: the helper is on every git child of the run, the checkout
+ *  before the consent included, and a prompt there can be for a host the repo
+ *  chose. git's prompt is `Password for 'https://[user@]host[:port][/path]': `;
+ *  the host is cut out of it and compared whole. That also withholds the
+ *  token from a host an `insteadOf` rewrite or a redirect sends git to.
  *  One sh script everywhere: Git for Windows runs a `#!/bin/sh` file through
  *  its own sh, where a .cmd helper went through cmd.exe, which splits an
  *  unquoted home path at & ( ) % or ^. Exported for tests only; prepareGit
@@ -1223,6 +1226,16 @@ export function writeAskpassHelper(home: string): string {
   const file = join(root, "askpass.sh");
   const body = [
     "#!/bin/sh",
+    "prompt=$(printf '%s' \"$1\" | tr 'A-Z' 'a-z')",
+    'rest=${prompt#*"\'https://"}',
+    '[ "$rest" != "$prompt" ] || exit 0',
+    "host=${rest%%[/\\']*}",
+    "host=${host##*@}",
+    'case "$host" in',
+    '  \\[*) host="${host%%]*}]" ;;',
+    "  *) host=${host%%:*} ;;",
+    "esac",
+    '[ -n "$host" ] && [ "$host" = "$YAW_MCP_GIT_HOST" ] || exit 0',
     'case "$1" in',
     "  Username*) printf '%s\\n' \"$YAW_MCP_GIT_USERNAME\" ;;",
     "  *) printf '%s\\n' \"$YAW_MCP_GIT_TOKEN\" ;;",
@@ -1547,7 +1560,7 @@ export async function prepareGit(
     return { ok: false, exitCode: 1, message: (e as Error).message };
   }
   secrets[tokenSecret] = value;
-  run.token = { value, username: tokenUsername(spec), askpass: writeAskpassHelper(ctx.home) };
+  run.token = { value, username: tokenUsername(spec), host: spec.host, askpass: writeAskpassHelper(ctx.home) };
   return { ok: true, run, secrets };
 }
 

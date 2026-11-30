@@ -16,8 +16,9 @@
 //     because the user asked for it: `command:java` means every java launch.
 //
 // A runner flag with no table entry is ambiguous: the next token is either its
-// value or the package. Both readings are kept, the value reading as `weak`, so
-// an unknown flag cannot hide a package from a deny.
+// value or the package. Both readings are kept, each only as `weak`, so an
+// unknown flag can neither hide a package from a deny nor pass a package's
+// argument off as the package. The launch is then only definitely itself.
 //
 // This is a guard against re-registration, not a proof of what a server does.
 // A wrapper script, a renamed copy of a binary, a fork published under another
@@ -34,8 +35,9 @@ export interface ServerIdentity {
   primary: string | null;
   /** Identities this launch definitely has. */
   strong: string[];
-  /** Identities it may have: an ambiguous flag value, or the bare name of a
-   *  command given by path. Two launches never match on these alone. */
+  /** Identities it may have: an ambiguous flag value, the positional after
+   *  one, or the bare name of a command given by path. Two launches never
+   *  match on these alone. */
   weak: string[];
   /** Everything an explicit `package:` / `command:` / `url:` entry may match. */
   all: string[];
@@ -68,7 +70,9 @@ const GENERIC_LAUNCHERS = flags("npx bunx pnpx uvx pipx uv npm pnpm yarn docker 
 
 const NODE_RUNNER: FlagTable = {
   value: flags("--registry --cache --userconfig --prefix --workspace -w --loglevel --node-options --shell"),
-  bool: flags("-y --yes --no -q --quiet --silent --bun --ignore-existing --prefer-offline --prefer-online --offline"),
+  bool: flags(
+    "-y --yes --no --no-install -q --quiet --silent --bun --ignore-existing --prefer-offline --prefer-online --offline",
+  ),
   target: flags("-p --package"),
   stop: flags("-c --call"),
 };
@@ -111,7 +115,9 @@ const CONTAINER_RUNNER: FlagTable = {
   ),
   bool: flags(
     "-d --detach --disable-content-trust --init -i --interactive --no-healthcheck --oom-kill-disable " +
-      "--privileged -P --publish-all -q --quiet --read-only --rm --sig-proxy -t --tty --use-api-socket",
+      "--privileged -P --publish-all -q --quiet --read-only --rm --sig-proxy -t --tty --use-api-socket " +
+      // podman only
+      "--replace --rmi --no-hosts",
   ),
 };
 const NODE_INTERPRETER: FlagTable = {
@@ -260,13 +266,22 @@ interface ParsedTarget {
   target: string | null;
   /** True when `target` came from a flag in `table.target`. */
   viaFlag: boolean;
+  /** True when an unknown runner flag took the positional before `target` as
+   *  its possible value: that positional may be the real target instead. */
+  uncertain: boolean;
   ambiguous: string[];
 }
 
 /** Walk a launcher's own flags to the thing it launches. */
 function parseTarget(args: readonly string[], table: FlagTable): ParsedTarget {
   const ambiguous: string[] = [];
-  const done = (target: string | null, viaFlag = false): ParsedTarget => ({ target, viaFlag, ambiguous });
+  let consumed = false;
+  const done = (target: string | null, viaFlag = false): ParsedTarget => ({
+    target,
+    viaFlag,
+    uncertain: consumed && !viaFlag,
+    ambiguous,
+  });
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") return done(args[i + 1] ?? null);
@@ -311,7 +326,10 @@ function parseTarget(args: readonly string[], table: FlagTable): ParsedTarget {
     const next = args[i + 1];
     if (next !== undefined && !next.startsWith("-")) {
       // An empty value is consumed but names no package.
-      if (next) ambiguous.push(next);
+      if (next) {
+        ambiguous.push(next);
+        consumed = true;
+      }
       i++;
     }
   }
@@ -345,8 +363,16 @@ function localIdentity(command: string, args: readonly string[]): ServerIdentity
 
   const runner = runnerArgs(launcher, args);
   if (runner) {
-    const { target, ambiguous } = parseTarget(runner.rest, runner.table);
-    return identity(target ? [packageId(target)] : [], ambiguous.map(packageId), launchers);
+    const { target, uncertain, ambiguous } = parseTarget(runner.rest, runner.table);
+    const maybe = ambiguous.map(packageId);
+    if (!uncertain) return identity(target ? [packageId(target)] : [], maybe, launchers);
+    // An unknown flag may have taken the package as its value, leaving `target`
+    // the package's first argument (`npx --new-flag pkg stdio`). Neither is
+    // definite, so both are weak, and what is definite is this exact launch:
+    // registering it again under another namespace is still the same server.
+    if (target) maybe.push(packageId(target));
+    const exact = commandIds(command, `${ARGS_SEPARATOR}${JSON.stringify(args)}`);
+    return { ...identity([exact.strong], [...exact.weak, ...maybe]), all: [...maybe, ...launchers] };
   }
   const table = interpreterFlags(launcher);
   if (table) {

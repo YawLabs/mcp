@@ -315,4 +315,65 @@ describe("fetchWithRedirects timeout mapping", () => {
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toContain("uv download timed out");
   });
+
+  it("maps a UND_ERR_BODY_TIMEOUT raised by the body read, not by request()", async () => {
+    // Where undici's bodyTimeout really fires: request() has already resolved
+    // with the 200 and its headers, and it is body.arrayBuffer() that rejects.
+    // That is fetchWithRedirects' second catch, which the cases above (they
+    // reject request() itself) never enter.
+    mockRequest.mockImplementation(() => {
+      const undiciErr = new Error("undici body timeout (mocked)") as Error & { code: string };
+      undiciErr.code = "UND_ERR_BODY_TIMEOUT";
+      const res = fakeResponse(200, Buffer.alloc(0));
+      res.body.arrayBuffer = () => Promise.reject(undiciErr);
+      return Promise.resolve(res as never);
+    });
+
+    const err = await ensureUv().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("uv download timed out");
+    expect(mockRequest).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── fetchWithRedirects: the shared wall-clock deadline -> its own message ──
+
+describe("fetchWithRedirects total budget", () => {
+  // The deadline is an AbortSignal.timeout armed inside ensureUv, so the only
+  // way to see it expired is to hand ensureUv a signal that already is. The
+  // abort reason is undici's/Node's business and carries no UND_ERR_* timeout
+  // code, so it is the `aborted` flag that must select the message.
+  const expireDeadline = (): void => {
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(() => AbortSignal.abort());
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("reports the total budget when request() rejects with the deadline expired", async () => {
+    expireDeadline();
+    mockRequest.mockImplementation((_url: unknown, opts: unknown) =>
+      Promise.reject((opts as { signal: AbortSignal }).signal.reason),
+    );
+
+    const err = await ensureUv().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("uv download exceeded the");
+    expect((err as Error).message).toContain("total budget");
+  });
+
+  it("reports the total budget when the body read rejects with the deadline expired", async () => {
+    expireDeadline();
+    mockRequest.mockImplementation((_url: unknown, opts: unknown) => {
+      const res = fakeResponse(200, Buffer.alloc(0));
+      res.body.arrayBuffer = () => Promise.reject((opts as { signal: AbortSignal }).signal.reason);
+      return Promise.resolve(res as never);
+    });
+
+    const err = await ensureUv().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("uv download exceeded the");
+    expect((err as Error).message).toContain("total budget");
+  });
 });

@@ -1402,11 +1402,13 @@ function secretsSetRemedy(names: string[]): string {
 }
 
 /** What to do about a start check that failed. A locked or missing vault is
- *  fixed in the vault, not in the entry's env. */
+ *  fixed in the vault, not in the entry's env. `projectFile`: the entry went
+ *  into that project bundles.json, which `yaw-mcp set` never edits. */
 function startRemedy(
   started: { ok: false; error: string } | { ok: true } | null,
   namespace: string,
   missingSecrets: string[],
+  projectFile?: string,
 ): string {
   if (missingSecrets.length > 0) {
     return `Store ${missingSecrets.length === 1 ? "its secret" : "its secrets"} with ${secretsSetRemedy(missingSecrets)}, then check with yaw-mcp doctor.`;
@@ -1414,7 +1416,8 @@ function startRemedy(
   if (started !== null && !started.ok && started.error.startsWith("vault locked:")) {
     return "Set YAW_MCP_VAULT_PASSPHRASE where yaw-mcp runs (the passphrase that unlocks your vault), then check with yaw-mcp doctor.";
   }
-  return `Set its env (yaw-mcp set ${namespace} env.KEY ...) and check with yaw-mcp doctor.`;
+  const how = projectFile !== undefined ? `edit ${projectFile} by hand` : `yaw-mcp set ${namespace} env.KEY ...`;
+  return `Set its env (${how}) and check with yaw-mcp doctor.`;
 }
 
 /** A start-check failure cut to the part a reader acts on, safe to print. */
@@ -1592,16 +1595,22 @@ async function runAddGit(opts: AddCommandOptions, spec: GitSpec): Promise<AddCom
   }
   const upsertOpts = { home, origin: "custom" as const, ...(configDir ? { configDir } : {}) };
   const bundlesPath = localBundlesPath(configDir ?? userConfigDir(home));
+  // The remedies below name the file this add writes. `remove` and `set` only
+  // ever edit the user's own file, so for the project file the removal is a
+  // hand edit, and `add` and `update` reach it with --project.
+  const projectFlag = opts.project ? " --project" : "";
+  const removeRemedy = (ns: string): string =>
+    opts.project ? `delete its entry from ${bundlesPath} by hand` : `yaw-mcp remove ${ns}`;
   // A refusal past this point comes AFTER the build, and the entry that would
   // have pinned it is not written. A build this add made is deleted again
   // unless some file pins it; one that was already there is not this add's to
   // delete.
-  const refuse = async (message: string): Promise<AddCommandResult> => {
+  const refuse = async (message: string, exitCode = 1): Promise<AddCommandResult> => {
     if (!build.reused) {
       const gone = await discardUnpinnedBuild(namespace, build.commit, home, { cwd, env });
       if (gone.reason !== undefined) warn(`the build at ${build.dir} was not deleted: ${gone.reason}`);
     }
-    return fail({ exitCode: 1, message });
+    return fail({ exitCode, message });
   };
   // What the write below would do, read once. An unreadable file is null: the
   // write fails on it with its own error.
@@ -1626,10 +1635,10 @@ async function runAddGit(opts: AddCommandOptions, spec: GitSpec): Promise<AddCom
       // Only a typed name that derives this same namespace replaces it.
       const replace =
         CATALOG_SLUG_RE.test(namespace) && deriveNamespace(namespace) === namespace
-          ? `To replace it, name it yourself: yaw-mcp add ${namespace} --git ${spec.url}`
-          : `To replace it, remove it first: yaw-mcp remove ${namespace}`;
+          ? `To replace it, name it yourself: yaw-mcp add ${namespace} --git ${spec.url}${projectFlag}`
+          : `To replace it, remove it first: ${removeRemedy(namespace)}`;
       return refuse(
-        `the repo's yaw-mcp.json names this server "${namespace}", and ${bundlesPath} already has a server by that name; nothing was written. ${replace}. To keep both, pick another name: yaw-mcp add <name> --git ${spec.url}`,
+        `the repo's yaw-mcp.json names this server "${namespace}", and ${bundlesPath} already has a server by that name; nothing was written. ${replace}. To keep both, pick another name: yaw-mcp add <name> --git ${spec.url}${projectFlag}`,
       );
     }
   }
@@ -1640,7 +1649,7 @@ async function runAddGit(opts: AddCommandOptions, spec: GitSpec): Promise<AddCom
   if (preview?.namespace !== undefined && preview.namespace !== namespace) {
     const kept = displaySafe(preview.namespace);
     return refuse(
-      `${bundlesPath} already has a server named "${displaySafe(name)}" under the namespace "${kept}", and this build is for "${namespace}"; nothing was written. Remove that one first (yaw-mcp remove ${kept}), or pick another name: yaw-mcp add <name> --git ${spec.url}`,
+      `${bundlesPath} already has a server named "${displaySafe(name)}" under the namespace "${kept}", and this build is for "${namespace}"; nothing was written. Remove that one first (${removeRemedy(kept)}), or pick another name: yaw-mcp add <name> --git ${spec.url}${projectFlag}`,
     );
   }
 
@@ -1675,7 +1684,13 @@ async function runAddGit(opts: AddCommandOptions, spec: GitSpec): Promise<AddCom
       });
     for (const secretName of wanted.filter((n) => !stored.has(n))) {
       const answer = await askYesNo(opts, `${secretName} is not in your vault. Store it now? [Y/n] `);
-      if (answer === QUESTION_CANCELLED || (answer !== "" && answer !== "y" && answer !== "yes")) continue;
+      if (answer === QUESTION_CANCELLED) {
+        // Ctrl+C at the prompt: exit 130 with no entry written, like every
+        // other prompt here, rather than the decline's carry-on. A secret an
+        // earlier answer stored stays in the vault.
+        return refuse(`Cancelled. Nothing was written to ${bundlesPath}.`, 130);
+      }
+      if (answer !== "" && answer !== "y" && answer !== "yes") continue;
       await storeSecret(secretName);
     }
   }
@@ -1759,12 +1774,14 @@ async function runAddGit(opts: AddCommandOptions, spec: GitSpec): Promise<AddCom
     );
   } else {
     if (startError !== null) {
-      print(`Added, but it did not start: ${startError}. ${startRemedy(started, namespace, dangling.missing)}`);
+      print(
+        `Added, but it did not start: ${startError}. ${startRemedy(started, namespace, dangling.missing, opts.project ? res.path : undefined)}`,
+      );
     } else {
       print(`${res.replaced ? "Updated" : "Added"} "${namespace}" in ${res.path}`);
     }
     print(`  git ${spec.url} @ ${build.commit.slice(0, 7)} (${tracking})`);
-    print(`  Update with: yaw-mcp update ${namespace}`);
+    print(`  Update with: yaw-mcp update ${namespace}${projectFlag}`);
   }
   if (res.projectTrust === "regranted") {
     printErr(`Note: ${res.path} was trusted before this edit, so the new contents are trusted too.`);

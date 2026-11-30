@@ -2057,9 +2057,10 @@ export async function runInstall(opts: InstallCommandOptions): Promise<InstallRe
       bundles,
     );
     // Conditional, unlike the live path's unconditional push: an identical
-    // entry with only a legacy trim or a permissions patch pending leaves
-    // `clientJson` null, and naming the client file as "would write" there
-    // promises an edit the real run does not make.
+    // entry with only a permissions patch pending leaves `clientJson` null,
+    // and naming the client file as "would write" there promises an edit the
+    // real run does not make. A legacy trim or a top-level default IS a
+    // client-file write, so either one renders `clientJson` and is named.
     const wouldWrite: string[] = clientJson !== null ? [resolved.absolute] : [];
     // Every editor copy the real run would write, named here for the same
     // reason: a preview that omits a file the run touches is the one thing

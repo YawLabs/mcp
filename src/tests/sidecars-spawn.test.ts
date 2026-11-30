@@ -287,6 +287,12 @@ describe("sidecars install default npm runner", () => {
     const res = await run();
 
     expect(res.exitCode).toBe(1);
+    // Exit 1 alone cannot tell the two readings apart: read as 0, both steps
+    // "succeed", the fake npm lands no package, and the nothing-landed check
+    // exits 1 as well. The failure path is the one that stops after the
+    // install step and names it.
+    expect(spawnCalls.map((c) => c.args[0])).toEqual(["install"]);
+    expect(res.lines.join("\n")).toContain("npm install failed (exit -1)");
   });
 });
 

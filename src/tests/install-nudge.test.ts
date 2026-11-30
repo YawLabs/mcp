@@ -140,11 +140,16 @@ describe("recordNudges -- one write for a whole discover", () => {
     // The per-candidate loop this replaces re-read and rewrote the file once
     // per CLI, and each record landed at its own Date.now() -- so the set of
     // timestamps is the observable difference between N writes and one.
+    // The clock TICKS on every read: a constant one would hand a per-CLI loop
+    // the same stamp three times and hide exactly that difference.
     const t0 = 1_000_000_000;
-    recordNudges(["tailscale", "psql", "gh"], home, () => t0);
+    let reads = 0;
+    recordNudges(["tailscale", "psql", "gh"], home, () => t0 + reads++);
     const state = JSON.parse(readFileSync(installNudgeStatePath(home), "utf8"));
+    expect(state.nudges).toHaveLength(3);
     const stamps = new Set(state.nudges.map((n: { nudgedAt: number }) => n.nudgedAt));
     expect([...stamps]).toEqual([t0]);
+    expect(reads).toBe(1);
   });
 
   it("collapses a repeated CLI in the batch into one record", () => {
