@@ -177,6 +177,139 @@ describe("redactIntent", () => {
     expect(r.tokens).toContain("email");
   });
 
+  it("scrubs an email whose local part carries punctuation, whole, from the run start", () => {
+    // The email rule may only START at the head of a local-part run. These
+    // pin that the anchored start still takes the whole address, including
+    // leading / interior punctuation the local-part class allows.
+    for (const address of ["first.last+tag@example.com", "..user_name%x@mail.example.co", "-a-b-@example.org"]) {
+      const r = redactIntent(`send ${address} today`);
+      expect(r.redactedCount, address).toBe(1);
+      expect(r.tokens, address).toEqual(["send", "today"]);
+    }
+  });
+
+  it("scrubs BOTH addresses when a second one starts right after the first one's domain", () => {
+    // REGRESSION: a lookbehind excluding the whole local-part class forbade a
+    // start after '.', '-', '_', '%', '+', so the second address survived
+    // whenever one of those joined it to the first address's domain.
+    for (const [pair, joiner] of [
+      ["a@x.com%20b@y.com", "%"],
+      ["alice@a.com-bob@b.com", "-"],
+      ["alice@x.com_bob@y.com", "_"],
+      ["a@x.com+b@y.com", "+"],
+      ["a@x.com.b@y.org", "."],
+    ]) {
+      const r = redactIntent(`send ${pair} today`);
+      expect(r.redactedCount, joiner).toBe(2);
+      expect(r.tokens, joiner).toEqual(["send", "today"]);
+    }
+  });
+
+  it("scrubs the domain of an address whose local part is over the 64-char bound", () => {
+    // The one place the bounded rule departs from v1.2.0: the match keeps the
+    // LAST 64 local-part characters plus the domain instead of the whole
+    // address. The domain never reaches the bag; the leftover head here is a
+    // long pure-alpha run the token rule drops.
+    const r = redactIntent(`send ${"x".repeat(100)}@example.com today`);
+    expect(r.tokens).toEqual(["send", "today"]);
+    expect(r.redactedCount).toBe(2);
+  });
+
+  it("puts the local-part bound at exactly 64 characters", () => {
+    // The 100-char case above cannot see an off-by-one: its leftover head is a
+    // long pure-alpha run the token rule drops whatever its length. Here the
+    // head is one distinguishable character, so it is in the bag exactly when
+    // the local part is one over the bound.
+    const atBound = redactIntent(`send ${"x".repeat(64)}@example.com today`);
+    expect(atBound.tokens).toEqual(["send", "today"]);
+    expect(atBound.redactedCount).toBe(1);
+
+    // 65: the second alternative takes the LAST 64 plus the domain, leaving
+    // the 1-char head ("q") as an ordinary token. One redaction, not two.
+    const overByOne = redactIntent(`send q${"x".repeat(64)}@example.com today`);
+    expect(overByOne.tokens).toEqual(["q", "send", "today"]);
+    expect(overByOne.redactedCount).toBe(1);
+  });
+
+  it("scrubs addresses written with capital letters, in the local part and the domain", () => {
+    // Every other address in this file is lowercase, and the local-part class
+    // is written twice (once per alternative), so a class that lost A-Z in one
+    // place would leave capitalized addresses in the harvest. The delimiters
+    // around an address are not part of it and are simply left behind.
+    for (const address of ["Bob@X.IO.", "<Bob.Smith@Mail.Example.COM>", "JANE_DOE@EXAMPLE.ORG"]) {
+      const r = redactIntent(`send ${address} today`);
+      expect(r.redactedCount, address).toBe(1);
+      expect(r.tokens, address).toEqual(["send", "today"]);
+    }
+
+    // The over-bound alternative has its own copy of the class: a 65-char
+    // local part with capitals and digits still loses its last 64 characters
+    // and the domain, leaving the 1-char head.
+    const local = `q${"Ab3".repeat(21)}Z`;
+    expect(local).toHaveLength(65);
+    const r = redactIntent(`send ${local}@Example.COM today`);
+    expect(r.tokens).toEqual(["q", "send", "today"]);
+    expect(r.redactedCount).toBe(1);
+  });
+
+  it("scrubs a long punctuation run in linear time (no quadratic email scan)", () => {
+    // REGRESSION: the email rule's local part was unbounded, so every '.',
+    // '-', '_', '%', '+' inside a whitespace-free run was a fresh start that
+    // rescanned to the end of the run looking for '@'. 40,000 dashes took
+    // seconds, synchronously, on the dispatch path. Linear is milliseconds;
+    // the bound is loose so a slow runner passes.
+    for (const run of ["-".repeat(40_000), "a.".repeat(20_000), "a%b+c_d-".repeat(5_000)]) {
+      const started = performance.now();
+      const r = redactIntent(`route ${run} now`);
+      expect(performance.now() - started, run.slice(0, 8)).toBeLessThan(1000);
+      expect(r.redactedCount, run.slice(0, 8)).toBe(0);
+      expect(r.tokens).toEqual(expect.arrayContaining(["route", "now"]));
+    }
+    // Same class of scan on the domain side: after "a@" fails to find a TLD,
+    // every label of the run was a fresh local-part start. 200,000 chars.
+    const domainRun = `a@${"b.".repeat(100_000)}`;
+    const started = performance.now();
+    const r = redactIntent(`route ${domainRun} now`);
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(r.redactedCount).toBe(0);
+    expect(r.tokens).toEqual(expect.arrayContaining(["route", "now"]));
+  });
+
+  it("matches the v1.2.0 email rule on generated short strings", () => {
+    // Differential check against the unbounded v1.2.0 regex, inlined. Every
+    // string is at most 60 chars, so no local part can exceed the 64-char
+    // bound -- the only place the two rules are allowed to differ (pinned
+    // above). The expected side applies the old regex, then hands redactIntent
+    // only the bare alphanumeric runs that are left: with no '@' the email
+    // rule cannot fire again, and these parts cannot form any other raw
+    // shape, so the token rules are all that run on both sides.
+    const V1_2_0_EMAIL = /(?<![A-Za-z0-9])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])/g;
+    const parts = ["a", "bob", "c1", ".", "-", "_", "%", "+", "@", " ", ",", "@x.com", "@y.org", "@m.io", ".io"];
+    let seed = 20261130;
+    const next = (n: number) => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return seed % n;
+    };
+    let withAddress = 0;
+    for (let i = 0; i < 400; i++) {
+      let s = "";
+      for (let j = 2 + next(9); j > 0; j--) s += parts[next(parts.length)];
+      expect(s.length).toBeLessThanOrEqual(60);
+      let oldCount = 0;
+      const oldScrubbed = s.replace(V1_2_0_EMAIL, () => {
+        oldCount++;
+        return " ";
+      });
+      if (oldCount > 0) withAddress++;
+      const expected = redactIntent(oldScrubbed.split(/[^A-Za-z0-9]+/).join(" "));
+      const actual = redactIntent(s);
+      expect(actual.tokens, s).toEqual(expected.tokens);
+      expect(actual.redactedCount, s).toBe(expected.redactedCount + oldCount);
+    }
+    // Not vacuous: a healthy share of the corpus really contains an address.
+    expect(withAddress).toBeGreaterThan(100);
+  });
+
   it("keeps ordinary tech tokens the loose phone / ticket shapes used to swallow", () => {
     // REGRESSION: the phone shape (`\+?[0-9][0-9\s().-]{8,}`) and the ticket
     // shape (`[A-Z]+-\d+`) matched dates, IP literals, dotted versions and

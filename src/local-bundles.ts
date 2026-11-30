@@ -689,9 +689,17 @@ const READ_FAILURE_MARKER = "could not read file (";
  *   - { exists: true,  file: <parsed> } when valid
  *   - { exists: true,  file: null } when present-but-malformed (warnings
  *     populated). Caller must NOT fall through in this case -- see
- *     loadLocalBundles. */
-async function readBundlesAt(path: string, warnings: string[], onWarning?: LoadWarningSink): Promise<ReadResult> {
-  const r = await readBundlesRawAt(path);
+ *     loadLocalBundles.
+ *  `read` is a read of `path` the caller already made, when it had to judge
+ *  the same bytes itself (see doUpsertUserBundle); absent, the file is read
+ *  here. */
+async function readBundlesAt(
+  path: string,
+  warnings: string[],
+  onWarning?: LoadWarningSink,
+  read?: RawRead,
+): Promise<ReadResult> {
+  const r = read ?? (await readBundlesRawAt(path));
   if (r.kind === "absent") return { exists: false, file: null };
   if (r.kind === "error") {
     // Return exists:true so the caller stays committed to this path instead
@@ -1512,13 +1520,16 @@ export function deriveNamespace(name: string): string {
  * They used to be log()ged at warn instead, which put a raw JSON envelope on
  * stderr right above the "Updated ..." line: the exact shape the loader's
  * untrusted-file path avoids, for the same reason.
+ *
+ * `read` is passed through to readBundlesAt: a read of `path` already made.
  */
 async function readRawUserBundles(
   home: string,
   warnings: string[],
   path: string = localBundlesPath(userConfigDir(home)),
+  read?: RawRead,
 ): Promise<LocalBundlesFile> {
-  const r = await readBundlesAt(path, warnings);
+  const r = await readBundlesAt(path, warnings, undefined, read);
   // readBundlesAt already tells absent (exists:false) from present-but-broken,
   // so it is the only existence check. A separate existsSync() beforehand
   // raced it: a file removed between the two calls read as "present" with no
@@ -2116,6 +2127,38 @@ export async function previewUpsertUserBundle(
   };
 }
 
+/**
+ * Thrown by a project write (upsertUserBundle or updateGitPin with a
+ * `configDir`) when the file WAS written and the re-grant that follows it
+ * failed: the trust store became unusable between the verdict and the grant.
+ * The one rejection of either writer that leaves new bytes on disk. The store
+ * still pins the old bytes, so the file no longer loads on this machine until
+ * it is approved again -- and the message says both, because the callers print
+ * it as it stands.
+ */
+export class ProjectRegrantError extends Error {
+  /** The bundles.json that was written. */
+  readonly path: string;
+  constructor(path: string, cause: unknown) {
+    const why = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `${path} was written, but its trust could not be renewed (${why}). It was trusted before this edit and is not trusted now, so it does not load until you run yaw-mcp trust.`,
+    );
+    this.name = "ProjectRegrantError";
+    this.path = path;
+  }
+}
+
+/** Re-grant a project file for the bytes just written to it. Only ever called
+ *  AFTER the write, so a failure is a ProjectRegrantError. */
+async function regrantWritten(path: string, contents: string, home: string): Promise<void> {
+  try {
+    await grantTrust(path, contents, { home });
+  } catch (err) {
+    throw new ProjectRegrantError(path, err);
+  }
+}
+
 async function doUpsertUserBundle(
   entry: Partial<UpstreamServerConfig>,
   opts: UpsertOptions,
@@ -2129,11 +2172,14 @@ async function doUpsertUserBundle(
     home,
     async () => {
       const warnings: string[] = [];
-      // The trust verdict is taken on the bytes this write replaces, read under
-      // the same lock, so an edit made between the check and the write cannot
-      // be re-granted along with ours.
-      const trustedBefore = opts.configDir !== undefined && (await bytesAreTrusted(path, home));
-      const file = await readRawUserBundles(home, warnings, path);
+      // ONE read: the trust verdict is taken on the very bytes the merge below
+      // starts from. The lock only excludes other yaw-mcp writers, so with a
+      // read each, a checkout or an editor landing between the two had its
+      // unreviewed entries merged and re-granted along with ours.
+      const read = await readBundlesRawAt(path);
+      const trustedBefore =
+        opts.configDir !== undefined && read.kind === "ok" && (await rawIsTrusted(path, read.raw, home));
+      const file = await readRawUserBundles(home, warnings, path, read);
       const target = resolveUpsertTarget(file.servers, entry, opts.origin ?? "catalog");
       if (target.refusal) throw new BundleCollisionError(target.refusal, warnings);
       const idx = target.idx;
@@ -2155,7 +2201,7 @@ async function doUpsertUserBundle(
       if (opts.configDir !== undefined) {
         projectTrust = "untrusted";
         if (trustedBefore) {
-          await grantTrust(path, contents, { home });
+          await regrantWritten(path, contents, home);
           projectTrust = "regranted";
         }
       }
@@ -2192,7 +2238,8 @@ export interface GitPinResult {
  * survive. Refuses (throws, nothing written) when the entry's commit is no
  * longer `expectedCommit` -- another writer moved it since `update` read it.
  * A project file trusted just before the edit is re-granted for the bytes
- * written here; otherwise it stays untrusted.
+ * written here; otherwise it stays untrusted. A re-grant that fails rejects
+ * with ProjectRegrantError: the one rejection that comes AFTER the write.
  */
 export function updateGitPin(
   namespace: string,
@@ -2207,8 +2254,10 @@ export function updateGitPin(
     withBundlesLock(
       home,
       async () => {
-        const trustedBefore = opts.configDir !== undefined && (await bytesAreTrusted(path, home));
-        const raw = await readFile(path, "utf8");
+        // One read for the trust verdict and the splice -- see doUpsertUserBundle.
+        const bytes = await readFile(path);
+        const trustedBefore = opts.configDir !== undefined && (await rawIsTrusted(path, bytes, home));
+        const raw = bytes.toString("utf8");
         let parsed: unknown;
         try {
           parsed = parseJsonc(raw);
@@ -2243,7 +2292,7 @@ export function updateGitPin(
         if (opts.configDir !== undefined) {
           projectTrust = "untrusted";
           if (trustedBefore) {
-            await grantTrust(path, text, { home });
+            await regrantWritten(path, text, home);
             projectTrust = "regranted";
           }
         }
@@ -2263,6 +2312,13 @@ export async function bytesAreTrusted(path: string, home: string): Promise<boole
   } catch {
     return false;
   }
+  return rawIsTrusted(path, raw, home);
+}
+
+/** bytesAreTrusted for bytes already read from `path`: what a caller that goes
+ *  on to use those bytes asks, so the verdict and the use cannot come from two
+ *  different reads. */
+async function rawIsTrusted(path: string, raw: Buffer, home: string): Promise<boolean> {
   try {
     return trustStatusFor(path, raw, await readTrustStore(home)) === "trusted";
   } catch {

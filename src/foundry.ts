@@ -230,8 +230,24 @@ function isTicketRef(match: string): boolean {
 // punctuation). Without these, the phone-shape pattern matches a digit run
 // INSIDE a longer alphanumeric token (e.g. the "0123456789" tail of
 // "xoxbabcdef0123456789"), double-counting against the prefix-token rule.
+//
+// The email rule's local part is BOUNDED at 64 chars (the RFC 5321 limit).
+// Unbounded, every '.', '-', '_', '%', '+' inside a whitespace-free run was a
+// fresh start that rescanned to the end of the run looking for '@' --
+// quadratic, seconds of blocked event loop on a 40,000-char punctuation run
+// (and on the labels of a long "a@b.b.b." domain run). Bounded, each start
+// costs at most 64 steps. The lookbehind stays alphanumeric-only, NOT the
+// whole local-part class: a second address may start right after the first
+// one's domain, joined by one of those five characters ("a@x.com-b@y.com"),
+// and a wider lookbehind left it unscrubbed. Matches are identical to the
+// unbounded rule for local parts up to 64 chars. Past that, the second
+// alternative takes the LAST 64 local-part chars plus the domain, so the
+// domain is always scrubbed and only the over-long head is left to the token
+// rules.
 const RAW_PII_RULES: RawScrubRule[] = [
-  { re: /(?<![A-Za-z0-9])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])/g },
+  {
+    re: /(?:(?<![A-Za-z0-9])[A-Za-z0-9._%+-]{1,64}|[A-Za-z0-9._%+-]{64})@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])/g,
+  },
   { re: /(?<![A-Za-z0-9])\+?[0-9][0-9\s().-]{8,}(?![A-Za-z0-9])/g, applies: isPhoneShape },
   { re: /(?<![A-Za-z0-9])#\d{2,}(?![A-Za-z0-9])/g },
   { re: /(?<![A-Za-z0-9])[A-Z]+-\d+(?![A-Za-z0-9])/g, applies: isTicketRef },

@@ -2003,6 +2003,49 @@ describe("runImport -- the removal works on the file as it is NOW, not as the pl
   });
 });
 
+describe("runImport -- the removal question shows the config path the way every other line does", () => {
+  it("escapes a bidi control in the path instead of handing it to the terminal", async () => {
+    // U+202E (right-to-left override) is a legal filename character on every
+    // OS, Windows included, and a terminal ACTS on it: the path in the one
+    // question that authorizes a removal would be shown reordered. Built from
+    // its code so no control character sits in this file.
+    const rlo = String.fromCharCode(0x202e);
+    const home = join(synthHome, `ho${rlo}me`);
+    mkdirSync(home);
+    const path = join(home, ".claude.json");
+    writeFileSync(path, JSON.stringify(WIRED, null, 2));
+    const stdin = new PassThrough();
+    const shown: string[] = [];
+    let answered = false;
+    const stdout = new Writable({
+      write(chunk: Buffer, _enc, cb): void {
+        shown.push(chunk.toString());
+        if (!answered && shown.join("").includes("[y/N]")) {
+          answered = true;
+          setImmediate(() => stdin.end("n\n"));
+        }
+        cb();
+      },
+    });
+    const cap = capture();
+    const r = await runImport({
+      clientId: "claude-code",
+      home,
+      cwd: synthCwd,
+      isTTY: true,
+      io: { stdin, stdout, terminal: false },
+      ...cap,
+    });
+    expect(r.exitCode).toBe(0);
+    const question = shown.join("");
+    expect(question).toContain("Remove those 2 entries from ");
+    expect(question).not.toContain(rlo);
+    expect(question).toContain("ho\\u202eme");
+    // Declined, so the client config is as it was.
+    expect(Object.keys(JSON.parse(readFileSync(path, "utf8")).mcpServers).sort()).toEqual(["github", "linear", "mcp"]);
+  });
+});
+
 describe("runImport -- the ImportView fields a forImport hook reports are acted on", () => {
   // Codex CLI's row reads its own entries through `forImport`
   // (target-codex-cli.ts codexImportView), which reports a switched-off

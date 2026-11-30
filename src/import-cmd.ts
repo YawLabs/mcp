@@ -1969,7 +1969,7 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
     }
     const answer = await askYesNo(
       opts,
-      `  Remove ${imported.length === 1 ? "it" : `those ${imported.length} entries`} from ${resolved.absolute}? [y/N] `,
+      `  Remove ${imported.length === 1 ? "it" : `those ${imported.length} entries`} from ${displaySafe(resolved.absolute)}? [y/N] `,
     );
     if (answer === QUESTION_CANCELLED) {
       printErr("yaw-mcp import: Cancelled. The servers were imported; the client config is unchanged.");

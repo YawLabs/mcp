@@ -13,6 +13,12 @@
 // value holds, scrub it first; do not add a blanket key filter here, because
 // the module cannot tell a diagnostic "token: missing" from a credential and
 // a half-redaction inverts the diagnostic (see the health-score.ts header).
+//
+// The one thing that IS neutralized is terminal control bytes, on the CLI
+// line only (ascii.ts withoutControls, in log below). That is display
+// safety, not redaction: the text still says what the caller passed.
+
+import { withoutControls } from "./ascii.js";
 
 const LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 } as const;
 type LogLevel = keyof typeof LOG_LEVELS;
@@ -151,7 +157,13 @@ export function log(level: LogLevel, msg: string, data?: Record<string, unknown>
   if (surface === "cli" && !logLevelRequested()) {
     if (LOG_LEVELS[level] < LOG_LEVELS.warn) return;
     try {
-      process.stderr.write(`yaw-mcp: ${level === "warn" ? "warning" : "error"}: ${msg}${renderData(data)}\n`);
+      // msg and data carry filesystem paths and errno text a cloned repo
+      // controls, and this line goes to a terminal with no JSON.stringify
+      // between them. The WHOLE rendered record goes through withoutControls,
+      // not just the string fields: JSON.stringify (renderData's non-string
+      // values) escapes C0 but leaves C1 controls and bidi overrides as-is.
+      const record = withoutControls(`${msg}${renderData(data)}`);
+      process.stderr.write(`yaw-mcp: ${level === "warn" ? "warning" : "error"}: ${record}\n`);
     } catch {
       // Same closed-stderr case the structured write below swallows.
     }

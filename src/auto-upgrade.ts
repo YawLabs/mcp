@@ -111,10 +111,12 @@
 // so the spellings and the whitespace trim are the same as its siblings'.
 
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
   openSync,
   readFileSync,
   realpathSync,
@@ -703,11 +705,28 @@ const UPGRADE_ATTEMPT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
  *  future than the clock-skew margin (same reasoning as the lock's
  *  future-dated steal rule -- a stepped clock is not evidence that anything
  *  happened recently). A memo only ever suppresses work, so every failure
- *  shape degrades to "do the work". */
+ *  shape degrades to "do the work".
+ *
+ *  Nor is a memo this user did not write: the tmpdir memos sit at names any
+ *  local user can compute, in a directory any local user can create files in
+ *  on a shared POSIX box, so a planted `{ latest: null }` re-stamped hourly
+ *  would otherwise keep this user's copy from ever evaluating its own
+ *  staleness. The file must therefore be a regular file owned by this uid,
+ *  opened without following a symlink and judged by fstat on the descriptor
+ *  actually read, so it cannot be swapped between the check and the read.
+ *  Windows has no uid (and no O_NOFOLLOW); its tmpdir is per-user. */
 function readMemo(path: string): { ageMs: number; memo: Record<string, unknown> } | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const st = fstatSync(fd);
+      const uid = process.getuid?.();
+      if (!st.isFile() || (uid !== undefined && st.uid !== uid)) return null;
+      parsed = JSON.parse(readFileSync(fd, "utf8"));
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return null;
   }
@@ -721,12 +740,54 @@ function readMemo(path: string): { ageMs: number; memo: Record<string, unknown> 
   return ageMs < -UPGRADE_LOCK_FUTURE_SKEW_MS ? null : { ageMs, memo };
 }
 
-/** Best-effort memo write of `{ at: Date.now(), ...fields }`. An unwritable
- *  directory is not an error here: losing the memo costs a redundant check,
- *  never a wrong answer. */
+/** Backoff between retries of publishMemo's rename on a transient win32 errno.
+ *  A reader holds the memo open only for one small read, so the window is
+ *  short; the delays add up to 16 ms nominal because this runs synchronously
+ *  at server start (a short win32 wait can overshoot toward the timer tick --
+ *  see LOCK_CREATE_RETRY_DELAYS_MS). They are paid only when a rename fails. */
+const MEMO_RENAME_RETRY_DELAYS_MS = [1, 5, 10];
+
+/** Publish `{ at: Date.now(), ...fields }` at `path` without ever writing
+ *  THROUGH whatever is already there: the bytes go to a fresh sibling created
+ *  O_EXCL under an unguessable name, and rename() then replaces the path
+ *  itself. A plain writeFileSync follows a symlink planted at the memo's
+ *  predictable tmpdir name and overwrites the file it points at. Throws when
+ *  the memo did not land, which includes a sticky tmpdir refusing to replace
+ *  another user's file -- readMemo ignores that file anyway.
+ *
+ *  On win32 the rename is retried on a transient errno
+ *  (isWin32TransientFsError): replacing an existing memo fails EPERM / EBUSY /
+ *  EACCES while another process -- a second pane's readMemo -- has the target
+ *  open, where an in-place write would have succeeded. The retry is of the
+ *  rename only; there is no fallback to writing `path` in place, which would
+ *  be the write-through this function exists to avoid. */
+function publishMemo(path: string, fields: Record<string, unknown>): void {
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
+  writeFileSync(tmp, `${JSON.stringify({ at: Date.now(), ...fields })}\n`, { flag: "wx" });
+  try {
+    for (const ms of MEMO_RENAME_RETRY_DELAYS_MS) {
+      try {
+        renameSync(tmp, path);
+        return;
+      } catch (err) {
+        if (!isWin32TransientFsError(err)) throw err;
+        sleepSync(ms);
+      }
+    }
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
+/** Best-effort publishMemo. An unwritable directory is not an error here:
+ *  losing the memo costs a redundant check, never a wrong answer. */
 function writeMemo(path: string, fields: Record<string, unknown>): void {
   try {
-    writeFileSync(path, `${JSON.stringify({ at: Date.now(), ...fields })}\n`);
+    publishMemo(path, fields);
   } catch {
     // Read-only tmpdir / prefix, EACCES, EPERM -- degrade to no memo at all.
   }
@@ -839,7 +900,7 @@ export function recordAttemptAt(dir: string, lockName: string, version: string, 
   // the in-prefix file the source of truth wherever it CAN exist.
   const primary = attemptMemoPath(dir, lockName);
   try {
-    writeFileSync(primary, `${JSON.stringify({ at: Date.now(), version })}\n`);
+    publishMemo(primary, { version });
     return;
   } catch {
     // Read-only prefix (EACCES/EPERM/EROFS): fall through to the fallback dir.

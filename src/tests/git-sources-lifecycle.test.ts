@@ -1218,4 +1218,27 @@ describe("recordGitPin and the git lock", () => {
     expect(existsSync(dir)).toBe(false);
     expect(existsSync(gitBuiltPath("fx", COMMIT, home))).toBe(false);
   });
+
+  it("deletes nothing for a namespace or commit that does not name a build", async () => {
+    // Unguarded, an empty commit names the namespace directory and ".." names
+    // the config directory above the git root: both discards would remove it.
+    mkdirSync(join(gitRoot(home), "fx"), { recursive: true });
+    const dir = gitBuildDir("fx", COMMIT, home);
+    fakeFinishedBuild(dir, COMMIT, { entry: "dist/index.js" });
+
+    for (const [ns, commit] of [
+      ["fx", ""],
+      ["..", ""],
+      ["..", COMMIT],
+      ["fx", COMMIT.slice(0, 12)],
+    ]) {
+      const a = await discardBuild(ns, commit, home);
+      expect(a.ok, `discardBuild(${JSON.stringify(ns)}, ${JSON.stringify(commit)})`).toBe(false);
+      const b = await discardUnpinnedBuild(ns, commit, home, { cwd: home, env: ENV });
+      expect(b.removed, `discardUnpinnedBuild(${JSON.stringify(ns)}, ${JSON.stringify(commit)})`).toBe(false);
+      expect(b.reason).toContain("not a git build");
+    }
+    expect(existsSync(dir)).toBe(true);
+    expect(existsSync(gitRoot(home))).toBe(true);
+  });
 });

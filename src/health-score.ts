@@ -224,7 +224,12 @@ const ABSENCE_VALUE =
 // over the same characters rule 2's tail admits. See the header above.
 const ABSENCE_TAIL_VALUE = /(?<![^ \t])(?=[^ \t]{16}|[^ \t]*[0-9])[^ \t]{8,}/g;
 
-const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replace: (match: string, ...groups: string[]) => string }> = [
+const SECRET_PATTERNS: ReadonlyArray<{
+  re: RegExp;
+  replace: (match: string, ...groups: string[]) => string;
+  /** Rule 2 only: apply through scrubPairs instead of a plain replace. */
+  pairs?: true;
+}> = [
   // 0. A URL's userinfo (`https://user:key@host/mcp`, `https://key@host`).
   // There is no NAME here for rule 2 to anchor on, and both halves can be the
   // credential, so the whole userinfo goes and the host stays. Runs BEFORE
@@ -315,18 +320,31 @@ const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replace: (match: string, ...g
     // against a long hyphen-joined run, because `\b` matches at every hyphen so
     // the scan restarts per position: 784 ms on a 64 KB kebab chain, 12.4 s at
     // 100 KB, and the message is stored, so it recurs on every discover().
-    // Nothing real has 8 prefix segments of 32 chars.
+    //
+    // The bound must not be what decides whether a name is SEEN, though. A
+    // hyphen chain longer than it restarts at the next hyphen, but `_` is a
+    // word character, so behind 9+ underscore-joined segments, a segment over
+    // 32 chars or a doubled `__` there was no later `\b` to restart from and
+    // `A_B_C_D_E_F_G_H_API_TOKEN=v` kept its value. So a match may also START
+    // right after an underscore. Each start still scans at most the bounded
+    // prefix, so the pass stays linear.
     re: new RegExp(
-      `\\b((?:[A-Za-z0-9]{1,32}[-_]){0,8}(?:${SECRET_KEY_NAMES}))` +
+      `(?:\\b|(?<=_))((?:[A-Za-z0-9]{1,32}[-_]){0,8}(?:${SECRET_KEY_NAMES}))` +
         `(["']?\\s*[=:][ \\t]*)` +
         // The tail stops at a dash-run (so " -- upstream returned 502" survives
         // as its own clause) and at the next NAME=/NAME: pair -- without that
         // second guard the tail swallowed the following pair, and
         // "PASSWORD=letmein API_KEY=zzz" redacted only the first of the two.
+        //
+        // A quoted body ends at the FIRST quote here, escaped or not. The
+        // escape-aware reading (`"ab\"cdSECRET"` ends at its real closing
+        // quote) is layered on top by scrubPairs below rather than written
+        // into this pattern: see there for why it cannot replace this one.
         `(?:'([^'\\n]*)'|"([^"\\n]*)"|([^\\s,;&"'}\\]<]+)` +
         `((?:[ \\t]+(?!-)(?![A-Za-z0-9_-]+["']?[ \\t]*[=:])[^\\s,;&"'}\\]<]+)*))`,
       "gi",
     ),
+    pairs: true,
     replace: (_match, name, sep, single, double, bare, tail) => {
       // A quoted value has explicit bounds, so redact the BODY and keep the
       // quotes. Both quote styles: the old separator knew only `"`, so a
@@ -363,6 +381,69 @@ const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replace: (match: string, ...g
   { re: /([?&]key=)[^\s&#"'<]+/gi, replace: (_m: string, lead: string) => `${lead}${REDACTED}` },
 ];
 
+/** Index of the quote that closes a quoted value when a backslash takes the
+ *  next character with it, scanning from `from`; -1 if the line ends first. */
+function escapedClose(s: string, from: number, quote: string): number {
+  for (let i = from; i < s.length; i++) {
+    const c = s[i];
+    if (c === "\\") i++;
+    else if (c === quote) return i;
+    else if (c === "\n") return -1;
+  }
+  return -1;
+}
+
+/** Apply rule 2 with BOTH readings of a quoted value whose first closing quote
+ *  has a backslash in front of it.
+ *
+ *  That quote is ambiguous. In an echoed JSON/repr body it is an escaped quote
+ *  and the value runs on (`"ab\"cdSECRET"`); in a shell export or a Windows
+ *  path it is the real closing quote of a value that merely ends in a
+ *  backslash (`pwd="C:\proj\" token="..."`). Picking either reading leaks under
+ *  the other: first-quote leaves `cdSECRET"` behind the marker, and
+ *  escape-aware runs the value on to the NEXT pair's opening quote, swallowing
+ *  that pair's name so its value is left in clear.
+ *
+ *  So the pattern keeps the first-quote reading, which decides where every
+ *  pair is found, and this adds the other one on top: when a matched body ends
+ *  in an odd run of backslashes and an escape-aware closing quote exists
+ *  further on, everything up to that quote is hidden behind the same marker.
+ *  A pair that starts inside the hidden stretch and ends past it is still
+ *  emitted, redacted as usual; one that ends inside it is hidden with it. So
+ *  the result never shows more than the first-quote reading alone would, and
+ *  the escape-aware value is hidden as well.
+ *
+ *  Linear: the pattern makes one pass, and the look-aheads for one quote
+ *  character do not overlap -- each stops at the next unescaped quote of its
+ *  kind, and a later value in that quote style opens at or after it. */
+function scrubPairs(s: string, re: RegExp, replace: (match: string, ...groups: string[]) => string): string {
+  let out = "";
+  let pos = 0; // end of the last match
+  let hiddenTo = 0; // text before this index is already behind a marker
+  for (const m of s.matchAll(re)) {
+    const start = m.index;
+    const end = start + m[0].length;
+    let close = -1;
+    const quote = m[3] !== undefined ? "'" : m[4] !== undefined ? '"' : "";
+    if (quote) {
+      // m[0] ends with the closing quote; count the backslashes in front of it.
+      let i = end - 2;
+      while (s[i] === "\\") i--;
+      if ((end - 2 - i) % 2 === 1) close = escapedClose(s, end, quote);
+    }
+    if (end > hiddenTo) {
+      // A pair reaching past the hidden stretch keeps one space in place of
+      // whatever was hidden in front of it.
+      if (start >= hiddenTo) out += s.slice(Math.max(pos, hiddenTo), start);
+      else if (start > pos) out += " ";
+      out += replace(m[0], ...(m.slice(1) as string[]));
+    }
+    pos = end;
+    hiddenTo = Math.max(hiddenTo, close + 1);
+  }
+  return out + s.slice(Math.max(pos, hiddenTo));
+}
+
 /** Blank out credential-shaped substrings before an upstream error excerpt
  *  reaches discover() output.
  *
@@ -391,7 +472,9 @@ const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replace: (match: string, ...g
  *  output as its own line anyway. */
 export function scrubForWarning(msg: string): string {
   let out = msg.replace(/\s+/g, " ");
-  for (const { re, replace } of SECRET_PATTERNS) out = out.replace(re, replace);
+  for (const { re, replace, pairs } of SECRET_PATTERNS) {
+    out = pairs ? scrubPairs(out, re, replace) : out.replace(re, replace);
+  }
   return out;
 }
 

@@ -2668,6 +2668,11 @@ export async function discardBuild(
   home: string,
   opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ ok: true } | GitFailure> {
+  // A deletion keyed on two strings: an empty or dotted one would name the
+  // namespace directory, or the config directory above it, instead of a build.
+  if (!NAMESPACE_RE.test(namespace) || !GIT_COMMIT_RE.test(commit)) {
+    return { ok: false, exitCode: 1, message: "not a git build (bad namespace or commit); nothing was deleted." };
+  }
   const root = gitRoot(home);
   const release = acquireSidecarsLock(root, GIT_LOCK_NAME);
   if (release === null) {
@@ -2706,6 +2711,10 @@ export async function discardUnpinnedBuild(
   home: string,
   opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ removed: boolean; reason?: string }> {
+  // Same guard as discardBuild: never let a malformed pair name a wider tree.
+  if (!NAMESPACE_RE.test(namespace) || !GIT_COMMIT_RE.test(commit)) {
+    return { removed: false, reason: "not a git build (bad namespace or commit)." };
+  }
   const root = gitRoot(home);
   const release = acquireSidecarsLock(root, GIT_LOCK_NAME);
   if (release === null) return { removed: false, reason: lockedMessage(root, "the build was left in place.") };

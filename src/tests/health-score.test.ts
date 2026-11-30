@@ -516,6 +516,145 @@ describe("formatHealthWarning -- credential scrubbing", () => {
     expect(scrubForWarning("export API_KEY='s3cr3t'")).toBe("export API_KEY='<redacted>'");
   });
 
+  it("redacts a quoted value through an escaped quote, not just up to it", () => {
+    // The quoted body stopped at the FIRST quote, escaped or not, so an echoed
+    // JSON/repr body left everything after `\"` behind the marker.
+    expect(scrubForWarning('{"password": "ab\\"cdSECRETTAIL99"}')).toBe('{"password": "<redacted>"}');
+    expect(scrubForWarning('{"api_key":"sk\\"live_abcdefgh12345678"}')).toBe('{"api_key":"<redacted>"}');
+    expect(scrubForWarning("password='ab\\'cdSECRETTAIL99' host=db")).toBe("password='<redacted>' host=db");
+    expect(scrubForWarning('{"token": "ab\\"cd SECRET TAIL", "x":1}')).toBe('{"token": "<redacted>", "x":1}');
+    // An escaped backslash before the closing quote is not an escaped quote.
+    expect(scrubForWarning('{"token":"abc\\\\","x":1}')).toBe('{"token":"<redacted>","x":1}');
+    // A value that only ENDS in a backslash has no escape-aware closing quote;
+    // the first-quote reading still matches it rather than leaking it whole.
+    expect(scrubForWarning("export API_KEY='s3cr3t\\'")).toBe("export API_KEY='<redacted>'");
+  });
+
+  it("keeps redacting the NEXT pair when a quoted value ends in a backslash", () => {
+    // A Windows path or a shell value ending in `\` puts a backslash in front
+    // of its real closing quote. Reading that as an escaped quote ran the value
+    // on to the next pair's OPENING quote, which swallowed that pair's name and
+    // left its value in clear: `pwd="<redacted>"SECRETVALUE99"`.
+    expect(scrubForWarning(String.raw`pwd="C:\proj\" token="SECRETVALUE99"`)).toBe(
+      'pwd="<redacted>" token="<redacted>"',
+    );
+    expect(scrubForWarning(String.raw`export PASSWORD='abc\' API_KEY='zzzSECRET'`)).toBe(
+      "export PASSWORD='<redacted>' API_KEY='<redacted>'",
+    );
+    // Three in a row, each one's backslash pointing at the next one's quote.
+    expect(scrubForWarning(String.raw`PASSWORD='x\' API_KEY='y\' TOKEN='SECRETCHAIN'`)).toBe(
+      "PASSWORD='<redacted>' API_KEY='<redacted>' TOKEN='<redacted>'",
+    );
+    // Both readings at once: the text up to the later quote goes with the
+    // first value, and the pair that starts inside it is still scrubbed.
+    expect(scrubForWarning(String.raw`pwd="a\"SECRETMID token="SECRETEND"`)).toBe(
+      'pwd="<redacted>" token="<redacted>"',
+    );
+    expect(scrubForWarning(String.raw`pwd="a\" token=SECRETBARE "tail"`)).toBe('pwd="<redacted>"tail"');
+  });
+
+  it("lets a pair that is hidden whole still extend the hidden stretch", () => {
+    // `token='b\' "` ends at the first pair's escape-aware closing quote, so it
+    // is not emitted -- but its OWN escape-aware reading runs on to the `'`
+    // after SECRETX9, and that stretch has to be hidden too. The hidden-to
+    // mark therefore moves for every pair, emitted or not.
+    const out = scrubForWarning(String.raw`pwd="a\" token='b\' " c SECRETX9' d`);
+    expect(out).toBe('pwd="<redacted>" d');
+    expect(out).not.toContain("SECRETX9");
+  });
+
+  it("keeps the text after a trailing-backslash value when no quote of its kind follows", () => {
+    // No escape-aware closing quote exists, so nothing past the pair is hidden:
+    // the actionable half of a Windows-path error survives. A quote of the
+    // OTHER kind later on the line is not a closing quote for this value.
+    expect(scrubForWarning(String.raw`password="C:\dir\" then 502 bad gateway`)).toBe(
+      'password="<redacted>" then 502 bad gateway',
+    );
+    expect(scrubForWarning(String.raw`password="C:\dir\" then 'x' 502 bad gateway`)).toBe(
+      "password=\"<redacted>\" then 'x' 502 bad gateway",
+    );
+    expect(scrubForWarning(String.raw`export API_KEY='C:\dir\' then "x" 502 bad gateway`)).toBe(
+      "export API_KEY='<redacted>' then \"x\" 502 bad gateway",
+    );
+  });
+
+  it("emits a pair past the escape-aware closing quote without re-exposing what was hidden", () => {
+    // Inside the hidden stretch the diagnostic pair goes with it; just past the
+    // closing quote the same pair is emitted with its absence clause intact,
+    // and the text between the two quotes (` x`) stays hidden.
+    expect(scrubForWarning(String.raw`pwd="a\" GITHUB_TOKEN: not set" tail`)).toBe('pwd="<redacted>" tail');
+    expect(scrubForWarning(String.raw`pwd="a\" x" GITHUB_TOKEN: not set`)).toBe(
+      'pwd="<redacted>" GITHUB_TOKEN: not set',
+    );
+    expect(scrubForWarning(String.raw`pwd="a\" SECRETMID7" then token=SECRETEND7 x`)).toBe(
+      'pwd="<redacted>" then token=<redacted> x',
+    );
+  });
+
+  it("adds no filler space before a straddling pair that starts where the last one ended", () => {
+    // The one-space filler stands in for hidden text BETWEEN two pairs. With
+    // the name butted against the escaped quote there is nothing between them.
+    expect(scrubForWarning(String.raw`pwd="a\"token="SECRETADJ"`)).toBe('pwd="<redacted>"token="<redacted>"');
+  });
+
+  it("leaves no secret behind across escaped quotes, trailing backslashes and adjacent pairs", () => {
+    // Differential table: every input mixes the two quoted-value readings (a
+    // backslash before a quote is an escape / is the value's last character),
+    // and no token listed for it may survive under either.
+    const table: Array<[string, string[]]> = [
+      [String.raw`pwd="C:\proj\" token="SECRETVALUE99"`, ["SECRETVALUE99", "proj"]],
+      [String.raw`export PASSWORD='abc\' API_KEY='zzzSECRET'`, ["zzzSECRET", "abc"]],
+      [String.raw`{"password": "ab\"cdSECRETTAIL99"}`, ["cdSECRETTAIL99"]],
+      [String.raw`password='ab\'cdSECRETTAIL98' host=db`, ["cdSECRETTAIL98"]],
+      [String.raw`{"token":"abc\\","secret":"SECRETQ5"}`, ["SECRETQ5", "abc"]],
+      [String.raw`pwd="a\"SECRETMID6 token="SECRETEND6"`, ["SECRETMID6", "SECRETEND6"]],
+      [String.raw`pwd="a\" token='SECRET"SPLIT7'`, ["SECRET", "SPLIT7"]],
+      [String.raw`PASSWORD='x\' API_KEY='y\' TOKEN='SECRETCHAIN8'`, ["SECRETCHAIN8"]],
+      [String.raw`token="\" password="SECRETNINE9"`, ["SECRETNINE9"]],
+      [String.raw`{"api_key":"sk\"live_SECRETTEN10"}`, ["SECRETTEN10"]],
+      [String.raw`password="SECRETELEVEN11\"`, ["SECRETELEVEN11"]],
+      [String.raw`export API_KEY='SECRETTWELVE\'`, ["SECRETTWELVE"]],
+      [String.raw`pwd="a\" token=SECRETBARE13 "tail"`, ["SECRETBARE13"]],
+      [String.raw`pwd="a\" token"=SECRETQSEP14`, ["SECRETQSEP14"]],
+      [String.raw`{'password': 'it\'s SECRETFIFTEEN15', 'x': 1}`, ["SECRETFIFTEEN15"]],
+      [String.raw`password="a\\\"SECRETSIXTEEN16"`, ["SECRETSIXTEEN16"]],
+      [String.raw`password="a\\\\" token="SECRETSEVENTEEN17"`, ["SECRETSEVENTEEN17"]],
+      [String.raw`PASSWORD=letmeinSECRET18 API_KEY='x\' SECRET='SECRETTAIL18'`, ["letmeinSECRET18", "SECRETTAIL18"]],
+      [String.raw`pwd="a\" x 'b' token='SECRETNINETEEN19' y" z`, ["SECRETNINETEEN19"]],
+      [String.raw`auth_token: "v\" , secret: "SECRETTWENTY20"`, ["SECRETTWENTY20"]],
+      [String.raw`password='a\' token="b\" api_key='SECRET21A' secret="SECRET21B"`, ["SECRET21A", "SECRET21B"]],
+      [String.raw`token="x\"" password="SECRET22"`, ["SECRET22"]],
+      ["TOKEN='a\\'\nPASSWORD='SECRET23'", ["SECRET23"]],
+      [String.raw`{"password":"a\"b\"cSECRET24"}`, ["cSECRET24"]],
+      [String.raw`password="p\" SECRET25A' api_key='SECRET25B"C' x`, ["SECRET25A", "SECRET25B"]],
+      [String.raw`password='C:\dir\' passphrase="D:\dir\" secret='SECRET26'`, ["SECRET26", "dir"]],
+    ];
+    for (const [input, secrets] of table) {
+      const out = scrubForWarning(input);
+      for (const secret of secrets) expect(out, `${input} -> ${out}`).not.toContain(secret);
+    }
+  });
+
+  it("finds a secret name behind a prefix longer than the bounded scan", () => {
+    // `_` is a word character, so past the 8-segment / 32-char prefix bound
+    // an underscore chain offered no later `\b` to restart from and the value
+    // survived. (A hyphen chain always restarted at the next hyphen.)
+    expect(scrubForWarning("A_B_C_D_E_F_G_H_API_TOKEN=abcd1234secretvalue")).toBe(
+      "A_B_C_D_E_F_G_H_API_TOKEN=<redacted>",
+    );
+    expect(scrubForWarning("A_B_C_D_E_F_G_H_I_J_K_PASSWORD=hunter2")).toBe("A_B_C_D_E_F_G_H_I_J_K_PASSWORD=<redacted>");
+    expect(scrubForWarning("A_B_C_D_E_F_G_H_I_J_K_PASSWORD: hunter2")).toBe(
+      "A_B_C_D_E_F_G_H_I_J_K_PASSWORD: <redacted>",
+    );
+    const long = "X".repeat(33);
+    expect(scrubForWarning(`${long}_TOKEN=abcd1234secretvalue`)).toBe(`${long}_TOKEN=<redacted>`);
+    expect(scrubForWarning(`${long}_PASSWORD=letmein`)).toBe(`${long}_PASSWORD=<redacted>`);
+    expect(scrubForWarning("MY__TOKEN=abcd1234secretvalue")).toBe("MY__TOKEN=<redacted>");
+    // Still no over-scrub: the name has to end the run and meet = or :.
+    const benign = "A_B_C_D_E_F_G_H_I_SSH_AUTH_SOCK=/tmp/ssh-XXXX/agent.123";
+    expect(scrubForWarning(benign)).toBe(benign);
+  });
+
   it("redacts every pair on a line, not just the first", () => {
     // remoteFailureDetail collapses an error to ONE line, so a tail that runs
     // past the next NAME= swallows it. Each pair has to stand on its own.
@@ -550,7 +689,20 @@ describe("formatHealthWarning -- credential scrubbing", () => {
     const bare = "a-".repeat(32_000);
     const kebab = `token=${bare}`;
     const pairs = "token=abc123 ".repeat(20_000);
-    for (const input of [bare, kebab, pairs]) {
+    // A match may also start after any underscore, and a quoted body is read
+    // escape-aware with a fallback; neither may rescan per position.
+    const snake = "a_".repeat(32_000);
+    const quoted = 'token="\\" '.repeat(20_000);
+    const unclosed = `token="${"\\'".repeat(32_000)}`;
+    // A value ending in a backslash looks ahead for the escape-aware closing
+    // quote. Each look must stop at the next pair's quote (or run to the end
+    // of the line once), not rescan the line per pair.
+    const trailing = String.raw`pwd="C:\proj\" token="SECRETVALUE99" `.repeat(4_000);
+    const chained = String.raw`PASSWORD='abc\' `.repeat(8_000);
+    const mixed = `${String.raw`token='x\' `}${String.raw`password="y\" `.repeat(8_000)}`;
+    const noclose = `${String.raw`token="a\" `}${String.raw`pwd='b\' x\' `.repeat(10_000)}`;
+    for (const input of [bare, kebab, pairs, snake, quoted, unclosed, trailing, chained, mixed, noclose]) {
+      expect(input.length).toBeGreaterThanOrEqual(64_000);
       const t0 = performance.now();
       scrubForWarning(input);
       expect(performance.now() - t0, `${input.length} bytes`).toBeLessThan(2000);

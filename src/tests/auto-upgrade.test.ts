@@ -302,12 +302,13 @@ describe("maybeAutoUpgrade", () => {
 // assertions hold on both Windows (\) and POSIX (/) runners.
 // ═══════════════════════════════════════════════════════════════════════
 
-// Only realpathSync is stubbed. renameSync, openSync and writeSync are WRAPPED
-// (real behaviour by default; a per-test mockImplementationOnce lets the steal
-// suite interleave a second stealer between acquireUpgradeLock's stat and its
-// rename, and lets a test fail one create or one pid write) -- the rest of
-// node:fs stays real, which is what lets the lockfile suite below run against
-// a genuine temp directory.
+// Only realpathSync is stubbed. renameSync, openSync, writeSync and closeSync
+// are WRAPPED (real behaviour by default; a per-test mockImplementationOnce
+// lets the steal suite interleave a second stealer between acquireUpgradeLock's
+// stat and its rename, and lets a test fail one create or one pid write;
+// closeSync is wrapped only to be observed -- the memo reader must close the
+// descriptor it opened on every exit) -- the rest of node:fs stays real, which
+// is what lets the lockfile suite below run against a genuine temp directory.
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
@@ -316,11 +317,14 @@ vi.mock("node:fs", async (importOriginal) => {
     renameSync: vi.fn(actual.renameSync),
     openSync: vi.fn(actual.openSync),
     writeSync: vi.fn(actual.writeSync),
+    closeSync: vi.fn(actual.closeSync),
   };
 });
 
 import {
+  closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -329,6 +333,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
@@ -340,6 +345,7 @@ const mockRealpathSync = vi.mocked(realpathSync);
 const mockRenameSync = vi.mocked(renameSync);
 const mockOpenSync = vi.mocked(openSync);
 const mockWriteSync = vi.mocked(writeSync);
+const mockCloseSync = vi.mocked(closeSync);
 
 describe("detectRunningInstallPrefix", () => {
   it("returns the install prefix when argv[1] is inside a node_modules tree", () => {
@@ -1741,6 +1747,41 @@ describe("acquireUpgradeLock", () => {
     expect(attemptedRecentlyAt(dir, ".yaw-mcp-upgrade.lock", "0.47.8", fallback)).toBe(true);
   });
 
+  it("stays silent when the fallback cannot take the attempt memo either -- no throw, no tmp sibling", () => {
+    // recordAttemptAt runs on the serve start path with the prefix lock
+    // already held, so the SECOND failure has to be swallowed just like the
+    // first: a throw there leaves startup's upgrade check dead and the lock
+    // stranded for the stale window. Every other test hands it a fallback dir
+    // it just created. Missing directories stand in for EACCES, as above.
+    const prefix = join(dir, "no-such-prefix");
+    const fallback = join(dir, "no-such-fallback");
+    expect(() => recordAttemptAt(prefix, ".yaw-mcp-upgrade.lock", "0.47.8", fallback)).not.toThrow();
+    expect(readdirSync(dir)).toEqual([]);
+    expect(attemptedRecentlyAt(prefix, ".yaw-mcp-upgrade.lock", "0.47.8", fallback)).toBe(false);
+
+    // Same outcome when both directories exist and take the O_EXCL sibling but
+    // refuse the rename that publishes it: each sibling is removed again, so
+    // the double failure leaves nothing behind in either place. EROFS because
+    // it is not one of the transient win32 errnos the rename retries on.
+    mkdirSync(prefix);
+    mkdirSync(fallback);
+    mockRenameSync.mockClear();
+    mockRenameSync.mockImplementation(() => {
+      throw Object.assign(new Error("EROFS: read-only file system, rename"), { code: "EROFS" });
+    });
+    try {
+      expect(() => recordAttemptAt(prefix, ".yaw-mcp-upgrade.lock", "0.47.8", fallback)).not.toThrow();
+      // Both publishes were really tried: the prefix first, then the fallback.
+      expect(mockRenameSync).toHaveBeenCalledTimes(2);
+    } finally {
+      // Back to the wrapped real renameSync.
+      mockRenameSync.mockReset();
+    }
+    expect(readdirSync(prefix)).toEqual([]);
+    expect(readdirSync(fallback)).toEqual([]);
+    expect(attemptedRecentlyAt(prefix, ".yaw-mcp-upgrade.lock", "0.47.8", fallback)).toBe(false);
+  });
+
   it("steals a lock left behind by a killed process once it goes stale", () => {
     acquireUpgradeLock(dir);
     // Backdate the FILE rather than steering the clock: acquireUpgradeLock
@@ -2247,4 +2288,228 @@ describe("readCheckMemo / writeCheckMemo -- the on-disk check memo", () => {
     expect(readCheckMemo(memo())).toBeNull();
     expect(readCheckMemo(join(dir, "absent.json"))).toBeNull();
   });
+
+  it("degrades to 'no memo' on valid JSON that is not a usable memo object, instead of throwing", () => {
+    // A truncated or foreign write can leave a JSON scalar behind, and the
+    // shape is judged OUTSIDE the read's try: reading `.at` off `null` there
+    // would throw a TypeError out of the memo read into server startup, where
+    // every other bad memo just means "do the work".
+    const fallback = join(dir, "fallback-tmp");
+    mkdirSync(fallback);
+    const attempt = join(dir, "up.lock.attempt");
+    for (const content of ["null", "42", '"0.47.8"', "[]", "true"]) {
+      writeFileSync(memo(), content);
+      expect(readCheckMemo(memo()), content).toBeNull();
+      writeFileSync(attempt, content);
+      expect(attemptedRecentlyAt(dir, "up.lock", "0.47.8", fallback), content).toBe(false);
+    }
+    // An object whose `at` is not a number has no age: it is no memo at all,
+    // not one whose NaN age slips past both the expiry and the skew check.
+    for (const at of ["now", String(Date.now()), null, true, {}]) {
+      writeFileSync(memo(), JSON.stringify({ at, latest: "0.47.8" }));
+      expect(readCheckMemo(memo()), `at=${JSON.stringify(at)}`).toBeNull();
+    }
+    writeFileSync(memo(), JSON.stringify({ latest: "0.47.8" }));
+    expect(readCheckMemo(memo())).toBeNull();
+  });
+
+  /** How many times the descriptor the memo read opened on `path` was closed.
+   *  Clear both mocks before the read under test: descriptor numbers are
+   *  reused, so only calls made by that one read may be counted. */
+  const closesOfMemoFd = (path: string): number => {
+    const opened = mockOpenSync.mock.calls.findIndex(([p]) => p === path);
+    expect(opened, "the memo was never opened").toBeGreaterThanOrEqual(0);
+    const fd = mockOpenSync.mock.results[opened].value as number;
+    return mockCloseSync.mock.calls.filter(([closed]) => closed === fd).length;
+  };
+  const clearFdMocks = (): void => {
+    mockOpenSync.mockClear();
+    mockCloseSync.mockClear();
+  };
+
+  it("closes the memo's descriptor when the content does not parse, as it does on a good read", () => {
+    // A handle left open on the memo is what makes the NEXT publish's rename
+    // fail EPERM/EBUSY on Windows -- so a rejected memo must not become one
+    // this process can never replace.
+    writeFileSync(memo(), "{not json");
+    clearFdMocks();
+    expect(readCheckMemo(memo())).toBeNull();
+    expect(closesOfMemoFd(memo())).toBe(1);
+
+    writeFileSync(memo(), JSON.stringify({ at: Date.now(), latest: "0.47.8" }));
+    clearFdMocks();
+    expect(readCheckMemo(memo())).toEqual({ latest: "0.47.8" });
+    expect(closesOfMemoFd(memo())).toBe(1);
+  });
+
+  // The memos sit at computable names in a tmpdir that, on a shared POSIX
+  // box, every local user can create files in. Another user's file there is
+  // not this user's memo, whatever it says.
+  describe("a memo this user did not write", () => {
+    const realGetuid = Object.getOwnPropertyDescriptor(process, "getuid");
+
+    afterEach(() => {
+      if (realGetuid) Object.defineProperty(process, "getuid", realGetuid);
+      else delete (process as { getuid?: unknown }).getuid;
+    });
+
+    /** Run as a uid that owns none of the files this test wrote. Stubbed
+     *  rather than skipped off POSIX: Windows has no getuid at all and stat
+     *  reports uid 0 there, so the stub exercises the same comparison. */
+    const asAnotherUser = (owner: number): void => {
+      Object.defineProperty(process, "getuid", { configurable: true, value: () => owner + 1 });
+    };
+
+    it("ignores a check memo owned by another uid -- a planted 'unreachable' cannot pin a stale version", () => {
+      writeFileSync(memo(), JSON.stringify({ at: Date.now(), latest: null }));
+      expect(readCheckMemo(memo())).toEqual({ latest: null });
+      asAnotherUser(lstatSync(memo()).uid);
+      expect(readCheckMemo(memo())).toBeNull();
+    });
+
+    it("closes the descriptor of a memo it rejects for its owner", () => {
+      // The owner check returns from INSIDE the block that holds the
+      // descriptor, before anything is read off it.
+      writeFileSync(memo(), JSON.stringify({ at: Date.now(), latest: null }));
+      asAnotherUser(lstatSync(memo()).uid);
+      clearFdMocks();
+      expect(readCheckMemo(memo())).toBeNull();
+      expect(closesOfMemoFd(memo())).toBe(1);
+    });
+
+    it("ignores an attempt memo owned by another uid, in the prefix and in the fallback alike", () => {
+      const fallback = join(dir, "fallback-tmp");
+      mkdirSync(fallback);
+      recordAttemptAt(dir, "up.lock", "0.47.8", fallback);
+      recordAttemptAt(join(dir, "no-such-prefix"), "up.lock", "0.47.8", fallback);
+      expect(attemptedRecentlyAt(dir, "up.lock", "0.47.8", fallback)).toBe(true);
+      expect(attemptedRecentlyAt(join(dir, "no-such-prefix"), "up.lock", "0.47.8", fallback)).toBe(true);
+      asAnotherUser(lstatSync(join(dir, "up.lock.attempt")).uid);
+      expect(attemptedRecentlyAt(dir, "up.lock", "0.47.8", fallback)).toBe(false);
+      expect(attemptedRecentlyAt(join(dir, "no-such-prefix"), "up.lock", "0.47.8", fallback)).toBe(false);
+    });
+  });
+
+  describe("a transient win32 errno on the rename that publishes the memo", () => {
+    // On Windows, renaming onto an existing memo fails EPERM (also EBUSY /
+    // EACCES) while another process has it open -- a second pane reading it.
+    // The errno is injected because nothing a test can arrange holds that
+    // window open; the platform is pinned because the retry is win32-only and
+    // reads process.platform at call time.
+    const eperm = (): NodeJS.ErrnoException =>
+      Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+    const onPlatform = <T>(platform: NodeJS.Platform, fn: () => T): T => {
+      const original = Object.getOwnPropertyDescriptor(process, "platform");
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+      try {
+        return fn();
+      } finally {
+        if (original) Object.defineProperty(process, "platform", original);
+      }
+    };
+    /** renameSync calls whose destination is `target`, ignoring any other. */
+    const renamesOnto = (target: string): number => mockRenameSync.mock.calls.filter(([, to]) => to === target).length;
+    const tmpSiblings = (): string[] => readdirSync(dir).filter((f) => f.includes(".tmp-"));
+
+    beforeEach(() => {
+      mockRenameSync.mockClear();
+    });
+
+    afterEach(() => {
+      // Back to the wrapped real renameSync, dropping any unconsumed *Once.
+      mockRenameSync.mockReset();
+    });
+
+    it("retries on win32 and lands the memo once the reader lets go", () => {
+      writeCheckMemo(memo(), "0.47.7");
+      mockRenameSync.mockClear();
+      for (let i = 0; i < 2; i++) {
+        mockRenameSync.mockImplementationOnce(() => {
+          throw eperm();
+        });
+      }
+      onPlatform("win32", () => writeCheckMemo(memo(), "0.47.8"));
+      expect(renamesOnto(memo())).toBe(3);
+      expect(readCheckMemo(memo())).toEqual({ latest: "0.47.8" });
+      expect(tmpSiblings()).toEqual([]);
+    });
+
+    it("gives up after a bounded number of tries: sibling removed, error surfaced, target untouched", () => {
+      const fallback = join(dir, "fallback-tmp");
+      mkdirSync(fallback);
+      const primary = join(dir, "up.lock.attempt");
+      recordAttemptAt(dir, "up.lock", "0.47.7", fallback);
+      const before = readFileSync(primary, "utf8");
+      mockRenameSync.mockClear();
+      const realRenameSync = mockRenameSync.getMockImplementation() as typeof renameSync;
+      mockRenameSync.mockImplementation((from, to) => {
+        if (to === primary) throw eperm();
+        realRenameSync(from, to);
+      });
+      onPlatform("win32", () => recordAttemptAt(dir, "up.lock", "0.47.8", fallback));
+      expect(renamesOnto(primary)).toBe(4);
+      // Never written in place: the old memo is byte-for-byte what it was.
+      expect(readFileSync(primary, "utf8")).toBe(before);
+      expect(tmpSiblings()).toEqual([]);
+      // The throw reached recordAttemptAt, which is what sends it to the fallback.
+      expect(readdirSync(fallback)).toHaveLength(1);
+      expect(attemptedRecentlyAt(dir, "up.lock", "0.47.8", fallback)).toBe(true);
+    });
+
+    it("does not retry off win32", () => {
+      writeCheckMemo(memo(), "0.47.7");
+      mockRenameSync.mockClear();
+      mockRenameSync.mockImplementationOnce(() => {
+        throw eperm();
+      });
+      onPlatform("linux", () => writeCheckMemo(memo(), "0.47.8"));
+      expect(renamesOnto(memo())).toBe(1);
+      expect(readCheckMemo(memo())).toEqual({ latest: "0.47.7" });
+      expect(tmpSiblings()).toEqual([]);
+    });
+  });
+
+  // Creating a symlink needs a privilege on Windows that CI runners and most
+  // developer machines lack, so probe rather than assume.
+  const symlinksAvailable = ((): boolean => {
+    const probe = mkdtempSync(join(tmpdir(), "yaw-mcp-check-memo-probe-"));
+    try {
+      symlinkSync(join(probe, "target"), join(probe, "link"), "file");
+      return true;
+    } catch {
+      return false;
+    } finally {
+      rmSync(probe, { recursive: true, force: true });
+    }
+  })();
+
+  it.skipIf(!symlinksAvailable)("replaces a symlink planted at the memo path instead of writing through it", () => {
+    const victim = join(dir, "victim.txt");
+    writeFileSync(victim, "precious\n");
+    symlinkSync(victim, memo(), "file");
+    writeCheckMemo(memo(), "0.47.8");
+    expect(readFileSync(victim, "utf8")).toBe("precious\n");
+    expect(lstatSync(memo()).isSymbolicLink()).toBe(false);
+    expect(readCheckMemo(memo())).toEqual({ latest: "0.47.8" });
+
+    // The attempt memo's two writes go the same way.
+    const fallback = join(dir, "fallback-tmp");
+    mkdirSync(fallback);
+    symlinkSync(victim, join(dir, "up.lock.attempt"), "file");
+    recordAttemptAt(dir, "up.lock", "0.47.8", fallback);
+    expect(readFileSync(victim, "utf8")).toBe("precious\n");
+    expect(attemptedRecentlyAt(dir, "up.lock", "0.47.8", fallback)).toBe(true);
+    // No tmp sibling is left behind by either write.
+    expect(readdirSync(dir).filter((f) => f.includes(".tmp-"))).toEqual([]);
+  });
+
+  it.skipIf(!symlinksAvailable || process.platform === "win32")(
+    "does not read a memo through a symlink (POSIX: O_NOFOLLOW)",
+    () => {
+      const real = join(dir, "real.json");
+      writeFileSync(real, JSON.stringify({ at: Date.now(), latest: "0.47.8" }));
+      symlinkSync(real, memo(), "file");
+      expect(readCheckMemo(memo())).toBeNull();
+    },
+  );
 });

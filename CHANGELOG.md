@@ -17,6 +17,19 @@ The pin is trusted only when its entry still exists, classifies as the app-bundl
 **Added -- doctor's COPIES section**
 
 `yaw-mcp doctor` lists every yaw-mcp copy the machine runs: the bundled one (from the pin), the one doctor runs from, and the tree each client's `oam run` entry launches, each with its `package.json` version. A global or bundled running copy, or a client's tree, on a different version from the bundled one is a warning (exit 2) naming the copy and the command that aligns it; npx and project copies are listed but not compared, since Yaw Terminal does not align them. `doctor --json` carries the same data as `copies`, and each client row gains `launchOamEntry`. On a Yaw Terminal machine the UPGRADE AVAILABLE hint for a global copy points at updating Yaw Terminal (or `upgrade --run --latest`) instead of `upgrade --run`, which would only realign it.
+
+**Fixed -- ten low-severity hardening fixes from a security read-through**
+
+The diagnostic scrubber no longer misses a secret name behind nine or more underscore-joined segments or a segment over 32 characters, and a quoted value containing an escaped quote is redacted through its real closing quote instead of leaking everything after the escape (`{"password": "ab\"cd..."}`); when the two readings of a quoted value disagree, both are hidden, so nothing v1.2.0 redacted is shown. Text that can come from a cloned repo, a remote catalog or an errno message is neutralised before it reaches the terminal: the path in `import`'s "Remove those entries from ..." prompt, the trust-store and project-file error lines in `yaw-mcp trust`, the catalog's stale-snapshot note (which now prints the parsed date, never the remote text), and every CLI warning or error line (control, bidi and zero-width characters become `?`; a newline or tab becomes a space, so one record is one line -- the server's structured log is unchanged). The auto-upgrade memos are no longer read or written through a symlink planted at their predictable temp-dir name, and on POSIX a memo owned by another user is ignored. Writing to a project `bundles.json` takes the trust verdict and the merge from one read of the file, so bytes swapped in between cannot be merged and re-trusted. The foundry email scrub is linear (a 40,000-character run of dashes took about five seconds) with unchanged matches for a local part up to 64 characters. `discardBuild` and `discardUnpinnedBuild` refuse a malformed namespace or commit.
+
+**Changed -- more agent sessions are recognised by the recovery-code gate, and it names the variable**
+
+A recovery code is never displayed in an AI agent session, and `reset` / `rotate` / `recover` refuse there without `--force` or `--no-recovery`. The gate knew `CLAUDECODE` and `AI_AGENT`; it now also recognises `CLAUDE_CODE`, `CURSOR_AGENT`, `CODEX_SANDBOX`, `CODEX_THREAD_ID`, `GEMINI_CLI`, `OPENCODE` and `AUGMENT_AGENT` (a marker set to an empty value does not count). The "no recovery code was created" notice now says which variable triggered it, the `--json` warning carries it as `variable`, and `secrets --help` lists the names. A harness that sets none of these should export `AI_AGENT`; a human at a terminal who is caught by one can unset it for the command.
+
+**Fixed -- `update` and `add --git --project` no longer say nothing changed when the write landed but the trust re-grant failed**
+
+When a project `bundles.json` was written and re-granting its trust then failed, `update` printed "The pin did not move" (or "could NOT be written ... Nothing was changed") although the pin had moved and the file was now untrusted. Both commands now say the file was written, that it is untrusted, and to run `yaw-mcp trust`.
+
 ## 1.2.0
 
 **Added -- a vault unlock is remembered on the device, so a new session no longer asks for the passphrase**
