@@ -89,6 +89,15 @@ When a client already has a different `mcp` entry, `install` asks on a terminal 
 
 > The launch entry is keyed `"mcp"`, so its tools surface under the `mcp__mcp__` namespace. Installs made before the rename used `"mcp.hosting"` / `"yaw-mcp"`; `yaw-mcp install` detects and migrates those.
 
+### On a Yaw Terminal machine
+
+[Yaw Terminal](https://yaw.sh) ships its own copy of yaw-mcp, and it keeps the global `yaw-mcp` CLI installed and on that **same version**: at each launch it installs the global copy if it is missing and moves it to the bundled version if it differs -- up or down. Yaw Terminal records which copy it ships in `bundled-pin.json` in yaw-mcp's cache directory (`%LOCALAPPDATA%\yaw-mcp\Cache` on Windows, `~/Library/Caches/yaw-mcp` on macOS, `$XDG_CACHE_HOME/yaw-mcp` or `~/.cache/yaw-mcp` elsewhere), and yaw-mcp reads it:
+
+- `yaw-mcp upgrade --run` and the background self-upgrade move a global install (npm, pnpm or bun) to exactly that version instead of npm's latest, and do nothing when it already matches. `yaw-mcp upgrade --run --latest` installs npm's latest anyway; Yaw Terminal moves it back at its next launch unless its global-sync setting is off. To get a newer yaw-mcp, update Yaw Terminal.
+- `yaw-mcp doctor` lists every copy the machine runs under COPIES -- the bundled one, the one doctor runs from, and the tree each client's `oam run` entry launches -- and warns (exit 2) about any that is on a different version from the bundled one.
+
+The pin is used only when the copy it names is still there, inside a Yaw Terminal app bundle, and its `package.json` is `@yawlabs/mcp`; the version comes from that `package.json`. On a machine without Yaw Terminal there is no pin, so nothing changes: `npm i -g @yawlabs/mcp` is the install, and `upgrade` and the self-upgrade follow npm's latest.
+
 ### Manual install
 
 The JSON shape (top-level `mcpServers`, except VS Code uses `servers` in `.vscode/mcp.json`):
@@ -243,7 +252,7 @@ It gets the same policy a proxied call gets: a disabled server, one your project
 
 ```bash
 yaw-mcp bundles [list|match] [--json]  # browse curated bundles; match partitions against your enabled servers
-yaw-mcp upgrade [--run] [--json]       # show (or run) the command that bumps @yawlabs/mcp
+yaw-mcp upgrade [--run] [--latest] [--json]   # show (or run) the command that bumps @yawlabs/mcp
 yaw-mcp heal [--dry-run] [--json]      # re-point yaw-mcp client entries whose launch file an app upgrade deleted (runs at startup too)
 yaw-mcp reset-learning                 # delete ~/.yaw-mcp/state.json: cross-session learning, cached tool lists, pack history
 yaw-mcp completion <bash|zsh|fish|powershell>   # print a shell-completion script

@@ -17,6 +17,13 @@
 //   - bundled-app (inside Yaw Terminal): only an app update can refresh
 //     it; logged, never touched.
 //
+// On a Yaw Terminal machine (a valid bundled-copy pin, bundled-pin.ts) a
+// global install's target is the version Yaw bundles instead of npm's latest:
+// no registry fetch, nothing to do when the copy already matches, and an
+// exact-version install -- upgrade OR downgrade -- when it does not. That is
+// what stops this check from moving the global copy past the bundled one,
+// which Yaw would only revert at its next launch.
+//
 // Never blocks serving: the registry fetch has a short timeout, the npm
 // spawn's stdio is ignored (no parent I/O contention), and the whole
 // thing is fire-and-forget. A failure is a no-op -- worst case the user
@@ -118,6 +125,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { isWin32TransientFsError } from "./atomic-write.js";
+// bundled-pin.ts imports upgrade-cmd only, never this module, so this is a
+// plain static import.
+import { type BundledPin, defaultReadBundledPin } from "./bundled-pin.js";
 import { stripInternalSecretsFromEnv } from "./internal-secret-env.js";
 import { log } from "./logger.js";
 import { isFeatureDisabled, isTestSandbox } from "./opt-out-env.js";
@@ -132,12 +142,15 @@ import {
   comparablePath,
   detectInstallMethod,
   detectSea,
+  exactPackageSpec,
   fetchLatestVersion,
   GLOBAL_UPGRADE_METHODS,
   globalNpmMarkerIsUnanchored,
   globalUpgradeCommandLineForTool,
+  type InstallMethod,
   NPX_LATEST_CAVEAT,
   npmGlobalPrefix,
+  UPGRADE_PACKAGE_SPEC,
   upgradeSpawnSpec,
 } from "./upgrade-cmd.js";
 
@@ -873,6 +886,9 @@ export interface AutoUpgradeDeps {
   attemptedRecentlyImpl?: (dir: string, lockName: string, version: string) => boolean;
   /** Test hook: replace the recorder for a background upgrade attempt. */
   recordAttemptImpl?: (dir: string, lockName: string, version: string) => void;
+  /** Test hook: replace the bundled-pin read (defaultReadBundledPin, which
+   *  answers null under a test harness). Null means "no valid pin". */
+  bundledPinImpl?: () => BundledPin | null;
 }
 
 function defaultSpawn(cmd: string, args: string[], onDone: () => void = () => {}): void {
@@ -893,8 +909,15 @@ function defaultSpawn(cmd: string, args: string[], onDone: () => void = () => {}
   // The corrective command the user should run for their tool comes from the
   // same whitelist table the spawn argv did (upgrade-cmd's UPGRADE_COMMANDS),
   // keyed by tool because that is all this function is handed. Null only for
-  // a tool the table does not know, which maybeAutoUpgrade never passes.
-  const correctiveCmd = globalUpgradeCommandLineForTool(cmd);
+  // a tool the table does not know, which maybeAutoUpgrade never passes. The
+  // package spec is the spawn's own last arg (upgradeSpawnSpec always puts it
+  // there), so a failed alignment to the bundled version is retried as that
+  // same exact version, not as `@latest`.
+  const lastArg = args[args.length - 1];
+  const correctiveCmd = globalUpgradeCommandLineForTool(
+    cmd,
+    lastArg?.startsWith("@yawlabs/mcp@") ? lastArg : UPGRADE_PACKAGE_SPEC,
+  );
 
   const child = spawn(cmd, args, {
     stdio: "ignore",
@@ -994,6 +1017,22 @@ export async function maybeAutoUpgrade(deps: AutoUpgradeDeps = {}): Promise<void
   // second-guessed by an env var.
   if (method === "local-node-modules" && runsUnderNpmConfigPrefix(argvPath, deps.env)) method = "global-npm";
 
+  // On a Yaw Terminal machine a GLOBAL copy's target is the version Yaw
+  // bundles (bundled-pin.ts), never npm's latest: Yaw keeps the two copies on
+  // one version, and a background `@latest` install here is exactly how the
+  // global copy used to drift past the bundled one. The target is local, so
+  // the registry is not asked at all, and a copy already on it stops here.
+  // A copy on another version -- behind OR ahead -- is aligned below with the
+  // same lock, memo and prefix gates as an upgrade. Read only for the global
+  // methods: no other method spawns anything.
+  const pin = GLOBAL_UPGRADE_METHODS.includes(method) ? (deps.bundledPinImpl ?? defaultReadBundledPin)() : null;
+  if (pin !== null) {
+    const plan = buildUpgradePlan({ current, latest: null, method, bundled: pin.version });
+    if (!plan.stale) return;
+    installGlobalCopy({ deps, method, argvPath, current, target: pin.version, bundled: true });
+    return;
+  }
+
   // Throttle the registry probe itself. The lock below is acquired well AFTER
   // the fetch, so it never covered it: without this, every serve start hits
   // registry.npmjs.org. A fresh memo carries the ANSWER, so a repeated start
@@ -1017,164 +1056,9 @@ export async function maybeAutoUpgrade(deps: AutoUpgradeDeps = {}): Promise<void
   const plan = buildUpgradePlan({ current, latest, method });
   if (!plan.stale) return;
 
-  // Global installs self-upgrade with their OWNING tool -- same whitelist
-  // as `upgrade --run` (exactly our package, fixed args).
-  //
-  // For npm specifically, we resolve the prefix from the RUNNING install
-  // (argv[1] -> walk up to node_modules parent) and pass it explicitly
-  // via `--prefix <dir>` so the upgrade lands in the same tree the
-  // client just spawned us from -- not whatever `npm prefix -g` reports.
-  // The two can drift (nvm, multiple Node versions, custom prefixes, the
-  // bundled-Node Yaw Terminal ships), in which case installing into
-  // npm's reported prefix is a no-op for the running copy.
-  const rawPrefix = method === "global-npm" ? detectRunningInstallPrefix(argvPath) : null;
-  // A global-npm verdict with NO prefix: the path that classified sits in a
-  // global node_modules, and the file it resolves to sits in no node_modules
-  // at all, or does not resolve (detectRunningInstallPrefix answers null for a
-  // realpath that throws too). The first is an `npm link`ed checkout reached
-  // through the global shim -- a literal global-npm path is never
-  // re-classified, so the realpath second chance above does not catch it. The
-  // second can be a genuine global install, which is why the log line below
-  // names both causes rather than diagnosing a link.
-  // Without a prefix the spawn below would be a bare `npm install -g`, into
-  // whatever prefix npm is configured with: for the linked checkout that
-  // REPLACES the link with the registry package, and for anything else it is
-  // not provably the tree this copy runs from. Nobody is asked before that
-  // spawn, so do not make it.
-  if (method === "global-npm" && rawPrefix === null) {
-    log(
-      "info",
-      "yaw-mcp is out of date; not upgrading in the background: the running copy could not be traced to a file inside a node_modules tree, so there is no install prefix to upgrade in place. Either it is a linked checkout (`npm link`), which a global install would replace rather than update, or its path could not be resolved. For a linked checkout, update the checkout it links to; otherwise run `npm install -g @yawlabs/mcp@latest` to install the published package.",
-      { current, latest, method },
-    );
-    return;
-  }
-  // The `npm` and `bin` path markers classify on a directory NAME alone, so a
-  // project directory called `npm` or `bin` that holds
-  // node_modules/@yawlabs/mcp reads as a global install and rawPrefix is that
-  // project directory -- the `-g --prefix <project>` write the anchored lib
-  // markers exist to rule out. Nobody is asked before this spawn, so for those
-  // two markers a second signal is required: the bin shim npm writes into the
-  // prefix root of a real `<prefix>/node_modules` global. A project tree keeps
-  // its shims in node_modules/.bin instead. Without it, say so and stop --
-  // and give the manual remedies here rather than pointing at `yaw-mcp
-  // upgrade`, whose printed command (plain `npm install -g`) does not update
-  // this copy either.
-  if (rawPrefix !== null && !(deps.confirmGlobalPrefixImpl ?? defaultConfirmGlobalPrefix)(argvPath, rawPrefix)) {
-    log(
-      "info",
-      `yaw-mcp is out of date; not upgrading in the background: ${PREFIX_REFUSED_REASON}. The copy at ${rawPrefix} was not updated. ${prefixRefusedRemedies(rawPrefix)}`,
-      { current, latest, method, prefix: rawPrefix },
-    );
-    return;
-  }
-  // The npm spawn below runs with `shell: true` on win32 (npm is npm.cmd and
-  // Node refuses to spawn a .cmd without a shell). With a shell, argv is
-  // joined on spaces and NOT quoted -- so an unquoted prefix containing a
-  // space was split into two tokens:
-  //   passed:   C:\Users\Jeff Smith\AppData\Roaming\npm
-  //   npm saw:  --prefix C:\Users\Jeff   +   a stray positional
-  // npm then installs into the wrong tree, leaving the running copy stale --
-  // exactly the silent no-op `--prefix` exists to prevent. This is not exotic:
-  // C:\Users\<First Last>\AppData\Roaming\npm is npm's DEFAULT Windows global
-  // prefix, so any account with a space in its name hit it on every stale
-  // startup. Quote for the shell we actually invoke.
-  const quotedPrefix = rawPrefix === null ? null : quoteShellArgIfNeeded(rawPrefix);
-  // One whitelist for every spawn surface (upgrade-cmd's UPGRADE_COMMANDS):
-  // `--prefix` is inserted only for global-npm, and only when the prefix
-  // survived quoting -- a null quotedPrefix drops the flag rather than emit a
-  // mangled command line, and pnpm/bun never get one (rawPrefix is null there).
-  const globalSpec = GLOBAL_UPGRADE_METHODS.includes(method) ? upgradeSpawnSpec(method, quotedPrefix) : null;
-  if (globalSpec) {
-    // Serialize concurrent background installs into one prefix. N MCP clients
-    // starting at once each reach this line with the same verdict; without the
-    // lock they each fire `npm install -g` at the same tree. Losing the race
-    // is not a failure -- the winner's install is the one this process would
-    // have run, and the next client restart picks it up either way.
-    //
-    // The lock lives in the prefix being written to, so two processes contend
-    // only when they would actually collide. pnpm/bun have no detected prefix
-    // (that walk is global-npm only), so they fall back to the temp dir -- and
-    // there the NAME has to carry the scope the directory no longer does. With
-    // one fixed name, pnpm, bun and a prefix-less global npm (which no longer
-    // reaches this spawn at all -- see the rawPrefix check above) all contended
-    // on a single `${tmpdir()}/.yaw-mcp-upgrade.lock`, and on a shared POSIX box
-    // another user's lock could be neither taken nor stolen. Tool + uid in the
-    // filename restores "one lock per tool family per user".
-    //
-    // When rawPrefix was detected but quotedPrefix is null (an unquotable
-    // win32 path), the lock dir is where we WOULD install, not where npm
-    // will: `--prefix` was dropped from the argv, so npm writes into its own
-    // configured prefix while the lock and the attempt memo sit in the
-    // running copy's. The lock still serializes every yaw-mcp that detected
-    // this same prefix -- which is every copy a client spawns from this tree
-    // -- so two of them cannot run npm at once; it just cannot contend with a
-    // writer that locked npm's prefix directly.
-    const lockDir = rawPrefix ?? tmpdir();
-    const lockName =
-      rawPrefix === null ? `.yaw-mcp-upgrade-${globalSpec.cmd}-${process.getuid?.() ?? "win"}.lock` : UPGRADE_LOCK_NAME;
-    // A permanently failing upgrade (EACCES on a sudo-installed global is the
-    // classic) fails again on every start, so re-spawning a full install each
-    // time buys nothing. Checked BEFORE the lock -- taking a lock for work we
-    // are not going to do would make every other pane skip for nothing.
-    if ((deps.attemptedRecentlyImpl ?? defaultAttemptedRecently)(lockDir, lockName, latest)) {
-      log("info", "yaw-mcp self-upgrade: this upgrade was already attempted recently; not retrying yet", {
-        current,
-        latest,
-        tool: globalSpec.cmd,
-        lockDir,
-      });
-      return;
-    }
-    const releaseLock = (deps.acquireLockImpl ?? defaultAcquireLock)(lockDir, lockName);
-    if (releaseLock === null) {
-      log("info", "yaw-mcp self-upgrade: another process is already upgrading this install; skipping this one", {
-        current,
-        latest,
-        tool: globalSpec.cmd,
-        lockDir,
-      });
-      return;
-    }
-    log("info", "yaw-mcp is out of date; upgrading the global install in the background", {
-      current,
-      latest,
-      tool: globalSpec.cmd,
-      // The RAW prefix, not the shell-quoted argv form -- a log field is read
-      // by a human, and stray quotes read as part of the path. Omitted when
-      // quoting failed, because then no `--prefix` was passed at all and npm
-      // resolves its own prefix.
-      prefix: quotedPrefix === null ? undefined : (rawPrefix ?? undefined),
-    });
-    // If we have a detected prefix AND can cheaply discover npm's
-    // configured global prefix, warn when they differ -- the user
-    // likely has a multi-prefix setup and may be confused why one
-    // copy updates while another stays stale. Best-effort, async,
-    // never blocks the upgrade itself. Gated on quotedPrefix because the
-    // warning claims we install into the running prefix, which is only true
-    // when the `--prefix` flag actually survived quoting.
-    if (method === "global-npm" && rawPrefix !== null && quotedPrefix !== null) {
-      // Fire-and-forget WITH a rejection sink. The default probe never
-      // rejects, but an injected npmPrefixImpl (or a future comparablePath
-      // that throws) would otherwise become an unhandled rejection inside
-      // serve, which Node terminates the process on.
-      compareWithNpmPrefix(rawPrefix, deps.npmPrefixImpl).catch(() => {});
-    }
-    // Record the attempt BEFORE the spawn, not after it settles: the failure
-    // this memo exists for (a torn-down process tree, a synchronous throw) is
-    // exactly the one that never reaches a completion handler.
-    (deps.recordAttemptImpl ?? defaultRecordAttempt)(lockDir, lockName, latest);
-    try {
-      (deps.spawnImpl ?? defaultSpawn)(globalSpec.cmd, globalSpec.args, releaseLock);
-    } catch (err) {
-      // A synchronous spawn throw would otherwise leave the lock held for the
-      // full stale window, suppressing the next N startups' upgrade for a
-      // failure that already happened.
-      releaseLock();
-      log("warn", `yaw-mcp self-upgrade: could not start ${globalSpec.cmd}`, {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+  // Global installs self-upgrade with their OWNING tool (installGlobalCopy).
+  if (GLOBAL_UPGRADE_METHODS.includes(method)) {
+    installGlobalCopy({ deps, method, argvPath, current, target: latest, bundled: false });
     return;
   }
 
@@ -1244,5 +1128,189 @@ export async function maybeAutoUpgrade(deps: AutoUpgradeDeps = {}): Promise<void
         method,
       },
     );
+  }
+}
+
+/** The global-install half of maybeAutoUpgrade, shared by its two targets:
+ *  npm's latest (a stale copy, `bundled: false`) and the version Yaw Terminal
+ *  bundles (`bundled: true`, either direction). Only the target and the
+ *  package spec differ; every gate -- the prefix trace, the name-only-marker
+ *  check, the attempt memo, the lock -- is the same code for both. */
+function installGlobalCopy(opts: {
+  deps: AutoUpgradeDeps;
+  method: InstallMethod;
+  argvPath: string | undefined;
+  current: string;
+  target: string;
+  bundled: boolean;
+}): void {
+  const { deps, method, argvPath, current, target, bundled } = opts;
+  // The exact spec for a bundled target. bundled-pin.ts already validated the
+  // version; should it ever not be exact, nothing is spawned rather than a
+  // raw string spliced onto a shell command line.
+  const exact = bundled ? exactPackageSpec(target) : null;
+  if (bundled && exact === null) return;
+  const packageSpec = exact ?? UPGRADE_PACKAGE_SPEC;
+  // Log fields keep their historical `latest` key for an upgrade.
+  const versions = bundled ? { current, bundled: target } : { current, latest: target };
+  const outOfDate = bundled ? "differs from the copy Yaw Terminal bundles" : "is out of date";
+  // Global installs self-upgrade with their OWNING tool -- same whitelist
+  // as `upgrade --run` (exactly our package, fixed args).
+  //
+  // For npm specifically, we resolve the prefix from the RUNNING install
+  // (argv[1] -> walk up to node_modules parent) and pass it explicitly
+  // via `--prefix <dir>` so the upgrade lands in the same tree the
+  // client just spawned us from -- not whatever `npm prefix -g` reports.
+  // The two can drift (nvm, multiple Node versions, custom prefixes, the
+  // bundled-Node Yaw Terminal ships), in which case installing into
+  // npm's reported prefix is a no-op for the running copy.
+  const rawPrefix = method === "global-npm" ? detectRunningInstallPrefix(argvPath) : null;
+  // A global-npm verdict with NO prefix: the path that classified sits in a
+  // global node_modules, and the file it resolves to sits in no node_modules
+  // at all, or does not resolve (detectRunningInstallPrefix answers null for a
+  // realpath that throws too). The first is an `npm link`ed checkout reached
+  // through the global shim -- a literal global-npm path is never
+  // re-classified, so the realpath second chance above does not catch it. The
+  // second can be a genuine global install, which is why the log line below
+  // names both causes rather than diagnosing a link.
+  // Without a prefix the spawn below would be a bare `npm install -g`, into
+  // whatever prefix npm is configured with: for the linked checkout that
+  // REPLACES the link with the registry package, and for anything else it is
+  // not provably the tree this copy runs from. Nobody is asked before that
+  // spawn, so do not make it.
+  if (method === "global-npm" && rawPrefix === null) {
+    log(
+      "info",
+      `yaw-mcp ${outOfDate}; not upgrading in the background: the running copy could not be traced to a file inside a node_modules tree, so there is no install prefix to upgrade in place. Either it is a linked checkout (\`npm link\`), which a global install would replace rather than update, or its path could not be resolved. For a linked checkout, update the checkout it links to; otherwise run \`npm install -g ${packageSpec}\` to install the published package.`,
+      { ...versions, method },
+    );
+    return;
+  }
+  // The `npm` and `bin` path markers classify on a directory NAME alone, so a
+  // project directory called `npm` or `bin` that holds
+  // node_modules/@yawlabs/mcp reads as a global install and rawPrefix is that
+  // project directory -- the `-g --prefix <project>` write the anchored lib
+  // markers exist to rule out. Nobody is asked before this spawn, so for those
+  // two markers a second signal is required: the bin shim npm writes into the
+  // prefix root of a real `<prefix>/node_modules` global. A project tree keeps
+  // its shims in node_modules/.bin instead. Without it, say so and stop --
+  // and give the manual remedies here rather than pointing at `yaw-mcp
+  // upgrade`, whose printed command (plain `npm install -g`) does not update
+  // this copy either.
+  if (rawPrefix !== null && !(deps.confirmGlobalPrefixImpl ?? defaultConfirmGlobalPrefix)(argvPath, rawPrefix)) {
+    log(
+      "info",
+      `yaw-mcp ${outOfDate}; not upgrading in the background: ${PREFIX_REFUSED_REASON}. The copy at ${rawPrefix} was not updated. ${prefixRefusedRemedies(rawPrefix)}`,
+      { ...versions, method, prefix: rawPrefix },
+    );
+    return;
+  }
+  // The npm spawn below runs with `shell: true` on win32 (npm is npm.cmd and
+  // Node refuses to spawn a .cmd without a shell). With a shell, argv is
+  // joined on spaces and NOT quoted -- so an unquoted prefix containing a
+  // space was split into two tokens:
+  //   passed:   C:\Users\Jeff Smith\AppData\Roaming\npm
+  //   npm saw:  --prefix C:\Users\Jeff   +   a stray positional
+  // npm then installs into the wrong tree, leaving the running copy stale --
+  // exactly the silent no-op `--prefix` exists to prevent. This is not exotic:
+  // C:\Users\<First Last>\AppData\Roaming\npm is npm's DEFAULT Windows global
+  // prefix, so any account with a space in its name hit it on every stale
+  // startup. Quote for the shell we actually invoke.
+  const quotedPrefix = rawPrefix === null ? null : quoteShellArgIfNeeded(rawPrefix);
+  // One whitelist for every spawn surface (upgrade-cmd's UPGRADE_COMMANDS):
+  // `--prefix` is inserted only for global-npm, and only when the prefix
+  // survived quoting -- a null quotedPrefix drops the flag rather than emit a
+  // mangled command line, and pnpm/bun never get one (rawPrefix is null there).
+  const globalSpec = GLOBAL_UPGRADE_METHODS.includes(method)
+    ? upgradeSpawnSpec(method, quotedPrefix, packageSpec)
+    : null;
+  if (globalSpec) {
+    // Serialize concurrent background installs into one prefix. N MCP clients
+    // starting at once each reach this line with the same verdict; without the
+    // lock they each fire `npm install -g` at the same tree. Losing the race
+    // is not a failure -- the winner's install is the one this process would
+    // have run, and the next client restart picks it up either way.
+    //
+    // The lock lives in the prefix being written to, so two processes contend
+    // only when they would actually collide. pnpm/bun have no detected prefix
+    // (that walk is global-npm only), so they fall back to the temp dir -- and
+    // there the NAME has to carry the scope the directory no longer does. With
+    // one fixed name, pnpm, bun and a prefix-less global npm (which no longer
+    // reaches this spawn at all -- see the rawPrefix check above) all contended
+    // on a single `${tmpdir()}/.yaw-mcp-upgrade.lock`, and on a shared POSIX box
+    // another user's lock could be neither taken nor stolen. Tool + uid in the
+    // filename restores "one lock per tool family per user".
+    //
+    // When rawPrefix was detected but quotedPrefix is null (an unquotable
+    // win32 path), the lock dir is where we WOULD install, not where npm
+    // will: `--prefix` was dropped from the argv, so npm writes into its own
+    // configured prefix while the lock and the attempt memo sit in the
+    // running copy's. The lock still serializes every yaw-mcp that detected
+    // this same prefix -- which is every copy a client spawns from this tree
+    // -- so two of them cannot run npm at once; it just cannot contend with a
+    // writer that locked npm's prefix directly.
+    const lockDir = rawPrefix ?? tmpdir();
+    const lockName =
+      rawPrefix === null ? `.yaw-mcp-upgrade-${globalSpec.cmd}-${process.getuid?.() ?? "win"}.lock` : UPGRADE_LOCK_NAME;
+    // A permanently failing upgrade (EACCES on a sudo-installed global is the
+    // classic) fails again on every start, so re-spawning a full install each
+    // time buys nothing. Checked BEFORE the lock -- taking a lock for work we
+    // are not going to do would make every other pane skip for nothing.
+    if ((deps.attemptedRecentlyImpl ?? defaultAttemptedRecently)(lockDir, lockName, target)) {
+      log("info", "yaw-mcp self-upgrade: this upgrade was already attempted recently; not retrying yet", {
+        ...versions,
+        tool: globalSpec.cmd,
+        lockDir,
+      });
+      return;
+    }
+    const releaseLock = (deps.acquireLockImpl ?? defaultAcquireLock)(lockDir, lockName);
+    if (releaseLock === null) {
+      log("info", "yaw-mcp self-upgrade: another process is already upgrading this install; skipping this one", {
+        ...versions,
+        tool: globalSpec.cmd,
+        lockDir,
+      });
+      return;
+    }
+    log("info", `yaw-mcp ${outOfDate}; ${bundled ? "aligning" : "upgrading"} the global install in the background`, {
+      ...versions,
+      tool: globalSpec.cmd,
+      // The RAW prefix, not the shell-quoted argv form -- a log field is read
+      // by a human, and stray quotes read as part of the path. Omitted when
+      // quoting failed, because then no `--prefix` was passed at all and npm
+      // resolves its own prefix.
+      prefix: quotedPrefix === null ? undefined : (rawPrefix ?? undefined),
+    });
+    // If we have a detected prefix AND can cheaply discover npm's
+    // configured global prefix, warn when they differ -- the user
+    // likely has a multi-prefix setup and may be confused why one
+    // copy updates while another stays stale. Best-effort, async,
+    // never blocks the upgrade itself. Gated on quotedPrefix because the
+    // warning claims we install into the running prefix, which is only true
+    // when the `--prefix` flag actually survived quoting.
+    if (method === "global-npm" && rawPrefix !== null && quotedPrefix !== null) {
+      // Fire-and-forget WITH a rejection sink. The default probe never
+      // rejects, but an injected npmPrefixImpl (or a future comparablePath
+      // that throws) would otherwise become an unhandled rejection inside
+      // serve, which Node terminates the process on.
+      compareWithNpmPrefix(rawPrefix, deps.npmPrefixImpl).catch(() => {});
+    }
+    // Record the attempt BEFORE the spawn, not after it settles: the failure
+    // this memo exists for (a torn-down process tree, a synchronous throw) is
+    // exactly the one that never reaches a completion handler.
+    (deps.recordAttemptImpl ?? defaultRecordAttempt)(lockDir, lockName, target);
+    try {
+      (deps.spawnImpl ?? defaultSpawn)(globalSpec.cmd, globalSpec.args, releaseLock);
+    } catch (err) {
+      // A synchronous spawn throw would otherwise leave the lock held for the
+      // full stale window, suppressing the next N startups' upgrade for a
+      // failure that already happened.
+      releaseLock();
+      log("warn", `yaw-mcp self-upgrade: could not start ${globalSpec.cmd}`, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
   }
 }

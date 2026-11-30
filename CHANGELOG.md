@@ -4,6 +4,20 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Changed -- on a Yaw Terminal machine, the global yaw-mcp follows the version Yaw bundles, not npm's latest**
+
+A Yaw Terminal machine carries two copies of this package: the one inside the app, which moves only when Yaw updates, and the global `yaw-mcp` CLI. They drifted, because the global copy moved on its own -- `upgrade --run` and the background self-upgrade both installed `@latest` -- while the bundled one waited for the next Yaw release. The bundled version is now the single source of truth. Yaw Terminal records the copy it ships in `bundled-pin.json` in yaw-mcp's cache directory (`cacheDir()`), and a global install (npm, pnpm or bun) reads it:
+
+- `yaw-mcp upgrade` plans the exact bundled version -- `npm install -g @yawlabs/mcp@<bundled>` -- and calls the install stale whenever it DIFFERS from it, so a copy that was moved past the bundled one is planned back down. At the bundled version it exits 0 and says why npm's newer release is not offered. The verdict needs no registry, so it holds offline too. `--json` gains a `bundled` field.
+- `yaw-mcp upgrade --run --latest` (new flag) installs npm's latest anyway, and says Yaw Terminal realigns the copy at its next launch.
+- The background self-upgrade aligns a global copy to the bundled version, in either direction, through the same prefix, lock and attempt-memo gates, and returns without asking the registry when the copy already matches.
+
+The pin is trusted only when its entry still exists, classifies as the app-bundled copy (`app.asar.unpacked`), is not on a translocated or AppImage mount, and sits in a package whose `package.json` names `@yawlabs/mcp`; the version is read from that `package.json`, never from the pin, and must be an exact `x.y.z[-pre]` before it reaches a command line. Without a pin -- a machine with no Yaw Terminal, or one older than the writer -- nothing changes.
+
+**Added -- doctor's COPIES section**
+
+`yaw-mcp doctor` lists every yaw-mcp copy the machine runs: the bundled one (from the pin), the one doctor runs from, and the tree each client's `oam run` entry launches, each with its `package.json` version. A global or bundled running copy, or a client's tree, on a different version from the bundled one is a warning (exit 2) naming the copy and the command that aligns it; npx and project copies are listed but not compared, since Yaw Terminal does not align them. `doctor --json` carries the same data as `copies`, and each client row gains `launchOamEntry`. On a Yaw Terminal machine the UPGRADE AVAILABLE hint for a global copy points at updating Yaw Terminal (or `upgrade --run --latest`) instead of `upgrade --run`, which would only realign it.
+
 **Fixed -- a token-era `{"servers": []}` in `~/.yaw-mcp/config.json` no longer locks every server, healed on load**
 
 Pre-1.0 `yaw-mcp install` seeded `~/.yaw-mcp/config.json` with `{ version, token }`, and machines that carried that scaffold forward had an empty `servers` array sitting in their user-global config -- a harmless no-op under the old policy code, which treated a non-empty list as the only meaningful one. The fail-closed policy change (1.1.x) made "Set means set: an explicit empty list allows nothing", so those machines lost every installed server at their next MCP client restart, silently: the meta-tool refusal named the file but nothing surfaced the shape as a machine-written leftover.

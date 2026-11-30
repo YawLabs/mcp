@@ -12,6 +12,15 @@
 //   - standalone SEA binary (track retired 0.70.3) -> `npm install -g @yawlabs/mcp@latest`; delete the old executable
 //   - unknown / dev checkout                       -> print the command and let the user decide
 //
+// YAW TERMINAL MACHINES: when Yaw Terminal has recorded its bundled copy
+// (bundled-pin.ts), the three GLOBAL methods target that exact version instead
+// of `@latest` -- `npm install -g @yawlabs/mcp@<bundled>` and its pnpm/bun
+// siblings -- and "stale" means "differs from it", so a copy that was moved
+// past the bundled one is planned back DOWN. Yaw keeps the two copies on one
+// version and would revert an `@latest` install at its next launch anyway.
+// `--latest` restores the npm-latest target (and says Yaw will realign it).
+// Every other method ignores the pin.
+//
 // The --run flag spawns the owning tool for the global-npm, pnpm-global,
 // bun-global, and local-node-modules cases; for "npx" there is nothing
 // to do and --run just prints the "restart your client" hint. Never
@@ -20,7 +29,8 @@
 // stream through to the caller unchanged.
 //
 // Exit codes:
-//   0  already on the latest version, there is nothing to run (npx /
+//   0  already on the latest version (a global install on a Yaw Terminal
+//      machine: on the bundled version), there is nothing to run (npx /
 //      bundled-app), the registry was unreachable (see OFFLINE below), OR
 //      --run installed successfully (even when the post-run WARNING below
 //      fires)
@@ -83,6 +93,10 @@
 import { spawn } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+// Type-only: bundled-pin.ts imports this module, so its VALUES are reached
+// through a dynamic import (defaultBundledPin) -- the same one-way rule as
+// auto-upgrade.ts below.
+import type { BundledPin } from "./bundled-pin.js";
 import { stripInternalSecretsFromEnv } from "./internal-secret-env.js";
 import { createStreamWriter } from "./logger.js";
 import { compareVersions, MIN_OAM_VERSION, type OamProbe, probeOam } from "./oam-spawn.js";
@@ -109,6 +123,13 @@ export interface UpgradeCommandOptions {
   run?: boolean;
   /** Emit a machine-readable JSON snapshot instead of prose. */
   json?: boolean;
+  /** Target npm's `@latest` even when Yaw Terminal's bundled copy pins a
+   *  global install to its version (bundled-pin.ts). Yaw realigns the copy on
+   *  its next launch unless its global-sync setting is off. */
+  latest?: boolean;
+  /** Test hook: replace the bundled-pin read (defaultReadBundledPin, which
+   *  answers null under a test harness). Null means "no valid pin". */
+  bundledPin?: () => BundledPin | null | Promise<BundledPin | null>;
   /** Test hook: replace the npm registry fetch. */
   fetchLatest?: () => Promise<string | null>;
   /** Test hook: override the argv path detection. */
@@ -254,6 +275,12 @@ export function globalNpmMarkerIsUnanchored(entryPath: string): boolean {
 export interface UpgradePlan {
   current: string;
   latest: string | null;
+  /** The version of Yaw Terminal's bundled copy this plan aligns a GLOBAL
+   *  install to, or null when the plan targets `latest` (no valid bundled pin,
+   *  `--latest` was passed, or the install is not a global one). When set,
+   *  `stale` means "differs from the bundled version" and `command` installs
+   *  exactly it -- a downgrade when this copy is ahead. */
+  bundled: string | null;
   stale: boolean;
   method: InstallMethod;
   /** Command to run to move to the latest version. Null when method=npx (nothing to do). */
@@ -270,17 +297,26 @@ export interface UpgradePlan {
   cwd?: string | null;
 }
 
-export const UPGRADE_USAGE = `Usage: yaw-mcp upgrade [--run] [--json]
+export const UPGRADE_USAGE = `Usage: yaw-mcp upgrade [--run] [--latest] [--json]
 
   Show (or execute) the command to upgrade @yawlabs/mcp to the latest version.
+
+  On a Yaw Terminal machine a GLOBAL install (npm, pnpm, bun) is aligned to
+  the exact version Yaw Terminal bundles instead -- upgraded or downgraded --
+  because Yaw keeps the two copies on one version.
 
   --run     Run the upgrade in place (global npm, pnpm, bun, and local npm
             installs). No-op for npx installs: a client entry that runs
             @yawlabs/mcp@latest fetches the latest on every start. One
             without @latest keeps its cached copy -- re-run
             \`yaw-mcp install <client>\` to rewrite it.
-  --json    Emit a machine-readable snapshot ({ current, latest, stale,
-            method, command, cwd }) instead of prose. "cwd" is the directory
+  --latest  Target npm's latest even when Yaw Terminal bundles another
+            version. Yaw Terminal realigns the copy on its next launch
+            unless its global-sync setting is off.
+  --json    Emit a machine-readable snapshot ({ current, latest, bundled,
+            stale, method, command, cwd }) instead of prose. "bundled" is the
+            Yaw Terminal version a global install is aligned to, or null.
+            "cwd" is the directory
             "command" must run IN -- the package-tree root for a
             local-node-modules install, null for every other method (the
             command can run anywhere). Running a local install's command from
@@ -297,6 +333,7 @@ export function parseUpgradeArgs(
   for (const a of argv) {
     if (a === "--run") opts.run = true;
     else if (a === "--json") opts.json = true;
+    else if (a === "--latest") opts.latest = true;
     else if (a === "--help" || a === "-h") return { ok: false, error: UPGRADE_USAGE, help: true };
     else return { ok: false, error: `yaw-mcp upgrade: unknown argument "${a}"\n\n${UPGRADE_USAGE}` };
   }
@@ -367,8 +404,11 @@ export function detectInstallMethod(
 /** The path-marker pass behind detectInstallMethod, run once on the literal
  *  argv path and -- only when that answer is one the caller listed in
  *  `resolveWhen` (`unknown` for the CLI; `unknown` and `local-node-modules`
- *  for the background upgrader) -- once on its realpath. */
-function classifyEntrypoint(argvPath: string): InstallMethod {
+ *  for the background upgrader) -- once on its realpath.
+ *
+ *  Exported for bundled-pin.ts, which asks it one question about a path Yaw
+ *  Terminal wrote: is this the app-bundled copy (`bundled-app`)? */
+export function classifyEntrypoint(argvPath: string): InstallMethod {
   const normalized = argvPath.replace(/\\/g, "/");
   // `npx -y @yawlabs/mcp` stages packages under ~/.npm/_npx/<hex>/
   // node_modules/@yawlabs/mcp/ (or platform equivalent; on Windows the
@@ -694,9 +734,28 @@ export async function refineInstallMethod(
   return method;
 }
 
-/** The package spec every whitelisted upgrade installs -- `@latest`, never a
- *  pinned version, so a stale copy always moves to the newest publish. */
+/** The package spec every whitelisted upgrade installs by default -- `@latest`,
+ *  so a stale copy moves to the newest publish. The one exception is a global
+ *  install on a Yaw Terminal machine, which is aligned to the EXACT version Yaw
+ *  bundles instead (exactPackageSpec, bundled-pin.ts). */
 export const UPGRADE_PACKAGE_SPEC = "@yawlabs/mcp@latest";
+
+/** An exact `x.y.z` or `x.y.z-pre.release` version, nothing else: no range, no
+ *  tag, no build metadata, no leading `v`. The gate every version passes before
+ *  it reaches an install command line. On win32 those commands run through a
+ *  shell (npm is npm.cmd), so a version is only ever spliced into one when it
+ *  is made of digits, dots, letters and hyphens -- none of which cmd.exe or a
+ *  POSIX shell treats specially. */
+export function isExactVersion(v: string): boolean {
+  return /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(v);
+}
+
+/** `@yawlabs/mcp@<version>` for an exact version, or null when `version` is not
+ *  one (isExactVersion) -- a caller then has no pinned spec to install and must
+ *  not fall back to splicing the raw string. */
+export function exactPackageSpec(version: string): string | null {
+  return isExactVersion(version) ? `@yawlabs/mcp@${version}` : null;
+}
 
 /** The ONE whitelisted upgrade command per install method -- the only
  *  commands `upgrade --run` and the background self-upgrade ever spawn, and
@@ -709,7 +768,8 @@ export const UPGRADE_PACKAGE_SPEC = "@yawlabs/mcp@latest";
  *  runUpgrade's runSpec, auto-upgrade's globalSpec and its corrective-command
  *  hint -- so a change to the package spec or a new tool had to land in all
  *  four or they drifted. Every arg list ends in UPGRADE_PACKAGE_SPEC;
- *  upgradeSpawnSpec relies on that to place `--prefix`. */
+ *  upgradeSpawnSpec relies on that to place `--prefix` and to swap in a pinned
+ *  spec. */
 export const UPGRADE_COMMANDS: Readonly<
   Record<InstallMethod, Readonly<{ cmd: string; args: readonly string[] }> | null>
 > = {
@@ -733,15 +793,19 @@ export const GLOBAL_UPGRADE_METHODS: readonly InstallMethod[] = ["global-npm", "
  *  the package spec; the CALLER decides whether that value is the raw path
  *  (POSIX, no shell) or the shell-quoted form (win32, shell:true) -- see
  *  quoteShellArgIfNeeded in auto-upgrade.ts. Ignored for every other method:
- *  `pnpm add -g --prefix` is not a real flag. A fresh array every call, so a
- *  caller may push onto it without editing the table. */
+ *  `pnpm add -g --prefix` is not a real flag. `packageSpec` replaces the
+ *  table's `@latest` spec -- only ever with exactPackageSpec's output, the
+ *  bundled-version alignment. A fresh array every call, so a caller may push
+ *  onto it without editing the table. */
 export function upgradeSpawnSpec(
   method: InstallMethod,
   prefixArg: string | null = null,
+  packageSpec: string = UPGRADE_PACKAGE_SPEC,
 ): { cmd: string; args: string[] } | null {
   const base = UPGRADE_COMMANDS[method];
   if (base === null) return null;
   const args = [...base.args];
+  args[args.length - 1] = packageSpec;
   if (method === "global-npm" && prefixArg !== null) args.splice(args.length - 1, 0, "--prefix", prefixArg);
   return { cmd: base.cmd, args };
 }
@@ -749,8 +813,8 @@ export function upgradeSpawnSpec(
 /** The printed / pasteable form of the whitelisted command for `method` (no
  *  `--prefix` -- that is the caller's display-quoting decision), or null when
  *  there is nothing to spawn. */
-export function upgradeCommandLine(method: InstallMethod): string | null {
-  const spec = upgradeSpawnSpec(method);
+export function upgradeCommandLine(method: InstallMethod, packageSpec: string = UPGRADE_PACKAGE_SPEC): string | null {
+  const spec = upgradeSpawnSpec(method, null, packageSpec);
   return spec === null ? null : [spec.cmd, ...spec.args].join(" ");
 }
 
@@ -774,20 +838,37 @@ export const NPX_LATEST_CAVEAT =
 /** The manual command for the GLOBAL install that `tool` (npm / pnpm / bun)
  *  owns, or null for a tool the table does not know. auto-upgrade's failure
  *  hint: its spawn callback is handed the tool, not the method. Global only,
- *  so npm resolves to the `-g` line and never to local-node-modules'. */
-export function globalUpgradeCommandLineForTool(tool: string): string | null {
+ *  so npm resolves to the `-g` line and never to local-node-modules'.
+ *  `packageSpec` is the spec the failed spawn installed, so a pinned alignment
+ *  is retried as the same pinned install. */
+export function globalUpgradeCommandLineForTool(
+  tool: string,
+  packageSpec: string = UPGRADE_PACKAGE_SPEC,
+): string | null {
   const method = GLOBAL_UPGRADE_METHODS.find((m) => UPGRADE_COMMANDS[m]?.cmd === tool);
-  return method === undefined ? null : upgradeCommandLine(method);
+  return method === undefined ? null : upgradeCommandLine(method, packageSpec);
 }
 
 /** Assemble the upgrade plan from method + version info. Single source
- *  of truth for both the prose and --json paths. */
+ *  of truth for both the prose and --json paths.
+ *
+ *  `bundled` is the version of Yaw Terminal's bundled copy (a valid pin, see
+ *  bundled-pin.ts) when the caller wants a GLOBAL install aligned to it rather
+ *  than moved to `latest`. It takes effect only for GLOBAL_UPGRADE_METHODS and
+ *  only for an exact version; then the plan is stale whenever `current` DIFFERS
+ *  from it -- either direction, so a copy moved past the bundled one is planned
+ *  back down -- and the command installs exactly that version. `latest` stays
+ *  the registry's answer, for display. */
 export function buildUpgradePlan(input: {
   current: string;
   latest: string | null;
   method: InstallMethod;
+  bundled?: string | null;
 }): UpgradePlan {
   const { current, latest, method } = input;
+  const bundledSpec =
+    input.bundled != null && GLOBAL_UPGRADE_METHODS.includes(method) ? exactPackageSpec(input.bundled) : null;
+  const bundled = bundledSpec === null ? null : (input.bundled ?? null);
   // oam-spawn's compareVersions is THE semver comparator for the package (it
   // implements real prerelease precedence, so 0.45.0-rc.1 ranks below 0.45.0).
   // It is anchored and does not accept a leading "v", so strip one first --
@@ -801,7 +882,13 @@ export function buildUpgradePlan(input: {
   // failure must never drive an `npm install -g` the user did not ask for, and
   // "nothing to do" is recoverable (doctor shows the raw strings) where a
   // spurious upgrade is not. sidecar-refresh.ts makes the same call.
-  const stale = latest !== null && current !== "dev" && compareVersions(stripV(current), stripV(latest)) < 0;
+  // Against the bundled version the test is DIFFERENT, not older: alignment is
+  // two-way. compareVersions' 0-for-unparseable keeps the safe direction there
+  // too -- a non-semver `current` never drives a spawn.
+  const stale =
+    bundled !== null
+      ? current !== "dev" && compareVersions(stripV(current), bundled) !== 0
+      : latest !== null && current !== "dev" && compareVersions(stripV(current), stripV(latest)) < 0;
 
   // The spawnable methods print exactly the line --run would execute (from
   // UPGRADE_COMMANDS); the rest are the advice-only cases.
@@ -825,10 +912,10 @@ export function buildUpgradePlan(input: {
       command = upgradeCommandLine("global-npm");
       break;
     default:
-      command = upgradeCommandLine(method);
+      command = upgradeCommandLine(method, bundledSpec ?? UPGRADE_PACKAGE_SPEC);
       break;
   }
-  return { current, latest, stale, method, command };
+  return { current, latest, bundled, stale, method, command };
 }
 
 /** Abort budget for the registry probe when a caller names none. Three seconds
@@ -1014,6 +1101,14 @@ async function upgradeLockPath(prefixDir: string): Promise<string> {
   return join(prefixDir, UPGRADE_LOCK_NAME);
 }
 
+/** Yaw Terminal's bundled-copy pin, or null (bundled-pin.ts). Dynamic import:
+ *  bundled-pin.ts statically imports this module. Auto-skips under a test
+ *  harness inside defaultReadBundledPin; tests inject opts.bundledPin. */
+async function defaultBundledPin(): Promise<BundledPin | null> {
+  const { defaultReadBundledPin } = await import("./bundled-pin.js");
+  return defaultReadBundledPin();
+}
+
 async function defaultSpawn(cmd: string, args: string[], cwd?: string): Promise<number> {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, {
@@ -1090,7 +1185,26 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
     latest = null;
   }
 
-  const plan = buildUpgradePlan({ current, latest, method });
+  // On a Yaw Terminal machine a GLOBAL install is aligned to the version Yaw
+  // bundles, not moved to npm's latest: Yaw keeps the two copies on one
+  // version, and an `@latest` install here would only be reverted at its next
+  // launch. Read for --latest too, so that run can say so. Every other method
+  // ignores the pin -- npx and project copies are not the global CLI.
+  const pin = GLOBAL_UPGRADE_METHODS.includes(method) ? await (opts.bundledPin ?? defaultBundledPin)() : null;
+  const plan = buildUpgradePlan({ current, latest, method, bundled: opts.latest ? null : (pin?.version ?? null) });
+  // The version a run moves this copy to, and the spec that names it.
+  const bundled = plan.bundled;
+  const target = bundled ?? latest;
+  const packageSpec = (bundled === null ? null : exactPackageSpec(bundled)) ?? UPGRADE_PACKAGE_SPEC;
+  // What a pin-aware run prints about the two copies, after the version lines.
+  const pinLines: string[] = [];
+  if (pin !== null && bundled !== null) {
+    pinLines.push(`Bundled: ${pin.version} (Yaw Terminal's copy, ${pin.packageDir})`);
+  } else if (pin !== null && opts.latest) {
+    pinLines.push(
+      `Note: --latest targets npm's latest over the version Yaw Terminal bundles (${pin.version}); Yaw Terminal realigns this copy to ${pin.version} on its next launch unless its global-sync setting is off.`,
+    );
+  }
 
   // For global-npm, pin the install to the prefix the RUNNING copy lives
   // under -- the same `--prefix` auto-upgrade passes (maybeAutoUpgrade in
@@ -1161,7 +1275,7 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
         // printed suggestion and the --json `command` cannot say a different
         // package spec than `--run` spawns (this was the one hand-spelled
         // copy left after UPGRADE_COMMANDS became the single source).
-        const spec = upgradeSpawnSpec("global-npm", displayForm);
+        const spec = upgradeSpawnSpec("global-npm", displayForm, packageSpec);
         suggestedCommand = spec === null ? null : [spec.cmd, ...spec.args].join(" ");
       }
     }
@@ -1196,8 +1310,10 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
   }
 
   // Offline or registry unreachable -- still useful to print the method +
-  // suggested command so the user can run it when they're back online.
-  if (latest === null) {
+  // suggested command so the user can run it when they're back online. Not
+  // when the target is the bundled version: that answer is local, so the
+  // verdict below needs no registry (only the install itself does).
+  if (latest === null && bundled === null) {
     print("yaw-mcp upgrade: couldn't reach the npm registry (offline? firewall?).");
     if (suggestedCommand) {
       if (prefixRefusedNote) print(prefixRefusedNote);
@@ -1227,19 +1343,39 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
   }
 
   print(`Current: ${current}`);
-  print(`Latest:  ${latest}`);
+  print(`Latest:  ${latest ?? "unknown (couldn't reach the npm registry)"}`);
+  for (const line of pinLines) print(line);
   print(`Install: ${method}`);
   // Printed for both the stale and up-to-date paths: "nothing to do" about
   // yaw-mcp itself is exactly when a below-floor oam would otherwise go unsaid.
   for (const line of await oamFloorLines(opts.oamProbe)) print(line);
 
+  const bare = (s: string): string => (s.startsWith("v") ? s.slice(1) : s);
   if (!plan.stale) {
     print("");
-    print("OK: You're on the latest version -- nothing to do.");
+    if (bundled !== null) {
+      print(`OK: This copy matches the yaw-mcp Yaw Terminal bundles (${bundled}) -- nothing to do.`);
+      // "global X vs bundled Y" is the whole answer even when npm has moved on:
+      // say why this command does not offer the newer release.
+      if (latest !== null && compareVersions(bundled, bare(latest)) < 0) {
+        print(
+          `npm has ${latest}, but Yaw Terminal keeps this copy at its bundled version. Update Yaw Terminal to move both, or run \`yaw-mcp upgrade --run --latest\` (Yaw Terminal realigns it on its next launch unless its global-sync setting is off).`,
+        );
+      }
+    } else {
+      print("OK: You're on the latest version -- nothing to do.");
+    }
     return { exitCode: 0, lines };
   }
 
   print("");
+  if (bundled !== null) {
+    const ahead = compareVersions(bare(current), bundled) > 0;
+    print(
+      `This global copy (${current}) differs from the one Yaw Terminal bundles (${bundled}), and Yaw Terminal keeps the two on one version -- so the command below ${ahead ? "downgrades" : "upgrades"} it to ${bundled}. Pass --latest for npm's latest instead.`,
+    );
+    print("");
+  }
   // ASCII punctuation in every printed line: these go straight to the user's
   // terminal, where a Unicode dash renders as mojibake under a Windows console
   // codepage and then travels, mangled, into bug reports.
@@ -1280,7 +1416,7 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
   // manual because we don't know which install we'd be mutating.
   // One whitelist for every spawn surface: UPGRADE_COMMANDS. The `--prefix`
   // arg rides in only for global-npm, and only when it survived quoting.
-  const spec = upgradeSpawnSpec(method, globalPrefixArg);
+  const spec = upgradeSpawnSpec(method, globalPrefixArg, packageSpec);
   // The `installRoot !== null` guard refuses rather than spawn with no cwd
   // (which would install into the process cwd and leave the stale copy put).
   // localInstallRoot resolves an out-of-tree bin shim through its realpath, so
@@ -1385,7 +1521,11 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
   }
   if (code === 0) {
     print("");
-    print(`OK: Upgraded @yawlabs/mcp to ${latest}`);
+    print(
+      bundled !== null
+        ? `OK: Aligned @yawlabs/mcp to ${bundled}, the version Yaw Terminal bundles`
+        : `OK: Upgraded @yawlabs/mcp to ${target}`,
+    );
     // The child succeeded, but did the RUNNING copy move? Re-read the version
     // of the package directory argv[1] was loaded from. A copy still on the
     // old version means the install landed in another tree -- a global prefix
@@ -1402,16 +1542,22 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
     // fetched before the child ran and `@latest` resolves the dist-tag at
     // install time, so a copy that comes back NEWER than the pre-install fetch
     // landed exactly where it should and is not the wrong-tree case.
-    const bare = (s: string): string => (s.startsWith("v") ? s.slice(1) : s);
+    // Against the bundled version the copy must land EXACTLY on it (it may be
+    // a downgrade, so "not older" proves nothing); against latest, see above.
     // compareVersions answers 0 for an unparseable `running` (a package.json
     // whose version is not semver), so the warning is silently SKIPPED for
     // that copy. Safe direction for an advisory: an unverifiable on-disk
     // version is not evidence of a wrong-tree install, and crying wolf here
     // would send the user to upgrade a tree that may already be current.
     // buildUpgradePlan documents the same choice for the staleness verdict.
-    if (running !== null && compareVersions(bare(running), bare(latest)) < 0) {
+    const missed =
+      running !== null &&
+      (bundled !== null
+        ? compareVersions(bare(running), bundled) !== 0
+        : target !== null && compareVersions(bare(running), bare(target)) < 0);
+    if (missed) {
       printErr("");
-      printErr(`WARNING: the copy this command ran from still reports ${running}, not ${latest}:`);
+      printErr(`WARNING: the copy this command ran from still reports ${running}, not ${target}:`);
       printErr(`  ${pkgDir}`);
       printErr(
         "The install landed in a different tree, so your MCP client keeps spawning the old version until that tree is upgraded too (for a copy nested under another package's node_modules, upgrade the package that pins it).",

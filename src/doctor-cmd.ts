@@ -82,6 +82,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, sta
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, posix, resolve, win32 } from "node:path";
+import { type BundledPinInspection, defaultInspectBundledPin } from "./bundled-pin.js";
 import { cliToNamespaces } from "./cli-shadows.js";
 import {
   addressOf,
@@ -230,7 +231,10 @@ import {
   detectInstallMethod,
   detectSea,
   fetchLatestVersion,
+  GLOBAL_UPGRADE_METHODS,
+  type InstallMethod,
   refineInstallMethod,
+  runningPackageDir,
 } from "./upgrade-cmd.js";
 import { gitBuildMissing, readGitFailedRecord } from "./upstream.js";
 import { selectFlakyNamespaces } from "./usage-hints.js";
@@ -355,6 +359,13 @@ export interface DoctorOptions {
    *  transient EBUSY / EAGAIN can be injected. See
    *  ProbeOptions.readClientConfig. */
   readClientConfig?: (path: string) => string;
+  /** Test hook: replace the read of Yaw Terminal's bundled-copy pin behind the
+   *  COPIES section (defaultInspectBundledPin, which reports `absent` under a
+   *  test harness so a real Yaw install never reaches a unit test). */
+  bundledPin?: () => BundledPinInspection;
+  /** Test hook: replace the read of a copy's `<packageDir>/package.json`
+   *  version in the COPIES section. Null means "could not read it". */
+  copyVersion?: (packageDir: string) => string | null;
 }
 
 // Machine-readable shape emitted by `yaw-mcp doctor --json`. Mirrors the
@@ -365,8 +376,8 @@ export interface DoctorOptions {
 //   - UPGRADE AVAILABLE's method-aware terminal hint is text-only; the JSON
 //     `upgrade` block carries the version facts but no install-method copy.
 // Everything else (CONFIG FILES, PROJECT GUIDE, ENVIRONMENT, OAM RUNTIME,
-// SECRET VAULT, STATE, RELIABILITY, TRIALS, INSTALLED CLIENTS, WARNINGS,
-// DIAGNOSIS) has a structured field below.
+// SECRET VAULT, STATE, RELIABILITY, TRIALS, INSTALLED CLIENTS, COPIES,
+// WARNINGS, DIAGNOSIS) has a structured field below.
 export interface DoctorJsonSnapshot {
   timestamp: string;
   version: string;
@@ -551,6 +562,9 @@ export interface DoctorJsonSnapshot {
     git: GitSourceDoctorEntry[];
   };
   upgrade: { current: string; latest: string | null; stale: boolean };
+  /** The COPIES section: every yaw-mcp copy this machine runs, against the
+   *  one Yaw Terminal bundles. See CopiesStatus. Additive JSON field. */
+  copies: CopiesStatus;
   /** `summary` is the text path's DIAGNOSIS in one string: the verdict; on
    *  the healthy verdict with no servers, the no-servers step in one
    *  sentence; and on either verdict, one sentence per file that holds our
@@ -816,6 +830,11 @@ export interface ClientProbeResult {
    *  the heal sweep rewrites on) -- or null. oam has no fetch-on-demand, so
    *  unlike the npx shape a stale entry here cannot be recovered at launch. */
   launchOamEntryMissing: string | null;
+  /** The absolute `oam run` entry path the entry launches -- present on disk
+   *  or not -- or null when the entry is not an oam launch with an absolute
+   *  entry. It names the yaw-mcp tree that client actually runs, which the
+   *  COPIES section reads the version of. Additive JSON field. */
+  launchOamEntry: string | null;
   /** A launch command (or the oam it wraps) that is an absolute path for
    *  ANOTHER operating system -- a `C:\` drive-letter path seen by a doctor
    *  running on POSIX (WSL reading a Windows profile) -- or null. Neither the
@@ -1057,11 +1076,18 @@ async function collectStateStatus(opts: { env: NodeJS.ProcessEnv; home: string }
  *  ways. */
 function describeClient(c: ClientProbeResult): { client: string; label: string; status: string } {
   const installCmd = installCommandFor(c);
+  const { client, label } = clientLabel(c);
+  return { client, label, status: renderClientStatus(c, installCmd, client) };
+}
+
+/** A probe row's client name and its `Client (scope)` label -- the CLIENTS
+ *  line's, reused by COPIES so one row reads the same in both sections. */
+function clientLabel(c: ClientProbeResult): { client: string; label: string } {
   const client = INSTALL_TARGETS.find((t) => t.clientId === c.clientId)?.label ?? c.clientId;
   // A slot with several copies on this machine names the copy beside the
   // scope, or its rows would read as the same line printed twice.
   const where = c.site === undefined ? c.scope : `${c.scope}, ${c.site}`;
-  return { client, label: `${client} (${where})`, status: renderClientStatus(c, installCmd, client) };
+  return { client, label: `${client} (${where})` };
 }
 
 /** The install run that (re)writes one probe's slot: its client, and its
@@ -1463,6 +1489,12 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
   // -> clients); the --json path folds the same helper at the same position.
   config.warnings = [...config.warnings, ...clientLaunchWarnings(clients)];
 
+  // Every yaw-mcp copy the machine runs against the one Yaw Terminal bundles
+  // (see CopiesStatus). Folded right after the clients, on both paths.
+  const copies = collectCopiesStatus({ doctor: opts, clients });
+  renderCopiesSection(copies.status, print);
+  config.warnings = [...config.warnings, ...copies.warnings];
+
   if (config.warnings.length > 0) {
     print("WARNINGS");
     for (const w of config.warnings) print(`  ! ${w}`);
@@ -1521,6 +1553,14 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
     } else if (method === "binary") {
       print(`  Running ${effectiveVersion}; npm latest is ${staleHint}. This is a standalone`);
       print(`  binary; ${BINARY_RETIRED_HINT}`);
+    } else if (GLOBAL_UPGRADE_METHODS.includes(method) && copies.status.bundled.version !== null) {
+      // A global copy on a Yaw Terminal machine is held at the bundled version
+      // (`upgrade --run` aligns to it, and Yaw re-aligns at launch), so
+      // `upgrade --run` is not the way to npm's latest here. COPIES above
+      // reports whether it is on the bundled version.
+      print(`  Running ${effectiveVersion}; npm latest is ${staleHint}. Yaw Terminal keeps this global`);
+      print(`  copy at the version it bundles (${copies.status.bundled.version}) -- update Yaw Terminal to move`);
+      print("  both, or run `yaw-mcp upgrade --run --latest` (Yaw Terminal realigns it at its next launch).");
     } else if (
       method === "global-npm" ||
       method === "pnpm-global" ||
@@ -1807,6 +1847,9 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
   // same position as the text path (trust -> bundle -> trials -> clients), so
   // `.warnings` and `.diagnosis` say what the text report says.
   config.warnings = [...config.warnings, ...clientLaunchWarnings(clients)];
+  // COPIES, through the text path's collector and at its position.
+  const copies = collectCopiesStatus({ doctor: opts, clients });
+  config.warnings = [...config.warnings, ...copies.warnings];
   const oamRuntime: DoctorJsonSnapshot["oamRuntime"] = {
     binary: oamStatus.probe.bin,
     version: oamStatus.probe.version,
@@ -1906,6 +1949,7 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
     backgroundPosters,
     oamRuntime,
     upgrade: { current: effectiveVersion, latest, stale },
+    copies: copies.status,
     diagnosis: { exitCode, summary },
   };
 
@@ -3452,6 +3496,175 @@ function renderGitSources(entries: GitSourceDoctorEntry[], print: (s?: string) =
 // being served from a directory whose bundles.json is not approved. An
 // approved (or absent) project guide is silent, matching the
 // silence-on-empty convention of the reliability / trials sections.
+/** One yaw-mcp copy the COPIES section lists. */
+export interface CopyRow {
+  /** `running` is this doctor process's own copy; `client` is the tree a
+   *  client entry's `oam run` launches. */
+  role: "running" | "client";
+  /** `running (<install method>)`, or the CLIENTS line's `Client (scope)`. */
+  label: string;
+  /** The `@yawlabs/mcp` package directory, or the raw path when it sits in
+   *  none (a dev checkout). Null when there is no path at all. */
+  path: string | null;
+  /** That copy's version, or null when it could not be read. */
+  version: string | null;
+  /** Whether the version equals the bundled one; null when it was not
+   *  compared (`note` says why). */
+  matchesBundled: boolean | null;
+  /** Why `matchesBundled` is null, or null when it is not. */
+  note: string | null;
+}
+
+/** The COPIES section's data, text and --json alike.
+ *
+ *  Yaw Terminal ships its own copy of yaw-mcp and keeps the global `yaw-mcp`
+ *  CLI on that exact version (it records its copy in the bundled-pin file,
+ *  bundled-pin.ts). This lists every copy the machine actually runs -- this
+ *  process, and each client entry's `oam run` tree -- against it, and any
+ *  compared copy on another version is a WARNING (exit 2): a client launching
+ *  a different version from the one Yaw Terminal ships is the drift the pin
+ *  exists to end. Without a valid pin (no Yaw Terminal, or one that predates
+ *  the pin) the copies are listed and nothing is compared. */
+export interface CopiesStatus {
+  bundled: {
+    state: "absent" | "invalid" | "valid";
+    /** The pin file read (absent or not). */
+    pinPath: string;
+    /** The bundled version, from its package.json; null unless valid. */
+    version: string | null;
+    packageDir: string | null;
+    /** The Yaw Terminal version that wrote the pin, when it says. */
+    yawVersion: string | null;
+    /** Why an `invalid` pin was ignored; null otherwise. */
+    reason: string | null;
+  };
+  copies: CopyRow[];
+  /** How many compared copies differ from the bundled version. */
+  mismatches: number;
+}
+
+function defaultCopyVersion(packageDir: string): string | null {
+  try {
+    const parsed = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as { version?: unknown };
+    return typeof parsed.version === "string" ? parsed.version : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Collect the COPIES section: the status block plus the warnings each
+ *  mismatched copy folds into the report. One collector for both surfaces. */
+function collectCopiesStatus(opts: { doctor: DoctorOptions; clients: readonly ClientProbeResult[] }): {
+  status: CopiesStatus;
+  warnings: string[];
+} {
+  const inspection = (opts.doctor.bundledPin ?? defaultInspectBundledPin)();
+  const readVersion = opts.doctor.copyVersion ?? defaultCopyVersion;
+  const pin = inspection.state === "valid" ? inspection.pin : null;
+  const bundled: CopiesStatus["bundled"] =
+    inspection.state === "valid"
+      ? {
+          state: "valid",
+          pinPath: inspection.pin.pinPath,
+          version: inspection.pin.version,
+          packageDir: inspection.pin.packageDir,
+          yawVersion: inspection.pin.yawVersion,
+          reason: null,
+        }
+      : {
+          state: inspection.state,
+          pinPath: inspection.pinPath,
+          version: null,
+          packageDir: null,
+          yawVersion: null,
+          reason: inspection.state === "invalid" ? inspection.reason : null,
+        };
+  const same = (v: string, b: string): boolean => compareSemver(v, b) === 0;
+  const copies: CopyRow[] = [];
+  const warnings: string[] = [];
+  const noPin = "no bundled copy recorded to compare against";
+
+  // This process. Only a copy Yaw Terminal keeps aligned is compared: the
+  // global CLI (npm / pnpm / bun) and an app-bundled copy. An npx cache or a
+  // project's node_modules is not Yaw's to align, so a version difference
+  // there is not drift.
+  const argvPath = opts.doctor.argvPath ?? process.argv[1];
+  const method: InstallMethod = detectInstallMethod(argvPath);
+  const runningVersion = opts.doctor.currentVersion ?? VERSION;
+  const runningPath = runningPackageDir(argvPath) ?? argvPath ?? null;
+  const aligned = GLOBAL_UPGRADE_METHODS.includes(method) || method === "bundled-app";
+  let runningNote: string | null = null;
+  if (runningVersion === "dev") runningNote = "an unbuilt checkout has no version";
+  else if (!aligned) runningNote = `a ${method} copy -- Yaw Terminal aligns only the global install`;
+  else if (pin === null) runningNote = noPin;
+  const runningMatches = runningNote === null && pin !== null ? same(runningVersion, pin.version) : null;
+  copies.push({
+    role: "running",
+    label: `running (${method})`,
+    path: runningPath,
+    version: runningVersion,
+    matchesBundled: runningMatches,
+    note: runningNote,
+  });
+  if (runningMatches === false && pin !== null) {
+    warnings.push(
+      method === "bundled-app"
+        ? `COPIES: this yaw-mcp (${runningVersion}, ${runningPath}) is not the copy Yaw Terminal recorded as bundled (${pin.version}, ${pin.packageDir}) -- restart Yaw Terminal so it records the copy it ships.`
+        : `COPIES: the global yaw-mcp (${runningVersion}, ${runningPath}) is not on the version Yaw Terminal bundles (${pin.version}) -- run \`yaw-mcp upgrade --run\` to align it, or restart Yaw Terminal, which aligns it at launch.`,
+    );
+  }
+
+  // Each client entry's `oam run` tree: the copy that client actually starts.
+  for (const c of opts.clients) {
+    const entry = c.launchOamEntry;
+    if (entry === null) continue;
+    const { label } = clientLabel(c);
+    const packageDir = runningPackageDir(entry);
+    const version = c.launchOamEntryMissing !== null || packageDir === null ? null : readVersion(packageDir);
+    let note: string | null = null;
+    if (c.launchOamEntryMissing !== null) note = "its entry file is missing (see INSTALLED CLIENTS)";
+    else if (packageDir === null) note = "the entry is not inside an @yawlabs/mcp package";
+    else if (version === null) note = "its package.json version could not be read";
+    else if (pin === null) note = noPin;
+    const matchesBundled = note === null && pin !== null && version !== null ? same(version, pin.version) : null;
+    copies.push({ role: "client", label, path: packageDir ?? entry, version, matchesBundled, note });
+    if (matchesBundled === false && pin !== null) {
+      warnings.push(
+        `COPIES: ${label} launches yaw-mcp ${version} from ${packageDir}, not the version Yaw Terminal bundles (${pin.version}) -- align that copy (\`yaw-mcp upgrade --run\` for the global install; Yaw Terminal also aligns it at launch), or re-run \`${installCommandFor(c)}\` to point the entry at an aligned copy.`,
+      );
+    }
+  }
+
+  return { status: { bundled, copies, mismatches: warnings.length }, warnings };
+}
+
+function renderCopiesSection(status: CopiesStatus, print: (s?: string) => void): void {
+  print("COPIES (yaw-mcp copies this machine runs, against Yaw Terminal's bundled copy)");
+  const b = status.bundled;
+  if (b.state === "valid") {
+    const yaw = b.yawVersion === null ? "Yaw Terminal" : `Yaw Terminal ${b.yawVersion}`;
+    print(`  bundled (${yaw}): ${b.version}  ${b.packageDir}`);
+  } else if (b.state === "invalid") {
+    print(`  bundled: pin ignored -- ${b.reason}`);
+    print(`    ${b.pinPath}`);
+  } else {
+    print("  bundled: none recorded -- no Yaw Terminal on this machine, or one older than the bundled-copy pin");
+  }
+  for (const row of status.copies) {
+    const verdict =
+      row.matchesBundled === true
+        ? " -- matches bundled"
+        : row.matchesBundled === false
+          ? ` -- MISMATCH (bundled is ${b.version})`
+          : row.note === null
+            ? ""
+            : ` -- not compared: ${row.note}`;
+    print(`  ${row.label}: ${row.version ?? "unknown"}${verdict}`);
+    if (row.path !== null) print(`    ${row.path}`);
+  }
+  print("");
+}
+
 function renderProjectGuideSection(opts: { guide: GuideFile | null; print: (s?: string) => void }): void {
   const notice = projectGuideNotice(opts.guide);
   if (!notice) return;
@@ -4170,6 +4383,7 @@ const EMPTY_PROBE: Readonly<ProbeClassification> = {
   launchRuntime: null,
   launchOamNotAbsolute: null,
   launchOamEntryMissing: null,
+  launchOamEntry: null,
   launchForeignPath: null,
   launchNoCommand: false,
   entryProjectKey: null,
@@ -4735,6 +4949,7 @@ function launchChecks(
   | "launchRuntime"
   | "launchOamNotAbsolute"
   | "launchOamEntryMissing"
+  | "launchOamEntry"
   | "launchForeignPath"
   | "launchNoCommand"
 > {
@@ -4749,6 +4964,7 @@ function launchChecks(
   let launchRuntime: "oam" | "node" | null = null;
   let launchOamNotAbsolute: string | null = null;
   let launchOamEntryMissing: string | null = null;
+  let launchOamEntry: string | null = null;
   let launchForeignPath: string | null = null;
   // True until a string `command` (something to spawn) or a string endpoint
   // key (something to connect to) is found on the entry. `{}`, `null`, a
@@ -4835,6 +5051,7 @@ function launchChecks(
             // the one test both use; it is asked only once the seam has said
             // something is there.
             const entryPath = oamArgv.entry;
+            if (entryPath !== null && isAbsolute(entryPath)) launchOamEntry = entryPath;
             if (
               entryPath !== null &&
               isAbsolute(entryPath) &&
@@ -4852,6 +5069,7 @@ function launchChecks(
     launchRuntime,
     launchOamNotAbsolute,
     launchOamEntryMissing,
+    launchOamEntry,
     launchForeignPath,
     launchNoCommand,
   };
