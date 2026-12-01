@@ -73,7 +73,6 @@ import {
   terminateWithNewline,
   unloadableConfigProblem,
 } from "../client-config.js";
-import { UTF8_BOM } from "../client-config-json.js";
 // unloadableConfigFix through install-targets.ts's RE-EXPORT, which is where
 // the consumers reach it -- so a dropped re-export fails this file too.
 import {
@@ -91,6 +90,8 @@ import {
 // assertion means. (A lone backslash-n cannot hide the same way -- it ends the
 // literal and the file stops parsing -- so LF stays a readable escape.)
 const CR = String.fromCharCode(13);
+/** U+FEFF, from its code point for the same reason. */
+const UTF8_BOM = String.fromCharCode(0xfeff);
 
 const FIXTURES = fileURLToPath(new URL("fixtures/cline/", import.meta.url));
 
@@ -536,8 +537,6 @@ describe("each site's own bytes", () => {
     // rejects it, so a BOM-prefixed file is one Cline cannot read. The splicer
     // drops the BOM and does not re-emit it, so the write is the fix -- which
     // is why a BOM is NOT a refusal.
-    expect(UTF8_BOM.charCodeAt(0)).toBe(0xfeff);
-    expect(UTF8_BOM.length).toBe(1);
     const base = machine("linux");
     const shared = sitesOf(base)[0].resolved;
     mkdirSync(dirname(shared.absolute), { recursive: true });
