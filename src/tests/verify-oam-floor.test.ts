@@ -207,6 +207,24 @@ describe("verify-oam-floor raiseFloorText", () => {
     );
   });
 
+  it("moves the real MIN_OAM_VERSION line and the real ratchet literal, and nothing else in either file", () => {
+    // The fixture above is shaped like the real files; this is the real files,
+    // so an indent, quote or comment change in either one that the regexes no
+    // longer match fails here, not at the next --raise.
+    const src = readFileSync(join(REPO_ROOT, FLOOR_SRC), "utf8");
+    const test = readFileSync(join(REPO_ROOT, FLOOR_TEST), "utf8");
+    const [major, minor] = MIN_OAM_VERSION.split(".").map(Number);
+    const next = `${major}.${minor + 1}.0`;
+    const r = raiseFloorText({ src, test, changelog: fixture().changelog, next, day: "2026-09-21" });
+    expect(r.prev).toBe(MIN_OAM_VERSION);
+    expect(r.src).toBe(
+      src.replace(`export const MIN_OAM_VERSION = "${MIN_OAM_VERSION}";`, `export const MIN_OAM_VERSION = "${next}";`),
+    );
+    expect(r.test).toBe(test.replace(`const FLOOR = "${MIN_OAM_VERSION}";`, `const FLOOR = "${next}";`));
+    expect(r.src).not.toBe(src);
+    expect(r.test).not.toBe(test);
+  });
+
   it("appends at the end of the file when Unreleased is the only section, keeping one trailing newline", () => {
     const f = fixture();
     f.changelog = "# Changelog\n\n## Unreleased -- things\n\nA paragraph.\n";
@@ -371,6 +389,23 @@ describe("verify-oam-floor oamVersion", () => {
   });
 });
 
+/**
+ * Whether `pid` has exited. A child this process has not reaped yet -- its
+ * event loop is blocked -- is a zombie on POSIX: still answering kill 0, but
+ * with its pipes closed, which is all the EPIPE case needs. Windows answers
+ * kill 0 with ESRCH once the process is gone, reaped or not.
+ */
+function exited(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return true;
+  }
+  if (process.platform === "win32") return false;
+  const stat = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout?.trim() ?? "";
+  return stat === "" || stat.startsWith("Z");
+}
+
 describe("verify-oam-floor probeHosting", () => {
   // The real probe against node hosting the real server: initialize,
   // tools/list and tools/call over stdio, exactly what `oam run` would carry.
@@ -465,10 +500,14 @@ process.stdin.resume();
     // With no 'error' listener on the child's stdin that EPIPE is an uncaught
     // exception -- a stack trace where the script promises one FAIL line.
     // Measured before the fix: the blocked parent got EPIPE every time; the
-    // same child without the block never did (the write beat the exit). If
-    // the child takes longer than the block to start, the write wins again
-    // and this case passes without exercising the listener -- weaker, never
-    // a false failure.
+    // same child without the block never did (the write beat the exit). The
+    // block lasts until the child is seen gone -- it leaves its pid in a
+    // marker as it exits -- rather than for a fixed time a slow start could
+    // outlast, which let the write win again and the case pass without
+    // exercising the listener.
+    const dir = mkdtempSync(join(tmpdir(), "verify-oam-floor-epipe-"));
+    tmpRoots.push(dir);
+    const marker = join(dir, "pid");
     const src = `
 let buf = "";
 process.stdin.on("data", (c) => {
@@ -476,7 +515,10 @@ process.stdin.on("data", (c) => {
   const i = buf.indexOf("\\n");
   if (i < 0) return;
   const msg = JSON.parse(buf.slice(0, i));
-  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { supportedVersions: ["2026-07-28"] } }) + "\\n", () => process.exit(0));
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { supportedVersions: ["2026-07-28"] } }) + "\\n", () => {
+    require("fs").writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+    process.exit(0);
+  });
 });
 `;
     const uncaught: unknown[] = [];
@@ -486,11 +528,24 @@ process.stdin.on("data", (c) => {
       const probing = probeHosting({
         command: process.execPath,
         args: ["-e", src],
-        timeoutMs: 10_000,
+        // Above the block's 30 s cap, so the probe's own timer is not already
+        // due when this thread resumes and does not answer in its place.
+        timeoutMs: 60_000,
         era: "2026-07-28",
       });
       probing.catch(() => {});
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+      const slice = new Int32Array(new SharedArrayBuffer(4));
+      const deadline = Date.now() + 30_000;
+      let pid = 0;
+      while (!(pid > 0 && exited(pid)) && Date.now() < deadline) {
+        try {
+          pid = Number(readFileSync(marker, "utf8"));
+        } catch {
+          // Not written yet.
+        }
+        Atomics.wait(slice, 0, 0, 25);
+      }
+      expect(pid > 0 && exited(pid), "the server did not exit while this thread was blocked").toBe(true);
       await expect(probing).rejects.toThrow("before the probe finished");
       // An EPIPE surfaces a tick or two after the write that caused it.
       await new Promise((r) => setTimeout(r, 100));

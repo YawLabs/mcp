@@ -17,6 +17,7 @@ import {
 } from "../../scripts/verify-clients.mjs";
 import { CLIENT_ALIASES, clientChoices } from "../client-aliases.js";
 import { CLIENT_ENV_VARS } from "../client-config.js";
+import { parseInstallArgs } from "../install-cmd.js";
 import { INSTALL_TARGETS } from "../install-targets.js";
 
 // The pure half of scripts/verify-clients.mjs, the release gate that installs
@@ -27,10 +28,12 @@ import { INSTALL_TARGETS } from "../install-targets.js";
 
 describe("verify-clients: what it reads off the CLI", () => {
   it("parses every id `install --help` names, aliases included", () => {
-    // The usage line is built from clientChoices(); the script's regex has to
-    // accept every character an id can hold.
-    const usage = `Usage: yaw-mcp install <${clientChoices("install").join("|")}> [--scope user|project|local]`;
-    expect(parseClientIds(usage)).toEqual(clientChoices("install"));
+    // The text index.ts prints for `install --help`, not a copy of its usage
+    // line: the script's regex has to fit what the CLI really says, and accept
+    // every character an id can hold.
+    const help = parseInstallArgs(["--help"]);
+    if (help.ok || !help.help) throw new Error("install --help did not parse as a help request");
+    expect(parseClientIds(help.error)).toEqual(clientChoices("install"));
   });
 
   it("returns no ids for text with no usage line, so the gate fails instead of passing over nothing", () => {

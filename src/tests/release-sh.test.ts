@@ -52,6 +52,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -65,11 +66,10 @@ import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 // Every case here spawnSyncs a real bash running a real script, so the file
-// takes minutes of wall clock and a single case takes seconds. Only one
-// ASSERTS a duration -- the TERM-deaf publisher, and only to tell a KILL (done
-// in seconds) from none (its stub's 60 s sleep); the rest assert on the
-// script's stdout -- so the only clock that matters is the harness's patience,
-// and the global 30 s testTimeout was it.
+// takes minutes of wall clock and a single case takes seconds. None ASSERTS a
+// duration -- they assert on the script's stdout and the files its stubs
+// leave -- so the only clock that matters is the harness's patience, and the
+// global 30 s testTimeout was it.
 //
 // That was enough until the suite grew: the default run packs the parallel
 // files onto every core at once, and under that contention a single case was
@@ -266,12 +266,14 @@ type Fixture = {
   name?: string;
   serverJson?: string | null;
   version?: string;
+  /** Make the fixture inside this directory instead of the temp root. */
+  inside?: string;
 };
 
 const ALL_BINS = ["biome", "tsc", "vitest", "tsup"];
 
 function makeFixture(opts: Fixture = {}): string {
-  const dir = newTmp("release-sh-");
+  const dir = opts.inside ? mkdtempSync(join(opts.inside, "release-sh-")) : newTmp("release-sh-");
   copyFileSync(releaseShPath, join(dir, "release.sh"));
   copyDepsCheck(dir);
 
@@ -324,15 +326,34 @@ function makeFixture(opts: Fixture = {}): string {
  * SKIP_CONFIRM: a fixture has no .git, so the run dies at the branch probe
  * shortly after the guards under test -- which is the brake keeping this from
  * ever reaching a gate, a push or a publish.
+ *
+ * "No .git" has to hold for every directory above the fixture too: with a
+ * temp dir inside a checkout (TMPDIR pointed into a repo), git would find that
+ * repo, and the run would read its branch and status instead of dying.
+ * GIT_CEILING_DIRECTORIES stops git's upward search at the fixture; baseEnv
+ * has already dropped the caller's GIT_* variables, so this is the only one.
  */
 function runRelease(dir: string, version = "9.9.9", env: Record<string, string> = {}): RunResult {
   const r = spawnSync("bash", ["./release.sh", version], {
     cwd: dir,
     encoding: "utf8",
-    env: { ...baseEnv(), NO_COLOR: "1", ...env },
+    env: { ...baseEnv(), NO_COLOR: "1", GIT_CEILING_DIRECTORIES: dirname(dir), ...env },
   });
   return { status: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
+
+describe("release.sh fixture run brake", () => {
+  it("dies with no git repository even when the temp dir sits inside a checkout on main", () => {
+    // Without the ceiling, git finds the enclosing repo: the run reads ITS
+    // branch and status, and the brake every fixture case relies on is gone.
+    const outer = newTmp("release-sh-outer-");
+    git(outer, ["init", "-q", "-b", "main"]);
+    git(outer, ["commit", "-q", "--allow-empty", "-m", "base"]);
+    const r = runRelease(makeFixture({ inside: outer }));
+    expect(r.out).toContain("not a git repository");
+    expect(r.status).not.toBe(0);
+  });
+});
 
 describe("release.sh dependency guard (fixture run)", () => {
   it("names every missing bin when node_modules/.bin is empty", () => {
@@ -1880,7 +1901,7 @@ describe("release.sh mcp-publisher publish retry", () => {
     failureText: string,
     thenText = "",
     extra: { env?: Record<string, string>; preamble?: string } = {},
-  ): RunResult & { tries: number } {
+  ): RunResult & { tries: number; work: string } {
     const work = newTmp("release-pub-bin-");
     // The publisher stub fails `failures` times with `failureText`, then
     // publishes -- or, when `thenText` is set, fails with that instead. Each
@@ -1894,8 +1915,13 @@ describe("release.sh mcp-publisher publish retry", () => {
       'n=$(( $(ls "$FAKE_STATE" | grep -c "^call-") + 1 )); : > "$FAKE_STATE/call-$n"',
       // FAKE_HANG: the first call never answers, like a registry that holds the
       // connection open; exec, so no bash parent sits between timeout and the
-      // hang. FAKE_HANG=deaf also ignores TERM, which only the KILL ends.
-      'if [ "$n" -eq 1 ] && [ "${FAKE_HANG:-}" = deaf ]; then trap "" TERM; exec sleep 60; fi',
+      // hang. FAKE_HANG=deaf also ignores TERM, which only the KILL ends: this
+      // bash stays in place, so a call the KILL did not end leaves a
+      // deaf-outlived marker once its sleep is over. The sleep gets no stdio,
+      // so the orphan the KILL leaves behind cannot hold the pipe into tee open.
+      'if [ "$n" -eq 1 ] && [ "${FAKE_HANG:-}" = deaf ]; then',
+      '  trap "" TERM; sleep 60 </dev/null >/dev/null 2>&1; : > "$FAKE_STATE/deaf-outlived"; exit 1',
+      "fi",
       'if [ "$n" -eq 1 ] && [ -n "${FAKE_HANG:-}" ]; then exec sleep 60; fi',
       `if [ "$n" -le ${failures} ]; then echo "$FAKE_FAILURE" >&2; exit 1; fi`,
       'if [ -n "$FAKE_THEN" ]; then echo "$FAKE_THEN" >&2; exit 1; fi',
@@ -1928,7 +1954,7 @@ describe("release.sh mcp-publisher publish retry", () => {
       ...extra.env,
     });
     const tries = readdirSync(work).filter((f) => f.startsWith("call-")).length;
-    return { ...r, tries };
+    return { ...r, tries, work };
   }
 
   it("publishes on the first attempt when the registry sees npm's document", () => {
@@ -2102,12 +2128,13 @@ describe("release.sh mcp-publisher publish retry", () => {
   it.skipIf(!hasCoreutilsTimeout)("kills an attempt that ignores the stop signal, and retries it", () => {
     // Only the KILL after MCP_PUBLISH_KILL_AFTER_S ends this one: timeout(1)'s -k.
     // Without it, timeout(1) still returns 124 -- but only once the deaf
-    // publisher's 60 s sleep ends -- so the time is what shows the KILL landed.
-    const t0 = Date.now();
+    // publisher's 60 s sleep ends, and that publisher then leaves its
+    // deaf-outlived marker. No marker is what shows the KILL landed, with no
+    // clock for a loaded machine to stretch.
     const r = run(0, "", "", {
       env: { FAKE_HANG: "deaf", MCP_PUBLISH_TIMEOUT_S: "5", MCP_PUBLISH_KILL_AFTER_S: "1" },
     });
-    expect(Date.now() - t0, r.out).toBeLessThan(40_000);
+    expect(existsSync(join(r.work, "deaf-outlived")), r.out).toBe(false);
     expect(r.tries, r.out).toBe(2);
     expect(r.out).toContain("WARN The MCP registry did not answer within 5s (attempt 1/4) -- retrying in 30s");
     expect(r.out).toContain("INFO Published server.json to MCP registry");
@@ -2518,6 +2545,45 @@ describe("release.sh changelog retitle", () => {
     expect(r.out).toContain("RC=0");
     expect(r.after).toBe("# Changelog\n\n```\n## 1.0.0 example\n```\n\n## Unreleased\n\n## 1.2.0\n\nThe notes.\n");
   });
+
+  // A fence closes only on a bare line of the opener's character that is at
+  // least as long. Each case puts one inner marker inside a ```` fence, right
+  // before `## not a heading`, and that marker breaks exactly one clause of the
+  // rule. Without that clause the marker closes the fence, the fenced heading
+  // ends the section, and the off switch below the fence drops out of the body.
+  for (const { clause, inner } of [
+    { clause: "length: a shorter ``` does not close it", inner: "```" },
+    { clause: "character: a ~~~~ does not close it", inner: "~~~~" },
+    { clause: "bare line: a ````text does not close it", inner: "````text" },
+  ]) {
+    it(`keeps a four-backtick fence open in the notes body (${clause})`, () => {
+      const changelog = (heading: string) =>
+        [
+          "# Changelog",
+          "",
+          heading,
+          "",
+          "````",
+          inner,
+          "## not a heading",
+          "````",
+          "",
+          "Set YAW_MCP_NEW_THING=0 to disable it.",
+          "",
+          "## 1.1.0",
+          "",
+          "Old.",
+          "",
+        ].join("\n");
+      const want = `BODY=[|\`\`\`\`|${inner}|## not a heading|\`\`\`\`||Set YAW_MCP_NEW_THING=0 to disable it.||]`;
+      for (const heading of ["## Unreleased", "## 1.2.0 -- summary"]) {
+        const dir = newTmp("release-fence-close-");
+        writeFileSync(join(dir, "CHANGELOG.md"), changelog(heading));
+        const r = runBash([helpers, "echo \"BODY=[$(changelog_notes_body 1.2.0 | tr '\\n' '|')]\""].join("\n"), dir);
+        expect(r.out, heading).toContain(want);
+      }
+    });
+  }
 
   it("refuses a code fence that never closes (exit 5) rather than reporting a missing Unreleased", () => {
     // Without its own code the unclosed fence read every later heading as
