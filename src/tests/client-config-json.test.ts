@@ -24,7 +24,12 @@ import {
   unloadableConfigFix,
   unloadableConfigProblem,
 } from "../client-config.js";
-import { buildFreshConfig, JSON_ADAPTER, JSONC_ADAPTER, UTF8_BOM } from "../client-config-json.js";
+import { buildFreshConfig, JSON_ADAPTER, JSONC_ADAPTER } from "../client-config-json.js";
+
+/** U+FEFF, from its code point: an escape typed into this file is one backslash
+ *  level away from becoming something else. */
+const UTF8_BOM = String.fromCharCode(0xfeff);
+
 import { deepEqualJson } from "../install-cmd.js";
 
 // TAB is built from its code point, never typed as an escape: a backslash-t
@@ -303,8 +308,6 @@ describe("strict JSON refuses what its client cannot read", () => {
     const view = classifyClientConfig(`${UTF8_BOM}{"mcpServers":{}}`, STRICT);
     expect(view.read.kind).toBe("ok");
     expect(view.unloadable()).toBeNull();
-    expect(UTF8_BOM.charCodeAt(0)).toBe(0xfeff);
-    expect(UTF8_BOM.length).toBe(1);
   });
 
   it("reports a genuinely broken strict file as malformed, not as unloadable", () => {

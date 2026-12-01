@@ -21,8 +21,14 @@
 //     carried so the wording CAN come to depend on it (whether the file stays
 //     behind is the obvious candidate); until something reads it, it is data.
 
-import { isAbsolute, join, resolve } from "node:path";
-import { defineTarget, type PathBase, type ResolvedPath } from "./install-target-model.js";
+import { join } from "node:path";
+import {
+  defineTarget,
+  displayJoin,
+  envPathOverride,
+  type PathBase,
+  type ResolvedPath,
+} from "./install-target-model.js";
 
 /** The file name inside `mcpServers/`. Named for the tool, not for
  *  ENTRY_NAME: the entry KEY inside it is `mcp` like every other client's, but
@@ -35,33 +41,31 @@ const CONTINUE_FILE = "yaw-mcp.json";
  *  for every client (Zed's variable is ignored when relative; this one is
  *  not). A relative value is inherently a guess, because the IDE resolves it
  *  against ITS process cwd, not ours. Surrounding whitespace is stripped
- *  first, as the Cline row strips it: a value of spaces is not a directory
- *  the user meant, and is treated as unset.
+ *  first (`envPathOverride`): a value of spaces is not a directory the user
+ *  meant, and is treated as unset.
  *
  *  `envDirected` says which branch answered, so the caller does not have to
  *  infer it by comparing `display` against `dir` -- a comparison that happens
  *  to hold today only because the env branch spells the two the same. */
 function continueGlobalDir(base: PathBase): { dir: string; display: string; envDirected: boolean } {
-  const raw = base.env.continueGlobalDir?.trim();
-  if (raw && raw.length > 0) {
-    const dir = isAbsolute(raw) ? raw : resolve(raw);
+  const dir = envPathOverride(base.env.continueGlobalDir);
+  if (dir !== undefined) {
     // Shown verbatim, the CLAUDE_CONFIG_DIR precedent: a `~` spelling would
     // hide the redirect that put the file somewhere else.
     return { dir, display: dir, envDirected: true };
   }
   return {
     dir: join(base.home, ".continue"),
-    display: base.os === "windows" ? "%USERPROFILE%\\.continue" : "~/.continue",
+    display: displayJoin(base.os, ["~", ".continue"]),
     envDirected: false,
   };
 }
 
 function resolveContinuePath(base: PathBase): ResolvedPath {
-  const sep = base.os === "windows" ? "\\" : "/";
   if (base.scope === "project") {
     return {
       absolute: join(base.projectDir, ".continue", "mcpServers", CONTINUE_FILE),
-      display: ["<project folder>", ".continue", "mcpServers", CONTINUE_FILE].join(sep),
+      display: displayJoin(base.os, ["<project folder>", ".continue", "mcpServers", CONTINUE_FILE]),
       containerPath: ["mcpServers"],
     };
   }
@@ -69,7 +73,7 @@ function resolveContinuePath(base: PathBase): ResolvedPath {
   const absolute = join(global.dir, "mcpServers", CONTINUE_FILE);
   // An env-directed dir is already absolute and is shown as-is; the default
   // keeps the `~` / `%USERPROFILE%` spelling the other rows use.
-  const display = global.envDirected ? absolute : [global.display, "mcpServers", CONTINUE_FILE].join(sep);
+  const display = global.envDirected ? absolute : displayJoin(base.os, [global.display, "mcpServers", CONTINUE_FILE]);
   return { absolute, display, containerPath: ["mcpServers"] };
 }
 
