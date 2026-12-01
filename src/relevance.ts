@@ -319,7 +319,10 @@ export function normalizeTerm(token: string): string {
   // -> "cooky"); the final-e strip below would leave it at "cooki" instead.
   else if (s.endsWith("ie") && s.length > 4) s = `${s.slice(0, -2)}y`;
   else if (s.endsWith("sses")) s = s.slice(0, -2);
-  else if (/(?:x|z|ch|sh)es$/.test(s)) s = s.slice(0, -2);
+  // restoreE gives a 3-letter CVC stem back the e its singular keeps, so
+  // "sizes" -> "siz" -> "size" meets "size", which is too short for the
+  // final-e strip below. No e after x: "fixes" -> "fix".
+  else if (/(?:x|z|ch|sh)es$/.test(s)) s = restoreE(s.slice(0, -2));
   else if (s.endsWith("s") && !/(?:ss|us|is)$/.test(s)) s = s.slice(0, -1);
 
   if (s.endsWith("ied") && s.length > 4) s = `${s.slice(0, -3)}y`;
@@ -678,8 +681,9 @@ function docFor(docKey: string, server: RankableServer): IndexedDoc {
 // phrase is a 3+ letter word that is not a common action verb, not a generic
 // product word (mcp, server, api ...) and, in a tool name, not the server's
 // own namespace or name; the phrase recurs (two or more tool names) unless it
-// is exactly one server's namespace or name; and an acronym two different
-// phrases produce is dropped as ambiguous.
+// is exactly one server's namespace or name. Either shape is dropped as
+// ambiguous when two different sources produce it: an acronym of two phrases,
+// or a numeronym of two words (cloudflare and confluence are both "c8e").
 
 /** Generic action verbs that lead most tool names. A phrase starting or
  *  containing one is an operation, not a noun people abbreviate: `get_user`
@@ -762,6 +766,8 @@ function deriveAliases(servers: RankableServer[], idf: Map<string, number>): Map
       }
     }
   };
+  // numeronym -> the namespace / server-name words that produce it
+  const numeronyms = new Map<string, Set<string>>();
   const aliases = new Map<string, string[]>();
   const offer = (alias: string, terms: string[]) => {
     if (idf.has(alias) || ABBREVIATIONS[alias] || SUB_FLOOR_STOPWORDS.has(alias)) return;
@@ -783,9 +789,19 @@ function deriveAliases(servers: RankableServer[], idf: Map<string, number>): Map
       );
     for (const word of [...nsTokens, ...nameTokens]) {
       if (word.length >= MIN_NUMERONYM_WORD && /^[a-z]+$/.test(word)) {
-        offer(`${word[0]}${word.length - 2}${word[word.length - 1]}`, normalizeTokens([word]));
+        const numeronym = `${word[0]}${word.length - 2}${word[word.length - 1]}`;
+        let words = numeronyms.get(numeronym);
+        if (!words) {
+          words = new Set();
+          numeronyms.set(numeronym, words);
+        }
+        words.add(word);
       }
     }
+  }
+  for (const [numeronym, words] of numeronyms) {
+    if (words.size !== 1) continue; // ambiguous: cloudflare and confluence are both "c8e"
+    offer(numeronym, normalizeTokens([...words]));
   }
   for (const [acronym, byPhrase] of phrases) {
     if (byPhrase.size !== 1) continue; // ambiguous: two phrases, one acronym

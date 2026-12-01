@@ -6,11 +6,13 @@ import { tokenize } from "../relevance.js";
 const noExclude = () => false;
 
 // Two intents that share >= 3 tokens (each >= 3 chars, so they survive
-// tokenize's MIN_TOKEN_LEN filter) and clear Jaccard >= 0.4.
-//   tokens(A): create github issue tracker  -> {create, github, issue, tracker}
+// tokenize's MIN_TOKEN_LEN filter) and clear Jaccard >= 0.4. A does not
+// name github, the server it is routed to: a route asked for by name is
+// never a miss (see "does not book a miss against a server the intent named").
+//   tokens(A): create issue tracker         -> {create, issue, tracker}
 //   tokens(B): create gitlab issue tracker  -> {create, gitlab, issue, tracker}
-// shared = {create, issue, tracker} = 3; union = 5; jaccard = 0.6.
-const INTENT_A = "create github issue tracker";
+// shared = {create, issue, tracker} = 3; union = 4; jaccard = 0.75.
+const INTENT_A = "create issue tracker";
 const INTENT_B = "create gitlab issue tracker";
 
 describe("RedispatchTracker", () => {
@@ -50,9 +52,29 @@ describe("RedispatchTracker", () => {
   });
 
   it("markUse on an unknown namespace is a no-op", () => {
+    // A graded, abandoned github record is live, so a markUse that strayed
+    // onto it (flipping furtherUse) would hide the real miss below.
     const t = new RedispatchTracker();
+    t.push("github", tokenize(INTENT_A), 1000);
+    t.markReply("github", true);
     t.markUse("never-dispatched");
-    expect(t.detectMiss("gitlab", tokenize(INTENT_B), 2000, noExclude)).toBeNull();
+    expect(t.detectMiss("gitlab", tokenize(INTENT_B), 2000, noExclude)).toEqual({ loser: "github" });
+  });
+
+  it("does not book a miss against a server the intent named", () => {
+    // One clean call that did its job, then a sibling task on another
+    // tracker: 4 of 6 content tokens shared (0.67), but github was asked for.
+    const t = new RedispatchTracker();
+    t.push("github", tokenize("create github issue for login bug"), 1000);
+    t.markReply("github", true);
+    expect(t.detectMiss("linear", tokenize("create linear issue for login bug"), 2000, noExclude)).toBeNull();
+    // The same pair with github unnamed is still a miss: only the name exempts.
+    const u = new RedispatchTracker();
+    u.push("github", tokenize("create issue for login bug"), 1000);
+    u.markReply("github", true);
+    expect(u.detectMiss("linear", tokenize("create linear issue for login bug"), 2000, noExclude)).toEqual({
+      loser: "github",
+    });
   });
 
   it("markReply grades the record for ITS namespace, not the newest dispatch", () => {

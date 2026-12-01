@@ -155,6 +155,19 @@ describe("redactIntent", () => {
     }
   });
 
+  it("keeps an identifier that starts with a secret prefix but carries no key tail", () => {
+    for (const ident of ["sk-learn", "pk_id", "tok_count", "SK-II", "ghp_value"]) {
+      const r = redactIntent(`use ${ident} here`);
+      expect(r.redactedCount, ident).toBe(0);
+      expect(r.tokens, ident).toEqual(expect.arrayContaining(["use", "here"]));
+      expect(r.tokens.length, ident).toBe(4);
+    }
+    // The floors: 12 characters mixing letters and digits, else 16 of anything.
+    expect(redactIntent("use sk-abcd1234efgh now").redactedCount).toBe(1);
+    expect(redactIntent("use sk-abcdefghijk now").redactedCount).toBe(0);
+    expect(redactIntent("use sk-abcdefghijklmnop now").redactedCount).toBe(1);
+  });
+
   it("does not scrub an ordinary hyphenated word that merely contains a prefix", () => {
     // The `(?<![A-Za-z0-9])` boundary keeps the raw pattern off the "sk-" in
     // "task-list"; only a prefix at a real token boundary counts.

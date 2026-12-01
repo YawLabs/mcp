@@ -806,6 +806,17 @@ describe("normalizeTerm (light suffix fold)", () => {
     expect(normalizeTerm("branches")).toBe(normalizeTerm("branch"));
   });
 
+  it("folds a 4-letter -ze word and its -es plural to one key", () => {
+    for (const base of ["size", "maze", "haze", "doze"]) {
+      expect(normalizeTerm(`${base}s`), base).toBe(normalizeTerm(base));
+      expect(normalizeTerm(`${base.slice(0, -1)}ed`), base).toBe(normalizeTerm(base));
+    }
+    expect(normalizeTerm("sizing")).toBe(normalizeTerm("size"));
+    // a 3-letter x stem takes no e back
+    expect(normalizeTerm("fixes")).toBe(normalizeTerm("fix"));
+    expect(normalizeTerm("boxes")).toBe("box");
+  });
+
   it("folds -able / -ability, so vulnerable meets vulnerabilities", () => {
     expect(normalizeTerm("vulnerable")).toBe(normalizeTerm("vulnerabilities"));
   });
@@ -1041,6 +1052,16 @@ describe("aliases derived from the installed servers", () => {
   it("maps the numeronym of a long namespace word", () => {
     const obs = { namespace: "observability", name: "Observability", description: "Metrics and traces", tools: [] };
     expect(rankServers("o11y dashboards", [chat, obs]).map((r) => r.namespace)).toEqual(["observability"]);
+  });
+
+  it("drops a numeronym two different words produce", () => {
+    const cf = { namespace: "cloudflare", name: "Cloudflare", description: "DNS and workers", tools: [] };
+    const conf = { namespace: "confluence", name: "Confluence", description: "Wiki pages", tools: [] };
+    // Both are "c8e"; whichever came last used to take the alias.
+    expect(rankServers("c8e", [chat, cf, conf])).toEqual([]);
+    expect(rankServers("c8e", [chat, conf, cf])).toEqual([]);
+    // ...while one word still earns it, even when its namespace and name both spell it.
+    expect(rankServers("c8e", [chat, cf]).map((r) => r.namespace)).toEqual(["cloudflare"]);
   });
 });
 

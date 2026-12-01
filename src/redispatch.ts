@@ -12,7 +12,7 @@
 // so a test controls the clock. Nothing here is persisted or restorable: the
 // ring lives and dies with the process.
 
-import { QUERY_FUNCTION_WORDS } from "./relevance.js";
+import { QUERY_FUNCTION_WORDS, tokenize } from "./relevance.js";
 
 export interface RedispatchMiss {
   loser: string;
@@ -25,6 +25,8 @@ interface DispatchRecord {
   // words (see contentTokens) -- stored as a Set so similarity is a straight
   // set operation with no re-tokenizing.
   tokens: Set<string>;
+  // The intent named this record's own server (see namesOwnServer).
+  namedOwnServer: boolean;
   time: number;
   // True once ANY reply (clean or not) has been observed for this record.
   // The SECOND observed reply flips furtherUse, so an error-then-success
@@ -73,6 +75,17 @@ function contentTokens(intentTokens: readonly string[]): Set<string> {
   return out;
 }
 
+// Whether an intent's content tokens name the server it was routed to. A
+// route the intent asked for by name is the right route even when the next
+// dispatch is a near-copy: "create github issue for login bug" -> github,
+// then "create linear issue for login bug" -> linear share 4 of 6 tokens
+// (0.67), but that is a second task on a second tracker, not a correction,
+// and github used to take a persisted recordMiss for doing what it was asked.
+// A namespace token under tokenize's 3-character floor ("gh") cannot match.
+function namesOwnServer(namespace: string, tokens: Set<string>): boolean {
+  return tokenize(namespace).some((t) => tokens.has(t));
+}
+
 function jaccard(a: Set<string>, b: Set<string>): { score: number; shared: number } {
   if (a.size === 0 || b.size === 0) return { score: 0, shared: 0 };
   let shared = 0;
@@ -98,9 +111,11 @@ export class RedispatchTracker {
     for (const rec of this.ring) {
       if (rec.namespace === namespace && !rec.consumed) rec.furtherUse = true;
     }
+    const tokens = contentTokens(intentTokens);
     this.ring.push({
       namespace,
-      tokens: contentTokens(intentTokens),
+      tokens,
+      namedOwnServer: namesOwnServer(namespace, tokens),
       time: now,
       replied: false,
       cleanReply: false,
@@ -160,8 +175,8 @@ export class RedispatchTracker {
 
   // When a new dispatch (newNamespace) lands, look back over the recent ring
   // for an ABANDONED record (cleanReply && !furtherUse) on a DIFFERENT
-  // namespace whose intent is SIMILAR to newTokens and within the time
-  // window. If found, that earlier server was the wrong route -> return
+  // namespace, whose intent did not name that namespace, and whose intent is
+  // SIMILAR to newTokens and within the time window. If found, that earlier server was the wrong route -> return
   // { loser }. isExcluded(a, b) returns true when a->b is a known legitimate
   // multi-server chain (curated bundle / detected pack) and must NOT be
   // treated as a miss. Returns null when no miss.
@@ -182,6 +197,8 @@ export class RedispatchTracker {
       if (rec.namespace === newNamespace) continue;
       // Must have been tried-and-abandoned.
       if (!rec.cleanReply || rec.furtherUse) continue;
+      // Asked for by name -> the route was right, whatever came next.
+      if (rec.namedOwnServer) continue;
       // Time window: gate on the timestamps, not array position.
       if (now - rec.time > WINDOW_MS) continue;
       // Legitimate multi-server chain -> not a miss.

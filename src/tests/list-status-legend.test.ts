@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { escapeRegex } from "../escape-regex.js";
 import { INSTALL_TARGETS, type InstallOS } from "../install-targets.js";
 
 // The `install --list` legend in src/index.ts enumerates what the STATUS
@@ -151,17 +152,13 @@ function listLegend(): string {
   return source.slice(start, end).replace(/\\`/g, "`").replace(/\s+/g, " ");
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** True when the legend names `shape` as a status: backticked, optionally
  *  followed by the `<placeholder>` the legend writes for the runtime half of a
  *  template (`` `legacy: <key>` ``). Backticks are required on both sides, so
  *  `installed` is not satisfied by the `not installed` entry sitting next to
  *  it. */
 function legendNames(legend: string, shape: string): boolean {
-  return new RegExp(`\`${escapeRegExp(shape)}(?:<[a-z]+>)?\``).test(legend);
+  return new RegExp(`\`${escapeRegex(shape)}(?:<[a-z]+>)?\``).test(legend);
 }
 
 const INSTALL_CMD = readFileSync(join(SRC_DIR, "install-cmd.ts"), "utf8");

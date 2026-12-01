@@ -4,8 +4,15 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fallbackToolsFor } from "../fallback-tools.js";
 import { FOUNDRY_FILENAME } from "../foundry.js";
-import { DEFAULT_OUT, defaultLoadServers, FOUNDRY_USAGE, parseFoundryArgs, runFoundryExport } from "../foundry-cmd.js";
-import { DEFAULT_CORPUS_CAP } from "../foundry-corpus.js";
+import {
+  DEFAULT_OUT,
+  defaultLoadServers,
+  FOUNDRY_USAGE,
+  isRepoRoot,
+  parseFoundryArgs,
+  runFoundryExport,
+} from "../foundry-cmd.js";
+import { DEFAULT_CORPUS_CAP, FOUNDRY_CORPUS_VERSION, FOUNDRY_TOP3_FLOOR } from "../foundry-corpus.js";
 import { localBundlesPath } from "../local-bundles.js";
 import { CONFIG_DIRNAME, userConfigDir } from "../paths.js";
 import { STATE_SCHEMA_VERSION, statePath } from "../persistence.js";
@@ -135,7 +142,7 @@ describe("runFoundryExport", () => {
     });
     expect(r.exitCode).toBe(0);
     const corpus = JSON.parse(readFileSync(out, "utf8"));
-    expect(corpus.version).toBe(1);
+    expect(corpus.version).toBe(FOUNDRY_CORPUS_VERSION);
     expect(corpus.servers).toHaveLength(2);
     const gh = corpus.entries.find((e: { chosen: string }) => e.chosen === "github");
     expect(gh.weight).toBe(2);
@@ -146,7 +153,8 @@ describe("runFoundryExport", () => {
     // FOUNDRY_TOP3_FLOOR; the fixture README only says to ratchet the floor
     // UP, so an export could land below it with no warning until `npm test`
     // went red. Traces whose tokens name NEITHER server's vocabulary rank
-    // both near-zero, so top-3 for these two chosen servers is well under 0.7.
+    // both near-zero, so top-3 for these two chosen servers is well under the
+    // floor.
     const out = join(dir, "corpus.json");
     const blob = [
       JSON.stringify({ tokens: ["zzz", "qqq"], chosen: "github" }),
@@ -176,7 +184,10 @@ describe("runFoundryExport", () => {
       writeErr: () => {},
     });
     const summary = JSON.parse(jsonLines.join(""));
-    expect(summary.floor).toBe(0.7);
+    expect(summary.floor).toBe(FOUNDRY_TOP3_FLOOR);
+    // The premise, stated: these traces really do score under the floor, so
+    // the verdict above is not the floor having been ratcheted past them.
+    expect(summary.top3).toBeLessThan(FOUNDRY_TOP3_FLOOR);
     expect(summary.belowFloor).toBe(true);
   });
 
@@ -273,6 +284,40 @@ describe("runFoundryExport", () => {
     });
     expect(r.exitCode).toBe(0);
     expect(existsSync(join(dir, "nested", "corpus.json"))).toBe(true);
+  });
+
+  it("refuses the default --out from a cwd that is not the repo root", async () => {
+    // DEFAULT_OUT is repo-root-relative but resolves against the cwd, so from
+    // anywhere else it used to create a stray fixture tree, exit 0, and leave
+    // the routing gate dormant.
+    const errs: string[] = [];
+    let read = false;
+    const r = await runFoundryExport({
+      out: DEFAULT_OUT,
+      cap: 500,
+      json: false,
+      cwd: dir,
+      readTraces: () => {
+        read = true;
+        return JSON.stringify({ tokens: ["issue", "pull"], chosen: "github" });
+      },
+      loadServers: async () => SERVERS,
+      write: () => {},
+      writeErr: (s) => errs.push(s),
+    });
+    expect(r.exitCode).toBe(1);
+    expect(errs.join("")).toContain("pass --out <path>");
+    expect(existsSync(join(dir, "src"))).toBe(false);
+    expect(read).toBe(false);
+  });
+
+  it("isRepoRoot knows this checkout and nothing else", () => {
+    expect(isRepoRoot(REPO_ROOT)).toBe(true);
+    expect(isRepoRoot(dir)).toBe(false); // no package.json
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "some-other-package" }));
+    expect(isRepoRoot(dir)).toBe(false);
+    writeFileSync(join(dir, "package.json"), "{ not json");
+    expect(isRepoRoot(dir)).toBe(false);
   });
 
   it("warns when snapshot servers carry no tools", async () => {
