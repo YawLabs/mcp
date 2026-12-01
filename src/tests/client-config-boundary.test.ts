@@ -77,11 +77,10 @@ const RULES: Rule[] = [
   {
     what: "a container walk or a raw JSONC entry edit",
     pattern:
-      /\b(?:readNested|walkContainer|mergeClientConfig|readEntryAt|findLegacyEntry|directClientEntries|findBlockedContainerSegment|removeJsoncEntry|editJsoncEntry)\s*\(/,
+      /\b(?:readNested|walkContainer|mergeClientConfig|readEntryAt|directClientEntries|findBlockedContainerSegment|removeJsoncEntry|editJsoncEntry)\s*\(/,
     allowed: {
       "src/client-config-json.ts": "the JSON-family adapter -- these ARE its implementation",
       "src/jsonc.ts": "the splicer the adapter delegates to; it declares editJsoncEntry/removeJsoncEntry",
-      "src/install-targets.ts": "declares findLegacyEntry, which doctor asks",
       "src/doctor-cmd.ts": NOT_YET_MIGRATED,
       "src/config-loader.ts":
         "heals the token-era empty-servers scaffold in ~/.yaw-mcp/config.json (yaw-mcp's own file, read with parseJsonc in the same function)",
@@ -123,7 +122,6 @@ const RULES: Rule[] = [
     pattern: /ENTRY_NAME\s+in\b|\[\s*ENTRY_NAME\s*\]|LEGACY_ENTRY_NAMES\.(?:some|find|includes)/,
     allowed: {
       "src/client-config.ts": "findLegacyKey and the view's default key -- the core's own answer",
-      "src/install-targets.ts": "findLegacyEntry's body, over an object rather than a key list",
       "src/target-codex-cli.ts":
         "the one-element list of names its adapter asks the TOML reader about whole-file spliceability -- " +
         "an array literal, not a membership test on a container (the legacy names are asked separately)",
