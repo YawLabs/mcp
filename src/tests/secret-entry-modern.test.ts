@@ -712,6 +712,40 @@ describe("an explicit activate that joins pre-warm's attempt (#233)", () => {
     expect(text(result)).toContain('Loaded "gh"');
     expect(h.asked).toHaveLength(1);
   });
+
+  it("a second explicit joiner is pointed at that prompt, not handed pre-warm's prompt-less failure", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let spawns = 0;
+    vi.mocked(connectToUpstream).mockImplementation((async (config: UpstreamServerConfig) => {
+      if (spawns++ === 0) await gate;
+      if (!config.env?.GITHUB_TOKEN) throw new Error("GITHUB_TOKEN is required");
+      return fakeConnection(config);
+    }) as unknown as typeof connectToUpstream);
+    const h = await connectClient({
+      servers: [serverConfig("gh")],
+      onElicit: async (params) => {
+        await submitPage(params.url as string, { GITHUB_TOKEN: "tok-joined" });
+        return { action: "accept" };
+      },
+    });
+    await h.client.listTools();
+
+    const prewarm = h.priv.activateOne("gh", undefined, /* fromPrewarm */ true);
+    const first = activate(h, "gh");
+    await vi.waitFor(() => expect(h.priv.prewarmNamespaces.has("gh")).toBe(false));
+    const second = activate(h, "gh");
+    // Let the second call reach the server and join pre-warm's attempt.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+
+    expect((await prewarm).ok).toBe(false);
+    expect(text(await first)).toContain('Loaded "gh"');
+    expect(text(await second)).toContain("waiting on a secret-entry prompt");
+    expect(h.asked).toHaveLength(1);
+  });
 });
 
 describe("a dismissed credential prompt on 2026-07-28 (#233)", () => {

@@ -1545,15 +1545,17 @@ export class ConnectServer {
   // started or shown. A rejected typo deliberately does NOT set it: the value
   // is verified before it is stored, so a slip costs one retry instead of
   // every vault-backed server for the session. Nor does a dismissed dialog
-  // (cancel), or any answer to a prompt pre-warm raised (see
+  // (cancel), or any answer to a prompt pre-warm raised and still owns (see
   // vaultPrewarmDismissed). Spending MAX_VAULT_PASSPHRASE_PROMPTS ends the
   // asking too, but through the count, not this flag -- see vaultAskingEnded
   // -- so an attempt can be refunded once its outcome is known.
   private vaultPassphraseElicited = false;
   // Pre-warm's own stop-asking latch for the vault prompt. Set when a prompt
   // pre-warm raised (on the 2025 protocol, seconds after startup, for a
-  // server the user has not asked for) is declined or dismissed: later
-  // pre-warm batches stop asking, while an explicit activate still can.
+  // server the user has not asked for) is declined or dismissed while
+  // pre-warm still owns the namespace (prewarmOwns): later pre-warm batches
+  // stop asking, while an explicit activate still can -- including one that
+  // joins a pre-warm attempt, which claims it.
   // Latching the session on that answer locked every vault-backed server
   // until restart over one reflexive Esc.
   private vaultPrewarmDismissed = false;
@@ -1622,7 +1624,9 @@ export class ConnectServer {
   // submitted branch of maybeElicitAndRetry), and "no-page" / "no-browser"
   // are wall-shaped failures a follow-up activate would hit identically,
   // so the user gets the bundles.json hint on every attempt. An expired page
-  // never latches: the user may simply have been away.
+  // never latches: the user may simply have been away. Nor does a dismissed
+  // page (cancel), or a decline of a prompt pre-warm raised and still owns
+  // (see credentialEntryRefusal).
   //
   // There is no reset for either prompt's latch short of a new ConnectServer.
   // This one is cleared only by shutdown(); the vault's
@@ -1646,6 +1650,13 @@ export class ConnectServer {
   // activation in flight -- see activateOne -- and cleared whenever a new
   // activation of the namespace starts.
   private askDeferred = new Set<string>();
+  // The activation promises prewarmDormantServers started. Every explicit
+  // caller that joins one is checked for a deferred ask once it settles (see
+  // activateOne), not only the first: claiming the namespace from
+  // prewarmNamespaces happens once, but each joiner after it would otherwise
+  // get the same prompt-less failure. Weak, so a settled promise needs no
+  // cleanup.
+  private prewarmActivations = new WeakSet<Promise<ActivationResult>>();
   // Tracks namespaces whose current activationInflight was initiated by
   // prewarmDormantServers. An explicit mcp_connect_activate clears the
   // namespace from this set, which prevents prewarm from disconnecting a
@@ -1899,6 +1910,14 @@ export class ConnectServer {
    *  refuses one it does not cover). */
   private elicitationCapability(leg: InputLeg | undefined): ClientCapabilities["elicitation"] {
     return leg ? leg.capabilities?.elicitation : this.pushCapabilities()?.elicitation;
+  }
+
+  /** True when pre-warm started this activation and still owns it: no
+   *  explicit activate has claimed the namespace since (activateOne drops a
+   *  claimed one from prewarmNamespaces). `fromPrewarm` alone says how the
+   *  attempt started, not who is waiting on it now. */
+  private prewarmOwns(namespace: string, fromPrewarm: boolean): boolean {
+    return fromPrewarm && this.prewarmNamespaces.has(namespace);
   }
 
   /** True when this activation cannot ask because the session is on
@@ -5925,10 +5944,17 @@ export class ConnectServer {
       // have asked, and joining handed it the prompt-less failure instead.
       // When this call can carry a prompt and pre-warm's attempt stopped at
       // one, run the activation once more under this call's own request.
+      //
+      // Every joiner that can carry a prompt is checked, not only the one
+      // that claimed the namespace. Their callbacks run back to back when the
+      // attempt settles: the first re-run clears askDeferred as it starts, so
+      // a later joiner reads the re-run already in flight as the same signal
+      // and joins it through activateOne.
       const leg = this.inputLegFor(progress);
-      if (joinsPrewarm && leg && this.elicitationCapability(leg)) {
+      if (!fromPrewarm && this.prewarmActivations.has(inflight) && leg && this.elicitationCapability(leg)) {
         return inflight.then((r) => {
-          if (r.ok || r.capped || r.refused || !this.askDeferred.has(namespace)) return r;
+          if (r.ok || r.capped || r.refused) return r;
+          if (!this.askDeferred.has(namespace) && !this.activationInflight.has(namespace)) return r;
           return this.activateOne(namespace, progress);
         });
       }
@@ -5951,6 +5977,7 @@ export class ConnectServer {
         this.activationInflight.delete(namespace);
       }
     });
+    if (fromPrewarm) this.prewarmActivations.add(promise);
     this.activationInflight.set(namespace, promise);
     return promise;
   }
@@ -6868,7 +6895,9 @@ export class ConnectServer {
     }
     // Ended before it was posted (no page, shutdown): the round's slot is free.
     if (leg) leg.askClaimed = false;
-    if (entry.kind !== "submitted") return this.credentialEntryRefusal(namespace, missing, entry);
+    if (entry.kind !== "submitted") {
+      return this.credentialEntryRefusal(namespace, missing, entry, this.prewarmOwns(namespace, fromPrewarm));
+    }
     if (!this.storeCredentialValues(namespace, missing, entry.values)) return null;
     progress?.("Got credentials — retrying load");
     // Recurse — runActivateOne fills the env from elicitedEnv on this
@@ -6894,10 +6923,13 @@ export class ConnectServer {
   // The words for a missing-credential prompt that ended without values:
   // what maybeElicitAndRetry returns right after its prompt, and what a
   // 2026-07-28 re-run returns for the answer its retry brought back.
+  // `prewarmOwned`: pre-warm raised the prompt and no explicit activate has
+  // claimed the namespace since (prewarmOwns).
   private credentialEntryRefusal(
     namespace: string,
     missing: string[],
     entry: Exclude<LoopbackEntryResult, { kind: "submitted" }>,
+    prewarmOwned = false,
   ): ActivationResult | null {
     if (entry.kind === "failed") {
       log("info", "Credential elicitation did not complete", { namespace, missing });
@@ -6915,7 +6947,12 @@ export class ConnectServer {
       // hit the same answer. The early check above renders the raw
       // spawn error on follow-up -- a user who said no wants the
       // original "could not load" message, not a workaround hint.
-      this.credentialElicited.set(namespace, "declined");
+      // Except a prompt pre-warm raised, for a server nobody has called
+      // yet: that answer is about the interruption, as on the vault path.
+      // It spends its ask and latches nothing, so an explicit activate can
+      // still ask while MAX_CREDENTIAL_PROMPTS allows. Pre-warm itself
+      // tries each namespace once a session, so it needs no latch of its own.
+      if (!prewarmOwned) this.credentialElicited.set(namespace, "declined");
       return null;
     }
     if (entry.kind === "cancelled") {
@@ -7028,8 +7065,9 @@ export class ConnectServer {
   // fail every vault-backed server until restart, with the latch preventing
   // the re-ask that could fix it. The user gets MAX_VAULT_PASSPHRASE_PROMPTS
   // tries in total across every server. A decline still ends it immediately
-  // -- that is an answer, not a typo -- unless pre-warm raised the prompt, in
-  // which case it ends only pre-warm's asking (vaultPrewarmDismissed). A
+  // -- that is an answer, not a typo -- unless pre-warm raised the prompt and
+  // no explicit activate has claimed the namespace since, in which case it
+  // ends only pre-warm's asking (vaultPrewarmDismissed). A
   // dismissed dialog (cancel) ends nothing but its own attempt.
   //
   // Concurrency: the prompt itself is deduped through vaultElicitInflight.
@@ -7123,7 +7161,13 @@ export class ConnectServer {
       }
       return null;
     }
-    if (fromPrewarm && this.vaultPrewarmDismissed) {
+    // Keyed on who is waiting NOW, not on how the attempt started: an
+    // explicit activate that joined this pre-warm attempt claimed the
+    // namespace (activateOne drops it from prewarmNamespaces), and quietly
+    // giving up here would hand that caller the raw "vault locked" failure
+    // with no prompt -- and, on 2026-07-28, without the askDeferred mark its
+    // re-run waits for.
+    if (this.prewarmOwns(namespace, fromPrewarm) && this.vaultPrewarmDismissed) {
       log("debug", "Vault is locked and a pre-warm prompt was already dismissed; leaving it to an explicit activate", {
         namespace,
       });
@@ -7625,7 +7669,10 @@ export class ConnectServer {
 
     if (entry.kind === "failed") return { kind: "unavailable" };
     if (entry.kind === "declined" || entry.kind === "cancelled") {
-      if (fromPrewarm) {
+      // Ownership is read when the answer arrives: an explicit activate that
+      // claimed the namespace while the prompt was up is the one this answer
+      // is for now.
+      if (this.prewarmOwns(namespace, fromPrewarm)) {
         // Pre-warm asked on its own initiative, for a server nobody has
         // called yet, seconds after startup. Whatever the answer, it is about
         // THAT interruption, so it stops pre-warm asking and nothing more: an

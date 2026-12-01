@@ -239,6 +239,60 @@ describe("a dismissed or pre-warm vault prompt does not lock the vault for the s
       expect(priv.server.elicitInput).toHaveBeenCalledTimes(2);
     });
   }
+
+  it("an explicit activate that joins a later pre-warm attempt is still asked", async () => {
+    vaultBacked();
+    passphrasePages(priv, "never-typed", "right");
+    priv.server.elicitInput = vi
+      .fn()
+      .mockResolvedValueOnce({ action: "cancel" })
+      .mockResolvedValue({ action: "accept" });
+    await priv.activateOne("gh", undefined, /* fromPrewarm */ true);
+    expect(priv.vaultPrewarmDismissed).toBe(true);
+
+    // Pre-warm's next attempt is held at its spawn until the user's own
+    // activate has joined (and so claimed) it.
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(connectToUpstream).mockImplementationOnce(async (cfg: UpstreamServerConfig) => {
+      await gate;
+      throw vaultError(cfg.namespace);
+    });
+    const prewarm = priv.activateOne("linear", undefined, /* fromPrewarm */ true);
+    const explicit = priv.activateOne("linear");
+    expect(priv.prewarmNamespaces.has("linear")).toBe(false);
+    release();
+
+    expect((await explicit).ok).toBe(true);
+    expect((await prewarm).ok).toBe(true);
+    expect(priv.server.elicitInput).toHaveBeenCalledTimes(2);
+  });
+
+  it("a decline answered after an explicit activate claimed the namespace ends the asking", async () => {
+    vaultBacked();
+    passphrasePages(priv, "never-typed");
+    let answer: (r: { action: "decline" }) => void = () => {};
+    priv.server.elicitInput = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+
+    const prewarm = priv.activateOne("gh", undefined, /* fromPrewarm */ true);
+    await vi.waitFor(() => expect(priv.server.elicitInput).toHaveBeenCalledTimes(1));
+    // The user activates gh while pre-warm's prompt is still up: the answer
+    // is now theirs.
+    const explicit = priv.activateOne("gh");
+    answer({ action: "decline" });
+
+    expect((await explicit).ok).toBe(false);
+    await prewarm;
+    expect(priv.vaultPassphraseElicited).toBe(true);
+    expect(priv.vaultPrewarmDismissed).toBe(false);
+  });
 });
 
 describe("a verified passphrase the vault later rejects (re-keyed)", () => {

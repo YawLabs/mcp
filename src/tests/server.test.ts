@@ -9275,6 +9275,29 @@ describe("missing-credential elicitation", () => {
     expect(second.message).toBe('Failed to load "gh": spawn failed');
   });
 
+  it("a decline of a prompt PRE-WARM raised spends its ask but does not latch (#233)", async () => {
+    const priv = getPrivate(server);
+    priv.config = makeConfig([makeServerConfig({ namespace: "gh", name: "GitHub" })]);
+    priv.server.getClientCapabilities = () => ({ elicitation: { form: {}, url: {} } });
+    priv.server.elicitInput = vi
+      .fn()
+      .mockResolvedValueOnce({ action: "decline" })
+      .mockResolvedValue({ action: "accept" });
+    pagesTyping(priv, { GITHUB_TOKEN: "never-typed" }, { GITHUB_TOKEN: "typed-for-the-explicit-call" });
+    vi.mocked(connectToUpstream).mockImplementation(async (cfg: UpstreamServerConfig) => {
+      if (!cfg.env?.GITHUB_TOKEN) throw missingCredential("gh", "GITHUB_TOKEN");
+      return makeConnection("gh", ["t"]);
+    });
+
+    expect((await priv.activateOne("gh", undefined, /* fromPrewarm */ true)).ok).toBe(false);
+    expect(priv.credentialElicited.has("gh")).toBe(false);
+    expect(priv.credentialPrompts.get("gh")).toBe(1);
+
+    // The user's own activate is still asked.
+    expect((await priv.activateOne("gh")).ok).toBe(true);
+    expect(priv.server.elicitInput).toHaveBeenCalledTimes(2);
+  });
+
   it("defensive: a page result carrying no value latches with the empty reason, like a decline", async () => {
     // The shipped page cannot produce this: every input is `required`, and
     // its POST handler answers 400 "Every field is required." before it
