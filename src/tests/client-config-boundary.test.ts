@@ -27,7 +27,6 @@
 // matching fails here rather than going quietly green.
 
 import { describe, expect, it } from "vitest";
-import { CLIENT_ALIASES, clientChoices } from "../client-aliases.js";
 import { CLIENT_ENV_VARS, hasConfigAdapter } from "../client-config.js";
 import { INSTALL_TARGETS, type InstallClientId } from "../install-targets.js";
 import { sourceFiles, sourceSubdirectories } from "./source-files.js";
@@ -501,14 +500,8 @@ describe("the table's structure", () => {
       expect(hasConfigAdapter(t.config.format), `${t.clientId} uses a format with no adapter in this build`).toBe(true);
     }
   });
-
-  it("gives try the ids with no alias, and install the ids then the aliases", () => {
-    const ids = INSTALL_TARGETS.map((t) => t.clientId as string);
-    expect(clientChoices("try")).toEqual(ids);
-    expect(clientChoices("install")).toEqual([...ids, ...CLIENT_ALIASES.map((a) => a.id)]);
-    expect(clientChoices("uninstall")).toEqual(clientChoices("install"));
-    expect(clientChoices("import")).toEqual(clientChoices("install"));
-  });
+  // clientChoices' ordering (try: the ids; install: the ids, then the
+  // aliases) is pinned in client-aliases.test.ts, against the literal ids.
 });
 
 describe("the Environment help block names every LIVE client env var", () => {
@@ -530,32 +523,45 @@ describe("the Environment help block names every LIVE client env var", () => {
     const help = sourceFiles().find((f) => f.path === "src/index.ts");
     expect(help, "src/index.ts not found").toBeDefined();
     const text = help?.text ?? "";
+    // Only the Environment block counts, and only a name that opens an entry
+    // line: CLAUDE_CONFIG_DIR, for one, also turns up in a comment and inside
+    // YAW_MODE's help text, so a plain substring search of the file would
+    // stay green with its own entry deleted.
+    const start = text.indexOf("\n  Environment variables:\n");
+    const end = text.indexOf("\n  Config resolution", start);
+    expect(start, "index.ts's Environment block not found").toBeGreaterThan(-1);
+    expect(end, "index.ts's Environment block has no end").toBeGreaterThan(start);
+    const block = text.slice(start, end);
     const live = CLIENT_ENV_VARS.filter((name) => NOT_YET_LIVE[name] === undefined);
     // Not vacuous: a NOT_YET_LIVE list that swallowed everything would make
     // the check below trivially pass.
     expect(live.length).toBeGreaterThan(CLIENT_ENV_VARS.length / 2);
-    const missing = live.filter((name) => !text.includes(name));
+    const missing = live.filter((name) => !new RegExp(`^ {4}${name}\\s`, "m").test(block));
     expect(
       missing,
       `these client env vars are read but never documented in index.ts's Environment block:\n  ${missing.join("\n  ")}`,
     ).toEqual([]);
   });
 
-  it("keeps the not-yet-live list honest: each name really is unread by every row", () => {
-    // The escape hatch above is only defensible while nothing reads the
-    // variable. Once a row does, the help text is owed to the user and this
-    // assertion is what notices.
-    const rowSources = sourceFiles().filter(
-      (f) => /\/target-[^/]+\.ts$/.test(f.path) || f.path === "src/install-targets.ts",
-    );
-    for (const [name, why] of Object.entries(NOT_YET_LIVE)) {
-      expect(why.length, `${name} has no reason`).toBeGreaterThan(10);
-      // `readClientEnv` maps SCREAMING_SNAKE to camelCase, so a row reads it
-      // as `env.codexHome`; check for both spellings.
-      const camel = name.toLowerCase().replace(/_(.)/g, (_m, c: string) => c.toUpperCase());
-      for (const f of rowSources) {
-        expect(codeOf(f.text).includes(`env.${camel}`), `${f.path} reads ${name}; document it in --help`).toBe(false);
+  // Skipped while the list is empty, so an empty loop does not read as a pass.
+  it.skipIf(Object.keys(NOT_YET_LIVE).length === 0)(
+    "keeps the not-yet-live list honest: each name really is unread by every row",
+    () => {
+      // The escape hatch above is only defensible while nothing reads the
+      // variable. Once a row does, the help text is owed to the user and this
+      // assertion is what notices.
+      const rowSources = sourceFiles().filter(
+        (f) => /\/target-[^/]+\.ts$/.test(f.path) || f.path === "src/install-targets.ts",
+      );
+      for (const [name, why] of Object.entries(NOT_YET_LIVE)) {
+        expect(why.length, `${name} has no reason`).toBeGreaterThan(10);
+        // `readClientEnv` maps SCREAMING_SNAKE to camelCase, so a row reads it
+        // as `env.codexHome`; check for both spellings.
+        const camel = name.toLowerCase().replace(/_(.)/g, (_m, c: string) => c.toUpperCase());
+        for (const f of rowSources) {
+          expect(codeOf(f.text).includes(`env.${camel}`), `${f.path} reads ${name}; document it in --help`).toBe(false);
+        }
       }
-    }
-  });
+    },
+  );
 });

@@ -110,9 +110,9 @@ describe("every row round-trips through the core", () => {
       expect(after.entry()).toBeUndefined();
       expect(after.otherServerKeys()).toEqual(["other"]);
       // The neighbour's own BYTES are still there, which the re-parse above
-      // cannot tell from a file the splicer rewrote. Spelled per syntax: a
-      // JSON member is `"other"`, a TOML server is a `[<root>.other]` header.
-      expect(removed).toContain(site.format === "toml" ? `[${target.config.root}.other]` : '"other"');
+      // cannot tell from a file the splicer rewrote: upsert then remove hands
+      // back exactly the file it started from.
+      expect(removed).toBe(seeded);
     });
   }
 });

@@ -9,7 +9,6 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   adapterFor,
@@ -17,7 +16,6 @@ import {
   applyClientConfigEdits,
   CLIENT_ENV_VARS,
   type ClientConfigEdit,
-  type ClientConfigView,
   ClientConfigWriteError,
   type ClientEnv,
   CONFIG_FORMATS,
@@ -60,7 +58,8 @@ import {
   terminateWithNewline,
 } from "../client-config.js";
 import type { ClientEnvValues } from "../install-target-model.js";
-import { findLegacyEntry, INSTALL_TARGETS, resolveInstallPath } from "../install-targets.js";
+import { findLegacyEntry, INSTALL_TARGETS } from "../install-targets.js";
+import { sourceFiles } from "./source-files.js";
 
 const ENTRY: Record<string, unknown> = { command: "npx", args: ["-y", "@yawlabs/mcp@latest"] };
 
@@ -198,16 +197,21 @@ describe("the env reader", () => {
     expect(CLIENT_ENV_VARS.filter((n) => n.startsWith("CLINE_")).length).toBe(3);
   });
 
-  it("is the only ambient environment read in either module", () => {
+  it("is the only ambient environment read in any client-config module", () => {
     // The rest of the model takes what it needs as a parameter. A second
     // process.env read is how one client comes to honour an override in
-    // `install` and ignore it in `doctor`.
-    const dir = fileURLToPath(new URL("..", import.meta.url));
-    for (const file of ["client-config.ts", "client-config-json.ts"]) {
-      const source = readFileSync(join(dir, file), "utf8");
-      const hits = source.split("\n").filter((line) => /process\.env/.test(line) && !/^\s*(\/\/|\*)/.test(line));
-      expect(hits, file).toEqual(
-        file === "client-config.ts"
+    // `install` and ignore it in `doctor`. The module list is the directory's,
+    // not a hand-kept one, so a core module added later is scanned too.
+    const modules = sourceFiles().filter((f) => /^src\/client-config(-[a-z]+)?\.ts$/.test(f.path));
+    // client-config.ts and its -json, -toml and -values modules, at least.
+    expect(modules.length).toBeGreaterThanOrEqual(4);
+    for (const { path, text } of modules) {
+      const hits = text
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => /process\.env/.test(line) && !/^\s*(\/\/|\*)/.test(line));
+      expect(hits, path).toEqual(
+        path === "src/client-config.ts"
           ? ["export function readClientEnv(env: NodeJS.ProcessEnv = process.env): ClientEnv {"]
           : [],
       );
@@ -705,13 +709,15 @@ describe("reading a file whose format must be UTF-8", () => {
 
   it("counts a leading BOM's three bytes in the offset, and its one character in the position", async () => {
     // Offset 8 is the bad byte in the FILE (EF BB BF, then `a = "`); the
-    // position is in the TEXT, where the BOM is one U+FEFF -- so 6, and the
-    // column counts that U+FEFF the way positionAt does for every format.
+    // position is in the TEXT, where the BOM is one U+FEFF -- so 6. The column
+    // does NOT count that U+FEFF (no editor shows one), so the bad byte is the
+    // 6th character on line 1, the same rule positionAt applies to every
+    // format and client-config-json.test.ts pins for JSON.
     const view = await readClientConfigFile(tomlSite(), {
       readFile: () => Promise.resolve(bytesOf([0xef, 0xbb, 0xbf], 'a = "', [0xff], '"\n')),
     });
     expect(view.read.kind === "malformed" && view.read.detail).toContain("at byte offset 8,");
-    expect(view.read.kind === "malformed" && view.read.position).toEqual({ offset: 6, line: 1, column: 7 });
+    expect(view.read.kind === "malformed" && view.read.position).toEqual({ offset: 6, line: 1, column: 6 });
   });
 
   it("keeps a leading BOM on a TOML file that is UTF-8, so it reads exactly as a utf8 readFile did", async () => {
@@ -1407,44 +1413,8 @@ describe("top-level defaults through the write facade (ConfigShape.rootDefaults)
 });
 
 describe("every existing client and scope expresses itself through this model", () => {
-  it("resolves to a site the adapter can classify, for each OS the client supports", () => {
-    let checked = 0;
-    for (const target of INSTALL_TARGETS) {
-      for (const os of target.availableOn) {
-        for (const spec of target.scopes) {
-          const resolved = resolveInstallPath({
-            clientId: target.clientId,
-            scope: spec.scope,
-            os,
-            home: "/home/u",
-            appData: "C:/Users/u/AppData/Roaming",
-            projectDir: spec.requiresProjectDir ? "/home/u/proj" : undefined,
-          });
-          const where: ConfigSite = {
-            id: "default",
-            label: target.label,
-            format: effectiveConfigFormat(target.config, spec),
-            resolved,
-            detectDir: null,
-          };
-          // The container key every consumer used to hard-code is the last
-          // segment of the resolved path, and it is the row's own
-          // `config.root` -- "servers" for VS Code, "context_servers" for Zed,
-          // "mcpServers" for the rest. The adapter reads it from the address,
-          // never from a client id.
-          expect(resolved.containerPath.at(-1), `${target.clientId}/${spec.scope}`).toBe(target.config.root);
-          const view = classifyClientConfig(null, where);
-          expect(view.read.kind, `${target.clientId}/${spec.scope}/${os}`).toBe("absent");
-          const written = applyClientConfigEdits(view, [{ op: "upsert", key: "mcp", entry: ENTRY }], where);
-          const back: ClientConfigView = classifyClientConfig(written, where);
-          expect(back.entry()?.launch?.command, `${target.clientId}/${spec.scope}/${os}`).toBe("npx");
-          checked++;
-        }
-      }
-    }
-    // A floor, so a filter that silently matched nothing cannot pass this.
-    expect(checked).toBeGreaterThanOrEqual(30);
-  });
+  // Each (row, scope, os) resolving, writing, reading back and removing its
+  // entry is client-config-matrix.test.ts, one named case per combination.
 
   it("has no site for a scope a client does not support, which is how availability is expressed", () => {
     // Claude Desktop has no project scope and is not configurable on Linux.
@@ -1460,13 +1430,12 @@ describe("every existing client and scope expresses itself through this model", 
     // The one existing client whose scopes disagree about strictness: it
     // writes ~/.claude.json itself (user and local) and reads a project's
     // .mcp.json with JSON.parse. One flag on the scope spec, not a second
-    // client row.
-    const shape = { format: "jsonc" as const, root: "mcpServers" };
-    const byScope = {
-      user: effectiveConfigFormat(shape, {}),
-      project: effectiveConfigFormat(shape, { strictJson: true }),
-      local: effectiveConfigFormat(shape, {}),
-    };
+    // client row. Read off the shipped row, so it is the row that is pinned.
+    const claudeCode = INSTALL_TARGETS.find((t) => t.clientId === "claude-code");
+    if (claudeCode === undefined) throw new Error("no claude-code row");
+    const byScope = Object.fromEntries(
+      claudeCode.scopes.map((spec) => [spec.scope, effectiveConfigFormat(claudeCode.config, spec)]),
+    );
     expect(byScope).toEqual({ user: "jsonc", project: "json", local: "jsonc" });
     // And a project file carrying a comment is then readable but unwritable,
     // which is the whole behavioural difference between the two spellings.
@@ -1482,8 +1451,10 @@ describe("every existing client and scope expresses itself through this model", 
 });
 
 // ---------------------------------------------------------------------------
-// Contract fit: every client the product will have, expressed through these
-// types. A target package reads its case here to know what it has to produce.
+// Contract fit: the shapes the model has to hold that no single shipped row
+// pins through the core. Each row's own hooks (Zed's carry, Cline's fan-out
+// and nested transport, Continue's ownership) are asserted against the REAL
+// rows in client-config-matrix.test.ts, not against stand-ins here.
 // ---------------------------------------------------------------------------
 
 /** A stand-in adapter for a format this build does not ship, reached ONLY
@@ -1600,125 +1571,22 @@ const BLOCK_ADAPTER: ConfigAdapter = {
   },
 };
 
-describe("contract fit: the five new clients", () => {
+describe("contract fit: a dedicated file, a stand-in format, and one import shape", () => {
   afterEach(resetAdapters);
 
-  it("zed: a different root key, its own carried fields, and a live reload", () => {
-    const zed = site({
-      id: "default",
-      label: "Zed",
-      format: "jsonc",
-      resolved: {
-        absolute: "/home/u/.config/zed/settings.json",
-        display: "~/.config/zed/settings.json",
-        containerPath: ["context_servers"],
-      },
-    });
-    // The root key is the address's business, so nothing but the table changes.
-    const raw = '{\n  // my agent settings\n  "context_servers": {\n    "other": {"command": "node"}\n  }\n}\n';
-    const view = classifyClientConfig(raw, zed);
-    expect(view.otherServerKeys()).toEqual(["other"]);
-    const out = applyClientConfigEdits(view, [{ op: "upsert", key: "mcp", entry: ENTRY }], zed);
-    expect(out).toContain("// my agent settings");
-    expect(classifyClientConfig(out, zed).entry()?.launch?.command).toBe("npx");
-    // Zed owns `enabled`, `remote` and `timeout` on our entry; `source` is a
-    // field it no longer recognises, so it is drift to be shown, never carried.
-    const zedCarry: EntryTransform = {
-      carry: (stored) => {
-        const kept: Record<string, unknown> = {};
-        if (typeof stored.enabled === "boolean") kept.enabled = stored.enabled;
-        if (typeof stored.remote === "boolean") kept.remote = stored.remote;
-        if (typeof stored.timeout === "number" && Number.isInteger(stored.timeout) && stored.timeout >= 0) {
-          kept.timeout = stored.timeout;
-        }
-        return kept;
-      },
-    };
-    expect(carriedFieldsOf({ command: "npx", enabled: false, timeout: 30, source: "custom" }, zedCarry)).toEqual({
-      enabled: false,
-      timeout: 30,
-    });
-    expect(reloadDoneClause("live", "Zed")).toContain("no restart needed");
-  });
-
-  it("cline: ONE target, several files, strict JSON, and a nested transport form", () => {
-    // The shared file is written unconditionally; a host copy only where that
-    // editor's Cline storage already exists.
-    const hosts = ["Code", "Cursor", "Windsurf"];
-    const sites: ConfigSite[] = [
-      site({
-        id: "shared",
-        label: "Cline",
-        format: "json",
-        resolved: {
-          absolute: "/home/u/.cline/data/settings/cline_mcp_settings.json",
-          display: "~/.cline/...",
-          containerPath: ["mcpServers"],
-        },
-      }),
-      ...hosts.map((host) =>
-        site({
-          id: host.toLowerCase(),
-          label: `Cline (${host})`,
-          format: "json",
-          detectDir: `/home/u/.config/${host}/User/globalStorage/saoudrizwan.claude-dev`,
-          resolved: {
-            absolute: `/home/u/.config/${host}/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`,
-            display: `~/.config/${host}/...`,
-            containerPath: ["mcpServers"],
-          },
-        }),
-      ),
-    ];
-    const installed = selectSites(sites, (p) => p.includes("/Cursor/"));
-    expect(installed.map((s) => s.id)).toEqual(["shared", "cursor"]);
-    expect(installed.map((s) => s.label)).toEqual(["Cline", "Cline (Cursor)"]);
-    // Every site is its own file with its own bytes, and each is strict.
-    for (const where of installed) {
-      expect(where.format).toBe("json");
-      const view = classifyClientConfig('{"mcpServers":{}}', where);
-      expect(
-        classifyClientConfig(
-          applyClientConfigEdits(view, [{ op: "upsert", key: "mcp", entry: ENTRY }], where),
-          where,
-        ).entry(),
-      ).toBeDefined();
-    }
-    // `cline mcp install` rewrites our entry into its nested transport shape;
-    // normalize is what keeps that reading as ours rather than as a foreigner.
-    const clineTransform: EntryTransform = {
-      normalize: (stored) => {
-        if (typeof stored !== "object" || stored === null) return stored;
-        const nested = (stored as { transport?: unknown }).transport;
-        return typeof nested === "object" && nested !== null
-          ? { ...(stored as object), ...(nested as object) }
-          : stored;
-      },
-      carry: (stored) => (typeof stored.disabled === "boolean" ? { disabled: stored.disabled } : {}),
-    };
-    const nested =
-      '{"mcpServers":{"mcp":{"disabled":true,"transport":{"type":"stdio","command":"npx","args":["-y","@yawlabs/mcp@latest"]}}}}';
-    const clineSite = site({ format: "json" });
-    const view = classifyClientConfig(nested, clineSite, { transform: clineTransform });
-    expect(view.entry()?.launch).toEqual({ command: "npx", args: ["-y", "@yawlabs/mcp@latest"] });
-    expect(view.carried()).toEqual({ disabled: true });
-    // The view normalises once, for the read AND for the drift comparison.
-    expect((view.normalized() as Record<string, unknown>).command).toBe("npx");
-  });
-
-  it("continue: a file yaw-mcp owns, created from nothing, with a window reload", () => {
-    const shape = { format: "jsonc" as const, root: "mcpServers", ownership: "dedicated" as const };
+  it("continue: a file yaw-mcp owns, created from nothing and emptied in place", () => {
+    const row = INSTALL_TARGETS.find((t) => t.clientId === "continue");
+    if (row === undefined) throw new Error("no continue row");
     const cont = site({
       id: "default",
-      label: "Continue",
-      format: effectiveConfigFormat(shape),
+      label: row.label,
+      format: effectiveConfigFormat(row.config),
       resolved: {
         absolute: "/home/u/.continue/mcpServers/yaw-mcp.json",
         display: "~/.continue/mcpServers/yaw-mcp.json",
-        containerPath: ["mcpServers"],
+        containerPath: [row.config.root],
       },
     });
-    expect(shape.ownership).toBe("dedicated");
     const fresh = applyClientConfigEdits(
       classifyClientConfig(null, cont),
       [{ op: "upsert", key: "mcp", entry: ENTRY }],
@@ -1730,10 +1598,10 @@ describe("contract fit: the five new clients", () => {
     );
     // Uninstall empties the container and leaves the file, which loads as zero
     // servers. Ownership is carried for the WORDING; nothing here behaves
-    // differently on it.
+    // differently on it. (The row's ownership and reload are pinned in
+    // client-config-matrix.test.ts.)
     const emptied = applyClientConfigEdits(classifyClientConfig(fresh, cont), [{ op: "remove", key: "mcp" }], cont);
     expect(classifyClientConfig(emptied, cont).count()).toBe(0);
-    expect(reloadDoneClause("reload-window", "Continue")).toBe("Reload the IDE window to pick up the new MCP server.");
   });
 
   it("codex-cli: a TOML site runs through the same facade, whichever module's adapter serves it", () => {

@@ -50,9 +50,20 @@
 // not installed by anything, and this file would otherwise pass for a row that
 // had been dropped from it.
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import {
@@ -74,6 +85,8 @@ import {
   unloadableConfigProblem,
 } from "../client-config.js";
 import { UTF8_BOM } from "../client-config-json.js";
+import { runDoctor } from "../doctor-cmd.js";
+import { runInstall, runUninstall } from "../install-cmd.js";
 // unloadableConfigFix through install-targets.ts's RE-EXPORT, which is where
 // the consumers reach it -- so a dropped re-export fails this file too.
 import {
@@ -84,6 +97,7 @@ import {
   type PathBase,
   unloadableConfigFix,
 } from "../install-targets.js";
+import type { OamProbe } from "../oam-spawn.js";
 
 // CR is built from its code point, never typed as an escape. A backslash-r
 // that loses a level on its way into this file would become a real CR inside a
@@ -130,6 +144,36 @@ const row = (() => {
 })();
 
 const SCOPE = row.scopes[0];
+
+/** probeOam's answer when oam is not installed: keeps the real probe (a spawn
+ *  of `oam --version`) out of the runs below, and the entry they write the
+ *  plain launcher the fixtures were rendered from. */
+const OAM_ABSENT = async (): Promise<OamProbe> => ({
+  bin: null,
+  binPath: null,
+  version: null,
+  belowMin: false,
+  failure: null,
+  failureDetail: null,
+});
+
+/** A command's stdout and stderr, captured instead of printed. */
+function captureIo() {
+  const out: string[] = [];
+  const err: string[] = [];
+  const sink = (arr: string[]): NodeJS.WritableStream =>
+    new Writable({
+      write(chunk: Buffer, _enc, cb): void {
+        arr.push(chunk.toString());
+        cb();
+      },
+    }) as unknown as NodeJS.WritableStream;
+  return {
+    io: { stdin: process.stdin, stdout: sink(out), stderr: sink(err), isTTY: false },
+    stdout: () => out.join(""),
+    stderr: () => err.join(""),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // The hermetic machine
@@ -213,10 +257,15 @@ interface SiteOutcome {
 
 /** Install across every detected site, each against its OWN bytes.
  *
- *  This is the shape the consumer owes Cline: one read, one comparison, one
+ *  The CORE contract a consumer builds on: one read, one comparison, one
  *  write per site. Nothing is shared between sites but the launch entry --
  *  a site whose file carries a disabled flag keeps it while its neighbour
- *  does not, and a site that is already correct is not rewritten. */
+ *  does not, and a site that is already correct is not rewritten. This is a
+ *  stand-in for install-cmd's fan-out, not that fan-out: the describes that
+ *  drive it pin what the core hands a consumer. What runInstall, runUninstall
+ *  and runDoctor themselves do with these sites is pinned against the real
+ *  commands -- in "the real commands over the real fan-out" below, in
+ *  install-cmd.test.ts's Cline suite, and in client-sites-reports.test.ts. */
 function installAcross(base: PathBase, flag: Flag = "none"): SiteOutcome[] {
   const out: SiteOutcome[] = [];
   for (const site of detectedSites(base)) {
@@ -562,7 +611,7 @@ describe("each site's own bytes", () => {
     expect(Object.keys(JSON.parse(after).mcpServers)).toEqual([ENTRY_NAME]);
   });
 
-  it("writes nothing at all on a re-run", () => {
+  it("reads every site as identical on a re-run, so the core gives no reason to write", () => {
     const base = machine("windows");
     editorRan(base, "Code", BOOTSTRAP);
     const first = installAcross(base);
@@ -910,7 +959,7 @@ describe("a file Cline cannot parse is refused, not spliced", () => {
 // Uninstall
 // ---------------------------------------------------------------------------
 
-describe("uninstall reaches every copy", () => {
+describe("the core's removal edits reach every copy", () => {
   it("empties the entry out of the shared file and every detected editor", () => {
     // The MUTATION this pins: delete the `sites` hook from the row (so the
     // target falls back to the single `resolvePath` site) and this goes red
@@ -968,7 +1017,7 @@ describe("uninstall reaches every copy", () => {
 // --list and doctor, per site
 // ---------------------------------------------------------------------------
 
-describe("--list and doctor report one row per site", () => {
+describe("the per-site status the core gives --list and doctor", () => {
   it("reports only the sites this machine has, in table order, with a status each", () => {
     const base = machine("windows");
     editorRan(base, "Code", BOOTSTRAP);
@@ -1013,6 +1062,132 @@ describe("--list and doctor report one row per site", () => {
     expect(view.read.kind).toBe("unreadable");
     expect(statusOf(view).startsWith("unreadable: ")).toBe(true);
     expect(statusOf(view)).not.toBe("unreadable: ?");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The real commands over the real fan-out
+// ---------------------------------------------------------------------------
+
+describe("the real commands over the real fan-out", () => {
+  // The three claims above that are about a CONSUMER rather than the core --
+  // a re-run rewrites nothing, uninstall leaves a site with nothing of ours
+  // alone, and --list and doctor give each site its own row -- driven through
+  // runInstall, runUninstall and runDoctor over a temp home, so they cannot
+  // drift from what the commands do.
+
+  /** A day ago, stamped onto a file before a run that must not touch it: a
+   *  rewrite in the same millisecond as the seed would otherwise keep the
+   *  mtime and pass for no write at all. */
+  const STALE = new Date(Date.now() - 86_400_000);
+
+  function opts(base: PathBase) {
+    return {
+      clientId: "cline" as const,
+      scope: "user" as const,
+      home: base.home,
+      os: base.os,
+      appData: base.appData,
+      cwd: base.home,
+      oamProbe: OAM_ABSENT,
+      suppressBundlesNote: true,
+    };
+  }
+
+  /** Each file's bytes and mtime, for an "untouched" comparison. */
+  function snapshot(paths: string[]): Array<[string, number]> {
+    return paths.map((p) => [readFileSync(p, "utf8"), statSync(p).mtimeMs]);
+  }
+
+  it("install writes every detected copy once, and a re-run writes none of them", async () => {
+    const base = machine("windows");
+    const code = editorRan(base, "Code", BOOTSTRAP);
+    const first = await runInstall({ ...opts(base), io: captureIo().io });
+    expect(first.exitCode).toBe(0);
+    const shared = sitesOf(base)[0].resolved.absolute;
+    expect([...first.written].sort()).toEqual([shared, code].sort());
+
+    for (const p of [shared, code]) utimesSync(p, STALE, STALE);
+    const before = snapshot([shared, code]);
+    const cap = captureIo();
+    const second = await runInstall({ ...opts(base), io: cap.io });
+    expect(second.exitCode, cap.stderr()).toBe(0);
+    expect(second.written).toEqual([]);
+    expect(snapshot([shared, code])).toEqual(before);
+  });
+
+  it("install treats Cline's own write-back as identical, and leaves that copy's bytes alone", async () => {
+    const base = machine("windows");
+    await runInstall({ ...opts(base), io: captureIo().io });
+    const code = editorRan(base, "Code", RESTAMPED_WIN);
+    utimesSync(code, STALE, STALE);
+    const before = snapshot([code]);
+    const cap = captureIo();
+    const r = await runInstall({ ...opts(base), io: cap.io });
+    expect(r.exitCode).toBe(0);
+    expect(r.written).not.toContain(code);
+    expect(snapshot([code])).toEqual(before);
+    // Untouched because it is CORRECT, not because it was held back as a
+    // differing entry -- off a TTY both leave the bytes alone.
+    expect(cap.stdout()).toContain(`The "${ENTRY_NAME}" entry in ${code}`);
+    expect(cap.stderr()).not.toMatch(/already has a differing/);
+  });
+
+  it("uninstall clears every copy that holds our entry, and rewrites none that does not", async () => {
+    const base = machine("windows");
+    const code = editorRan(base, "Code");
+    await runInstall({ ...opts(base), io: captureIo().io });
+    // Detected only AFTER install, so it holds a neighbour and nothing of ours.
+    const cursor = editorRan(base, "Cursor", SIBLINGS);
+    utimesSync(cursor, STALE, STALE);
+    const before = snapshot([cursor]);
+    const shared = sitesOf(base)[0].resolved.absolute;
+
+    const r = await runUninstall({ ...opts(base), force: true, io: captureIo().io });
+    expect(r.exitCode).toBe(0);
+    expect([...r.written].sort()).toEqual([shared, code].sort());
+    for (const p of [shared, code]) expect(JSON.parse(readFileSync(p, "utf8")).mcpServers).toEqual({});
+    expect(snapshot([cursor])).toEqual(before);
+  });
+
+  it("--list and doctor give each detected copy its own row", async () => {
+    const base = machine("windows");
+    editorRan(base, "Code", BOOTSTRAP);
+    editorRan(base, "Cursor", SIBLINGS);
+    const list = await runInstall({
+      home: base.home,
+      os: base.os,
+      appData: base.appData,
+      cwd: base.home,
+      listOnly: true,
+      io: captureIo().io,
+    });
+    const rowFor = (label: string): string | undefined => list.messages.find((m) => m.includes(`Cline (${label})`));
+    expect(rowFor("shared settings")).toMatch(/not installed/);
+    expect(rowFor("VS Code")).toMatch(/no-entries/);
+    expect(rowFor("Cursor")).toMatch(/other-entries/);
+    // An editor with no Cline storage is not a row.
+    expect(rowFor("Windsurf")).toBeUndefined();
+
+    await runInstall({ ...opts(base), io: captureIo().io });
+    const text: string[] = [];
+    // No appData: doctor derives it from the overridden home, which is where
+    // machine() put it.
+    await runDoctor({
+      home: base.home,
+      cwd: base.home,
+      os: base.os,
+      env: {},
+      out: (s) => text.push(s),
+      err: () => {},
+      skipRegistryCheck: true,
+      oamProbe: OAM_ABSENT,
+    });
+    const body = text.join("");
+    for (const label of ["shared settings", "VS Code", "Cursor"]) {
+      expect(body).toContain(`Cline (user, ${label}): OK`);
+    }
+    expect(body).not.toContain("Cline (user, Windsurf)");
   });
 });
 
@@ -1092,11 +1267,16 @@ describe("the cline row as data", () => {
   it("keeps every fixture pure ASCII with LF endings", () => {
     // A fixture whose point is an indent or a missing newline is worth nothing
     // if a stray control byte got into it -- and `git diff` renders a file
-    // holding one as "Binary file ... matches", so review cannot see it.
-    for (const raw of [BOOTSTRAP, SIBLINGS, RESTAMPED_WIN, STALE_WIN, NESTED_WIN, LEGACY_KEY]) {
+    // holding one as "Binary file ... matches", so review cannot see it. Read
+    // off the directory rather than a list of constants, so the strict-JSON
+    // refusal fixtures are held to it too, and so is the next one added.
+    const names = readdirSync(FIXTURES).filter((n) => n.endsWith(".json.txt"));
+    expect(names.length).toBeGreaterThanOrEqual(10);
+    for (const name of names) {
+      const raw = fixture(name.slice(0, -".json.txt".length));
       for (let i = 0; i < raw.length; i++) {
         const code = raw.charCodeAt(i);
-        expect(code === 0x0a || (code >= 0x20 && code < 0x7f), `byte ${i} is ${code}`).toBe(true);
+        expect(code === 0x0a || (code >= 0x20 && code < 0x7f), `${name}: byte ${i} is ${code}`).toBe(true);
       }
     }
     expect(BOOTSTRAP).toBe('{\n  "mcpServers": {}\n}');
