@@ -20,6 +20,22 @@ Instructions longer than 2000 bytes are cut, and a `[cut: the server sent more t
 
 When `state.json` carries its `version` as the wrong type -- the string `"2"` read by a build that expects `2` -- `yaw-mcp doctor` used to print "file is v2, this yaw-mcp reads v2". It now names the value and its type: `file is v"2" (a string), this yaw-mcp reads v2`. A number still prints bare, and a long value is cut at 40 characters.
 
+**Fixed -- `install --list --os <another OS>` no longer reports this machine's files as the other OS's**
+
+`yaw-mcp install --list --os <another OS>` used to mark each of that OS's clients installed or not from files on this machine. It now opens with a `Not inspected:` line saying it read nothing and naming the command to run on that machine, and every row yaw-mcp can configure on that OS reads `not inspected` (a client unavailable there still says `unavailable` / `not supported yet`), the way `uninstall --os <another OS> --dry-run` already worked. Since the preview reads nothing and names each project row `<project folder>/...`, it now refuses `--project-dir` instead of accepting it and changing nothing. In both of those previews, each path is now that client's default file on the other OS (`~/.claude.json`, `~/.codex/config.toml`), even when this machine sets `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or a `CLINE_*` variable. Before, a redirected client's row printed this machine's absolute path under the other OS's name.
+
+**Fixed -- uninstall on macOS no longer drops a `permissions.allow` grant another client still uses**
+
+When `yaw-mcp uninstall` decides whether another client still has its entry and reads the same `settings.json`, it now treats paths that differ only in letter case (`/users/me` and `/Users/me`) as the same file on macOS, as it already did on Windows. Before, such a case mismatch could make it remove a grant that was still in use.
+
+**Fixed -- an install that could not add the permissions grant no longer ends with `Nothing to do`**
+
+When `yaw-mcp install` finds its entry already in place but does not add the `permissions.allow` grant -- the write failed, or `settings.json` changed while install was running -- it now closes with `Nothing written: the <client> (<scope>) entry is already in place, but the ... grant was not added to permissions.allow (see the warning above).` instead of `Nothing to do: ... is already configured.` The exit code is still 0.
+
+**Changed -- `install --all --dry-run` and `uninstall --help` say what they do**
+
+`yaw-mcp install --all --dry-run` now opens with `Dry run: previewing install into N clients...` instead of `Installing into N clients...`. `yaw-mcp uninstall --help` now explains `--force` / `--yes` / `-y` and `--dry-run`, and gives the exit codes: 1 when the prompt is declined, 2 without a TTY and no `--force`, 130 on Ctrl+C, and 0 when there is nothing to remove.
+
 ## 1.2.4
 
 **Fixed -- a relative or space-padded `CLAUDE_CONFIG_DIR` no longer gives Claude Code and typed a relative config path**
