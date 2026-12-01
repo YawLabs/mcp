@@ -2455,9 +2455,10 @@ export class ConnectServer {
    *  under: a route unchanged, else a bare upstream name only one live or
    *  cached server has (resolveToolInput). The inventory is the two sets the
    *  routes are built from -- the connections and getDeferredServers. The
-   *  installed set (configured, profile-allowed, plus anything connected)
-   *  keeps a name prefixed by another server's namespace from resolving to a
-   *  server that merely has an upstream tool spelled that way. */
+   *  installed set (every configured namespace -- disabled or profile-blocked
+   *  ones too, since a name meant for them is still theirs -- plus anything
+   *  connected) keeps a name prefixed by another server's namespace from
+   *  resolving to a server that merely has an upstream tool spelled that way. */
   private resolveToolName(name: string): ToolInputResolution {
     if (this.toolRoutes.has(name)) return { kind: "route", wire: name };
     const inventory: Array<[string, readonly string[]]> = [];
@@ -2465,11 +2466,8 @@ export class ConnectServer {
     for (const server of this.getDeferredServers()) {
       inventory.push([server.namespace, (server.toolCache ?? []).map((t) => t.name)]);
     }
-    const policy = this.policy();
     const installed = new Set(this.connections.keys());
-    for (const server of this.config?.servers ?? []) {
-      if (server.isActive && (!policy || profileAllows(policy, server.namespace))) installed.add(server.namespace);
-    }
+    for (const server of this.config?.servers ?? []) installed.add(server.namespace);
     return resolveToolInput(name, this.toolRoutes, inventory, installed);
   }
 

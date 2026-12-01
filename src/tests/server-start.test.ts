@@ -2631,6 +2631,29 @@ describe("ConnectServer -- a bare upstream tool name routes (#232)", () => {
     expect(served.content[0].text).toBe("repo ran git_status");
   });
 
+  it("a name prefixed by a DISABLED server's namespace does not resolve to a server that merely has it", async () => {
+    // git is configured but switched off (isActive: false). On main
+    // git_status was Unknown tool; it must not now reach repo's tool, which
+    // only happens to be spelled that way.
+    writeBundles(synthHome, [serverEntry("repo"), serverEntry("git", { isActive: false })]);
+    writeCache({ repo: ["git_status"] });
+    vi.mocked(connectToUpstream).mockRejectedValue(new Error("not now"));
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    vi.mocked(connectToUpstream).mockClear();
+    echoUpstreams({ repo: ["git_status"] });
+    expect(priv.toolRoutes.get("repo_git_status")).toMatchObject({ namespace: "repo" });
+
+    const direct = await priv.handleToolCall("git_status", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain("Unknown tool: git_status.");
+    const viaExec = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "git_status", args: {} }] });
+    expect(viaExec.isError).toBe(true);
+    expect(JSON.stringify(viaExec)).not.toContain("repo ran");
+    expect(spawnedNamespaces()).toEqual([]);
+  });
+
   it("tools/call on the bare alias finds the outputSchema advertised for the wire name", async () => {
     writeBundles(synthHome, [serverEntry("puppeteer")]);
     writeCache({ puppeteer: PUPPETEER });

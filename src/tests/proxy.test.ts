@@ -564,6 +564,30 @@ describe("resolveToolInput (#232)", () => {
     expect(resolveToolInput("connect_exec", shadowed, [["mcp", ["connect_exec"]]])).toEqual({ kind: "unknown" });
   });
 
+  it("never names a meta-tool's wire name as a candidate for an ambiguous alias", () => {
+    // mcp_connect_health is yaw-mcp's own health meta-tool, so the
+    // mcp_connect server's upstream `health` is unreachable: it is not an
+    // owner, and `health` resolves to the one server that can be called.
+    const shadowed = new Map([
+      ["mcp_connect_health", route("mcp_connect", "health")],
+      ["other_health", route("other", "health")],
+    ]);
+    expect(
+      resolveToolInput("health", shadowed, [
+        ["mcp_connect", ["health"]],
+        ["other", ["health"]],
+      ]),
+    ).toEqual({ kind: "route", wire: "other_health" });
+    const three = new Map([...shadowed, ["third_health", route("third", "health")]]);
+    expect(
+      resolveToolInput("health", three, [
+        ["mcp_connect", ["health"]],
+        ["other", ["health"]],
+        ["third", ["health"]],
+      ]),
+    ).toEqual({ kind: "ambiguous", candidates: ["other_health", "third_health"] });
+  });
+
   it("does not resolve a name prefixed by another installed namespace", () => {
     // repo has an upstream tool literally named git_status; git is installed
     // but its tools are not known yet, so git_status means git's `status`.
