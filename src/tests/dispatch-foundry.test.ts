@@ -67,6 +67,11 @@ describe("dispatch foundry trace", () => {
     vi.mocked(disconnectFromUpstream).mockResolvedValue(undefined);
     vi.mocked(appendFoundryTrace).mockResolvedValue(undefined);
     vi.stubEnv("YAW_MCP_FOUNDRY", "1");
+    // Pin the routing knobs to their defaults so an exported value in the
+    // developer's shell cannot move the pick or the cap (see dispatch.test.ts).
+    vi.stubEnv("YAW_MCP_ROUTE_EFFORT", "");
+    vi.stubEnv("YAW_MCP_AUTO_ACTIVATE", "");
+    vi.stubEnv("YAW_MCP_SERVER_CAP", "");
     server = new ConnectServer();
   });
 
@@ -97,8 +102,10 @@ describe("dispatch foundry trace", () => {
     priv.config = { configVersion: "v1", servers: TWINS };
     vi.mocked(connectToUpstream).mockImplementation(async (cfg: UpstreamServerConfig) => makeConnection(cfg.namespace));
     await priv.handleDispatch("github issue", 1);
+    expect(vi.mocked(appendFoundryTrace)).toHaveBeenCalledTimes(1);
     const trace = vi.mocked(appendFoundryTrace).mock.calls[0][0];
-    expect(trace.loaded).toBe(trace.chosen);
+    expect(trace.chosen).toBe("alpha");
+    expect(trace.loaded).toBe("alpha");
   });
 
   it("records `loaded: null` when nothing loaded", async () => {

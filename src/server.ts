@@ -1003,12 +1003,9 @@ export function checkToolArgs(inputSchema: unknown, args: Record<string, unknown
 // these phrases are generic English an upstream error can legitimately
 // contain ("This resource is no longer available"), and such an error must
 // still count against the upstream. The text constants remain the pinned
-// user-facing message shapes (shared constants so the messages and the
-// isRoutingFaultText predicate cannot drift). isRoutingFaultText and
-// ROUTING_FAULT_MARKERS have NO production callers today -- every live
-// check is structural -- and are exported only so the guard tests in
-// tests/server.test.ts can assert each emitted message still matches its
-// marker. Do not reintroduce a text-based check on the booking paths.
+// user-facing message shapes an operator greps for; every live check is
+// structural, so there is deliberately no text predicate over them. Do not
+// reintroduce a text-based check on the booking paths.
 // TOOL_GONE / RECONNECT_FAILED / LOAD_FAILED are emitted by handleToolCall
 // below; DISCONNECTED / UNKNOWN_TOOL by routeToolCall in proxy.ts
 // (see the guard test in tests/server.test.ts that pins those two).
@@ -1018,29 +1015,16 @@ const ROUTING_FAULT_RECONNECT_FAILED = "auto-reconnect failed";
 export const ROUTING_FAULT_UNKNOWN_TOOL = "Unknown tool:";
 // A deferred first-call activation that fails is an ACTIVATION result, and
 // activation is deliberately not a learning signal (see handleDispatch) --
-// without this marker, an exec step landing on a deferred route whose
-// load fails (including a server-cap or compliance refusal) was booked as
-// a 0.0 tool-call outcome against a server that never got to run.
+// without the routing-fault brand on this result, an exec step landing on
+// a deferred route whose load fails (including a server-cap or compliance
+// refusal) was booked as a 0.0 tool-call outcome against a server that
+// never got to run.
 // Still reached from both callers, though by different routes now that
 // handleExec preflights the spawn gate: an EXEC step gets here on a cap
 // refusal or a genuine spawn failure (its policy refusals are decided before
 // step 0), while a direct tools/call on a deferred route still gets here on
 // any of them.
 const ROUTING_FAULT_LOAD_FAILED = "could not be loaded on first call";
-export const ROUTING_FAULT_MARKERS: readonly string[] = [
-  ROUTING_FAULT_TOOL_GONE,
-  ROUTING_FAULT_DISCONNECTED,
-  ROUTING_FAULT_RECONNECT_FAILED,
-  ROUTING_FAULT_UNKNOWN_TOOL,
-  ROUTING_FAULT_LOAD_FAILED,
-];
-
-/** True when an error text came from yaw-mcp's own routing layer (stale
- *  toolCache, dropped connection, failed auto-reconnect, unknown tool)
- *  rather than from the upstream server itself. */
-export function isRoutingFaultText(text: string): boolean {
-  return ROUTING_FAULT_MARKERS.some((marker) => text.includes(marker));
-}
 
 // Launchers that FETCH before they run, keyed by the command basename, with
 // what each one fetches. Only these four: `npx` resolves a package into its

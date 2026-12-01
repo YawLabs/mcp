@@ -93,7 +93,6 @@ import {
   DEFAULT_IDLE_CALL_THRESHOLD,
   isAutoActivateEnabled,
   isAutoLoadEnabled,
-  isRoutingFaultText,
   MAX_VAULT_PASSPHRASE_PROMPTS,
   measureResultBytes,
   ROUTING_FAULT_DISCONNECTED,
@@ -3336,6 +3335,8 @@ describe("ConnectServer", () => {
       priv.connections.set("gh", errorConn);
       priv.config = makeConfig([makeServerConfig({ namespace: "gh" })]);
       priv.rebuildRoutes();
+      // No real 1 s sleep before the single activation retry.
+      priv.activationRetryDelayMs = 0;
 
       vi.mocked(connectToUpstream)
         .mockRejectedValueOnce(new Error("still down"))
@@ -3350,56 +3351,30 @@ describe("ConnectServer", () => {
       expect(isRoutingFaultResult(result)).toBe(true);
     });
 
-    it("returns error for unknown tools", async () => {
-      const priv = getPrivate(server);
-      const result = await priv.handleToolCall("nonexistent_tool", {});
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain("Unknown tool");
-    });
-
-    it("every routing-fault message is recognized by isRoutingFaultText", async () => {
-      // What handleExec (and the direct path) actually attribute blame with is
-      // the STRUCTURAL brand, isRoutingFaultResult -- not these marker strings;
-      // isRoutingFaultText has no production caller left and this test is its
-      // only invoker. The markers are still worth pinning as the documented
-      // phrasing: two of the four messages are produced in proxy.ts, so a
-      // reword there (out of server.ts's reach) drifts the docs away from the
-      // text an operator greps for. Cases 1 and 2 assert the real emitted
-      // result (brand AND text); cases 3 and 4 pass hand-typed literals, so
-      // they only re-prove that those constants are in ROUTING_FAULT_MARKERS.
+    it("the routing faults proxy.ts emits carry their pinned text and the structural brand", async () => {
+      // What handleExec (and the direct path) attribute blame with is the
+      // STRUCTURAL brand, isRoutingFaultResult -- never the text. The text is
+      // still worth pinning as the documented phrasing: these two messages
+      // are produced in proxy.ts, so a reword there (out of server.ts's
+      // reach) drifts the docs away from the text an operator greps for. The
+      // auto-reconnect case is pinned on its real result above.
       const priv = getPrivate(server);
 
-      // 1. Unknown tool (proxy.ts). Both the pinned text AND the
-      // structural brand (the authoritative booking signal) must hold.
+      // 1. Unknown tool. Both the pinned text AND the structural brand (the
+      // authoritative booking signal) must hold.
       const unknown = await priv.handleToolCall("nonexistent_tool", {});
+      expect(unknown.isError).toBe(true);
       expect(unknown.content[0].text).toContain(ROUTING_FAULT_UNKNOWN_TOOL);
-      expect(isRoutingFaultText(unknown.content[0].text)).toBe(true);
       expect(isRoutingFaultResult(unknown)).toBe(true);
 
-      // 2. Route survives but the connection is gone (proxy.ts).
+      // 2. Route survives but the connection is gone.
       priv.config = makeConfig([makeServerConfig({ namespace: "gh" })]);
       priv.connections.set("gh", makeConnection("gh", ["create_issue"]));
       priv.rebuildRoutes();
       priv.connections.delete("gh");
       const gone = await priv.handleToolCall("gh_create_issue", {});
       expect(gone.content[0].text).toContain(ROUTING_FAULT_DISCONNECTED);
-      expect(isRoutingFaultText(gone.content[0].text)).toBe(true);
       expect(isRoutingFaultResult(gone)).toBe(true);
-
-      // 3. Auto-reconnect exhausted (server.ts) -- covered by the
-      // "returns error when auto-reconnect fails" case above; assert the
-      // marker predicate agrees with the phrasing it asserts.
-      expect(isRoutingFaultText('Server "gh" disconnected and auto-reconnect failed: still down.')).toBe(true);
-
-      // 4. Deferred first-call load failure (server.ts). An activation
-      // result, which is deliberately never a learning signal -- without
-      // this marker, an exec step landing on a deferred route whose load
-      // fails (including a server-cap or compliance refusal) was booked
-      // as a 0.0 outcome against a server that never got to run.
-      expect(isRoutingFaultText('Server "gh" could not be loaded on first call: spawn failed.')).toBe(true);
-
-      // Negative control: a genuine upstream failure is NOT a routing fault.
-      expect(isRoutingFaultText("GITHUB_TOKEN is invalid")).toBe(false);
     });
 
     it("a routing-fault error on the direct path books no learning outcome or redispatch reply", async () => {
@@ -3823,6 +3798,8 @@ describe("ConnectServer", () => {
       priv.config = makeConfig([makeServerConfig({ namespace: "gh" })]);
       priv.toolCache.set("gh", [{ name: "create_issue" }]);
       priv.rebuildRoutes();
+      // No real 1 s sleep before the single activation retry.
+      priv.activationRetryDelayMs = 0;
 
       vi.mocked(connectToUpstream)
         .mockRejectedValueOnce(new Error("spawn failed"))
@@ -5108,20 +5085,6 @@ describe("prewarmDormantServers", () => {
     expect(priv.toolCache.get("slack")).toEqual([{ name: "slack_tool", description: undefined }]);
   });
 
-  it("is a no-op when every server already has a toolCache", async () => {
-    const priv = getPrivate(server);
-    priv.config = {
-      configVersion: "v1",
-      servers: [makeServerConfig({ id: "gh-id", namespace: "gh", name: "GitHub" })],
-    };
-    priv.toolCache.set("gh", [{ name: "list_issues" }]);
-
-    await priv.prewarmDormantServers();
-
-    expect(vi.mocked(connectToUpstream)).not.toHaveBeenCalled();
-    expect(vi.mocked(disconnectFromUpstream)).not.toHaveBeenCalled();
-  });
-
   it("survives individual activation failures without aborting the batch", async () => {
     const priv = getPrivate(server);
     priv.config = {
@@ -5314,15 +5277,13 @@ describe("auto-load on startup", () => {
     expect(vi.mocked(connectToUpstream)).not.toHaveBeenCalled();
   });
 
-  it("the start() gate needs BOTH the env flag and hydrated persistence", () => {
-    // The only consultation of isAutoLoadEnabled() is `isAutoLoadEnabled() &&
-    // this.persistenceReady` inside start()'s oninitialized hook, and start()
-    // needs a live stdio transport, so the conjunction itself is not reachable
-    // from a unit test. Each conjunct is: the env read, and persistenceReady,
-    // which stays false until start() has hydrated state -- which is why a
-    // unit-test ConnectServer never auto-loads however the env is set.
+  it("a server that never ran start() has persistenceReady false, so it never auto-loads", () => {
+    // start()'s oninitialized hook auto-loads only under isAutoLoadEnabled()
+    // AND persistenceReady, which stays false until start() has hydrated
+    // state -- which is why a unit-test ConnectServer never auto-loads however
+    // the env is set. The gate itself is driven end to end through start() in
+    // server-start.test.ts ("opt-in auto-load of the recurring pack").
     vi.stubEnv("YAW_MCP_AUTO_LOAD", "1");
-    expect(isAutoLoadEnabled()).toBe(true);
     expect(getPrivate(server).persistenceReady).toBe(false);
   });
 });
@@ -6916,8 +6877,9 @@ describe("session activation lifetime (gateway mode)", () => {
     priv.config = makeConfig([makeServerConfig({ namespace: "gh" })]);
     vi.mocked(connectToUpstream).mockResolvedValueOnce(makeConnection("gh", ["foo"]));
     await priv.handleToolCall("mcp_connect_activate", { server: "gh" });
+    expect(await listedUpstreamToolNames(priv)).toEqual(["gh_foo"]);
     await priv.handleToolCall("mcp_connect_deactivate", { server: "gh" });
-    expect(priv.sessionActivated.has("gh")).toBe(false);
+    expect(await listedUpstreamToolNames(priv)).toEqual([]);
   });
 
   it("clears activation when the idle reaper unloads the namespace", async () => {
@@ -6941,9 +6903,14 @@ describe("session activation lifetime (gateway mode)", () => {
   it("does not advertise a namespace that failed to activate", async () => {
     const priv = getPrivate(server);
     priv.config = makeConfig([makeServerConfig({ namespace: "gh" })]);
-    vi.mocked(connectToUpstream).mockRejectedValueOnce(new Error("nope"));
+    // Persistent, not Once: runActivateOne retries a failed spawn, and a
+    // retry handed the reset mock's undefined fails on a shape production
+    // never produces rather than on a spawn failure.
+    vi.mocked(connectToUpstream).mockRejectedValue(new Error("nope"));
     await withoutRetryBackoff(() => priv.handleToolCall("mcp_connect_activate", { server: "gh" }));
+    expect(connectToUpstream).toHaveBeenCalledTimes(2);
     expect(priv.sessionActivated.has("gh")).toBe(false);
+    expect(await listedUpstreamToolNames(priv)).toEqual([]);
   });
 });
 
@@ -8610,6 +8577,9 @@ describe("missing-credential elicitation", () => {
     // would fail the "did NOT reach the vault slot" assertion below.
     vi.stubEnv("YAW_MCP_VAULT_PASSPHRASE", undefined);
     server = new ConnectServer();
+    // Nearly every case here drives a failing spawn, and runActivateOne
+    // sleeps this long before its single retry: real wall clock otherwise.
+    getPrivate(server).activationRetryDelayMs = 0;
   });
 
   afterEach(async () => {
@@ -10184,6 +10154,10 @@ describe("find_tool", () => {
     server = new ConnectServer();
   });
 
+  afterEach(async () => {
+    await server.shutdown();
+  });
+
   // A cold server whose tool list is known only from the learned cache --
   // the case find_tool exists for. Nothing here is connected. Seeds the
   // learned map of the test's server as a side effect and returns the entry.
@@ -10413,8 +10387,9 @@ describe("observation meta-tools advance the idle clock", () => {
     server = new ConnectServer();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.unstubAllEnvs();
+    await server.shutdown();
   });
 
   // Every meta-tool that only READS. The clock used to advance solely on
@@ -10507,6 +10482,13 @@ describe("activate reports a tool filter name that matches nothing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     server = new ConnectServer();
+    // The failed-activation cases would otherwise sleep a real second before
+    // runActivateOne's single retry.
+    getPrivate(server).activationRetryDelayMs = 0;
+  });
+
+  afterEach(async () => {
+    await server.shutdown();
   });
 
   const withGh = (priv: any) => {

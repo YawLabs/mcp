@@ -3,6 +3,9 @@
 // empty-state answers of find_tool / secrets report. Setup copied from
 // policy-hardening.test.ts ("the broker applies the policy on every path").
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../sidecar-refresh.js", () => ({
@@ -107,16 +110,31 @@ describe("connected-path refusal names the identity block", () => {
 
 describe("empty-state answers name the real state, flagged as errors", () => {
   let priv: any;
+  let synthHome: string;
 
   beforeEach(() => {
+    // handleSecretsReport reads ~/.yaw-mcp/secrets.json before any early
+    // return: an empty temp home keeps the developer's real vault out of it.
+    synthHome = mkdtempSync(join(tmpdir(), "yaw-mcp-fullpass-policy-"));
+    vi.stubEnv("HOME", synthHome);
+    vi.stubEnv("USERPROFILE", synthHome);
     priv = new ConnectServer() as any;
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(synthHome, { recursive: true, force: true });
   });
 
   it("find_tool with every server disabled says so, with isError", async () => {
     priv.config = { servers: [{ ...SSH, isActive: false }], configVersion: "" };
     const result = await priv.handleFindTool("run a command");
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toBe(priv.noServersEnabledText());
+    const text = result.content[0].text;
+    // The wording itself, not just "whatever the helper returns".
+    expect(text).toContain("No servers enabled.");
+    expect(text).toContain('Set "isActive": true for a server in');
+    expect(text).toBe(priv.noServersEnabledText());
   });
 
   it("secrets report without a server arg does not claim 'no references' when nothing is usable", async () => {
@@ -127,6 +145,8 @@ describe("empty-state answers name the real state, flagged as errors", () => {
     const result = await priv.handleSecretsReport();
     expect(result.isError).toBe(true);
     expect(result.content[0].text).not.toContain("references any");
+    expect(result.content[0].text).toContain("No servers enabled.");
+    expect(result.content[0].text).toContain('Set "isActive": true for a server in');
     expect(result.content[0].text).toBe(priv.noServersEnabledText());
   });
 
