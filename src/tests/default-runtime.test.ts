@@ -378,14 +378,15 @@ describe("defaultRuntime (cached hot-path variant)", () => {
     expect(await defaultRuntime({ cwd: synthCwd, home: synthHome })).toBe("node");
   });
 
-  it("picks up a PROJECT bundles.json created after a broken GLOBAL file armed the cache", async () => {
+  it("picks up a PROJECT bundles.json created after a broken GLOBAL file armed the cache, once the recheck window lapses", async () => {
     // The mirror of the case above, and the hole the first version of this
     // fix still had: when the BROKEN file is the user-global one, a watch set
     // derived from it alone never sees the project candidate, so a project
-    // bundles.json created afterwards is invisible for the process lifetime.
-    // The watch set now comes from the loader's own consultedPaths, which
-    // lists the project candidate even when it does not exist yet -- its
-    // ABSENCE is part of the verdict, so creating it must invalidate.
+    // bundles.json created afterwards was invisible for the process lifetime.
+    // The stat gate cannot see it either -- with no project `.yaw-mcp/` when
+    // the probe was armed, the loader's consultedPaths lists only the global
+    // file -- so the staleness is BOUNDED instead: the new project file is
+    // picked up once DEGRADED_RECHECK_MS lapses (see default-runtime.ts).
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
     writeFileSync(localBundlesPath(join(synthHome, CONFIG_DIRNAME)), "{ not json at all");
 

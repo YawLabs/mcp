@@ -46,6 +46,22 @@ const NPX_PATH = "/home/u/.npm/_npx/abc123/node_modules/@yawlabs/mcp/dist/index.
 const LOCAL_NODE_MODULES_PATH = "/home/u/myproject/node_modules/@yawlabs/mcp/dist/index.js";
 const UNKNOWN_PATH = "/tmp/some/random/launch/path.js";
 
+// maybeAutoUpgrade reads its opt-out from process.env, and nothing in the
+// vitest config or the global setup scrubs it. A developer shell exporting
+// YAW_MCP_AUTO_UPGRADE=0 -- the documented opt-out -- would turn every
+// "spawns" test in this file red and let every "does NOT spawn" test pass
+// without reaching its branch. File-level, so it covers every describe; the
+// opt-out tests set their own value on top and restore to the cleared state.
+let ambientAutoUpgrade: string | undefined;
+beforeEach(() => {
+  ambientAutoUpgrade = process.env.YAW_MCP_AUTO_UPGRADE;
+  delete process.env.YAW_MCP_AUTO_UPGRADE;
+});
+afterEach(() => {
+  if (ambientAutoUpgrade === undefined) delete process.env.YAW_MCP_AUTO_UPGRADE;
+  else process.env.YAW_MCP_AUTO_UPGRADE = ambientAutoUpgrade;
+});
+
 describe("maybeAutoUpgrade", () => {
   it("does nothing when YAW_MCP_AUTO_UPGRADE=0 (opt-out short-circuits before fetch/spawn)", async () => {
     const prev = process.env.YAW_MCP_AUTO_UPGRADE;
@@ -216,78 +232,6 @@ describe("maybeAutoUpgrade", () => {
       spawnImpl: bunSpawn,
     });
     expect(bunSpawn).toHaveBeenCalledWith("bun", ["add", "-g", "@yawlabs/mcp@latest"], RELEASE_LOCK);
-  });
-
-  it("does NOT spawn for a stale npx install (npx self-heals via the @latest config)", async () => {
-    // npx installs are upgraded by the `@yawlabs/mcp@latest` entry that
-    // `yaw-mcp install` writes -- there is nothing safe to spawn from here.
-    const spawnImpl = vi.fn();
-    await maybeAutoUpgrade({
-      currentVersion: "0.47.0",
-      argvPath: NPX_PATH,
-      fetchLatestImpl: async () => "0.47.8",
-      spawnImpl,
-    });
-    expect(spawnImpl).not.toHaveBeenCalled();
-  });
-
-  it("does NOT spawn for a stale local-node-modules install (project owns its own tree)", async () => {
-    // If a project has @yawlabs/mcp as a local dep, this process must
-    // never run `npm install -g` against the user's environment -- the
-    // project's lockfile owns that version. Locks the switch arm in
-    // maybeAutoUpgrade so a future refactor can't flip the default.
-    const spawnImpl = vi.fn();
-    await maybeAutoUpgrade({
-      currentVersion: "0.47.0",
-      argvPath: LOCAL_NODE_MODULES_PATH,
-      fetchLatestImpl: async () => "0.47.8",
-      spawnImpl,
-    });
-    expect(spawnImpl).not.toHaveBeenCalled();
-  });
-
-  it("does NOT spawn for a stale install of unknown method (the catch-all is harmless)", async () => {
-    // detectInstallMethod returns "unknown" when argv[1] doesn't match
-    // any known pattern. The only spawn arm is gated on "global-npm";
-    // this test pins that the unknown fallback logs an info hint and
-    // never reaches a spawn, even when latest > current.
-    const spawnImpl = vi.fn();
-    await maybeAutoUpgrade({
-      currentVersion: "0.47.0",
-      argvPath: UNKNOWN_PATH,
-      fetchLatestImpl: async () => "0.47.8",
-      spawnImpl,
-    });
-    expect(spawnImpl).not.toHaveBeenCalled();
-  });
-
-  it("does NOT spawn for a standalone binary (no package manager to self-upgrade)", async () => {
-    // A SEA binary has no package manager; the user replaces the executable.
-    // isSeaImpl forces the binary classification regardless of the argv path.
-    const spawnImpl = vi.fn();
-    await maybeAutoUpgrade({
-      currentVersion: "0.47.0",
-      isSeaImpl: () => true,
-      fetchLatestImpl: async () => "0.47.8",
-      spawnImpl,
-    });
-    expect(spawnImpl).not.toHaveBeenCalled();
-  });
-
-  it("does NOT spawn for a stale bundled-app (asar.unpacked) argvPath -- distinct from generic no-spawn cases", async () => {
-    // The bundled-app branch in maybeAutoUpgrade logs and returns without
-    // calling spawnImpl. Same observable surface as npx/local/unknown, but the
-    // code reaches it through the explicit `method === "bundled-app"` guard
-    // rather than the null-globalSpec fallthrough. Pin that branch by name --
-    // a line number cited here goes stale on the next edit above it.
-    const spawnImpl = vi.fn();
-    await maybeAutoUpgrade({
-      currentVersion: "0.47.0",
-      argvPath: "/Applications/Yaw.app/Contents/Resources/app.asar.unpacked/node_modules/@yawlabs/mcp/dist/index.js",
-      fetchLatestImpl: async () => "0.47.8",
-      spawnImpl,
-    });
-    expect(spawnImpl).not.toHaveBeenCalled();
   });
 });
 
@@ -844,7 +788,10 @@ describe("defaultSpawn -- the real background upgrade child", () => {
     });
 
     // Exactly one spawn: the `npm prefix -g` comparison probe is global-npm
-    // only, so a pnpm upgrade must not shell out to npm at all.
+    // only, so a pnpm upgrade must not shell out to npm at all. The exact argv
+    // also pins that no --prefix rides along: detectRunningInstallPrefix WOULD
+    // return one for this realpath, but the guard is on `method ===
+    // "global-npm"`, and `pnpm add -g --prefix ...` is not a real pnpm flag.
     expect(cp.calls).toHaveLength(1);
     expect(cp.calls[0].cmd).toBe("pnpm");
     expect(cp.calls[0].args).toEqual(["add", "-g", "@yawlabs/mcp@latest"]);
@@ -864,6 +811,7 @@ describe("defaultSpawn -- the real background upgrade child", () => {
       fetchLatestImpl: async () => "0.47.8",
     });
 
+    // Same exact-argv pin as pnpm: no --prefix for bun either.
     expect(cp.calls).toHaveLength(1);
     expect(cp.calls[0].cmd).toBe("bun");
     expect(cp.calls[0].args).toEqual(["add", "-g", "@yawlabs/mcp@latest"]);
@@ -873,20 +821,6 @@ describe("defaultSpawn -- the real background upgrade child", () => {
     expect(warns).toHaveLength(1);
     expect(warns[0][1]).toContain("bun add -g @yawlabs/mcp@latest");
     expect(warns[0][1]).not.toContain("EACCES");
-  });
-
-  it("never computes a --prefix for pnpm/bun -- the flag is npm-only", async () => {
-    // detectRunningInstallPrefix WOULD return a prefix for this realpath;
-    // the guard is on `method === "global-npm"`, not on the prefix being
-    // resolvable. `pnpm add -g --prefix ...` is not a real pnpm flag.
-    mockRealpathSync.mockReturnValue(PREFIXED_REALPATH);
-    await maybeAutoUpgrade({
-      currentVersion: "0.47.0",
-      argvPath: PNPM_PATH,
-      fetchLatestImpl: async () => "0.47.8",
-    });
-    expect(cp.calls).toHaveLength(1);
-    expect(cp.calls[0].args).not.toContain("--prefix");
   });
 
   it("quotes a --prefix containing a space for the win32 shell, passes it through on POSIX", async () => {
@@ -974,24 +908,39 @@ describe("defaultSpawn -- the real background upgrade child", () => {
     expect(warns[0][2]).toEqual({ error: "EACCES: permission denied, spawn npm" });
   });
 
-  it("drops --prefix entirely when the path cannot be safely quoted on win32", async () => {
+  it("spawns nothing when the prefix cannot be safely quoted on win32", async () => {
     // A `"` or `%` cannot be quoted for cmd.exe -- a quote ends the quoted run
     // and %VAR% expands even inside quotes. Emitting a mangled command line is
-    // worse than falling back to npm's own prefix resolution, so the flag is
-    // dropped rather than guessed at. POSIX has no such restriction.
+    // out, and dropping the flag would leave a bare `npm install -g` into
+    // whatever prefix npm is configured with -- the unprompted wrong-tree
+    // install the no-prefix case already refuses. So nothing is spawned, no
+    // lock is taken and no attempt is recorded; the log names the manual
+    // command. POSIX has no such restriction.
     const nasty = join(sep, "Users", 'we"ird%USERNAME%', "AppData", "Roaming", "npm");
     mockRealpathSync.mockReturnValue(join(nasty, "node_modules", "@yawlabs", "mcp", "dist", "index.js"));
+    const acquire = vi.fn(() => () => {});
+    const record = vi.fn();
 
     await maybeAutoUpgrade({
       currentVersion: "0.47.0",
       argvPath: GLOBAL_NPM_PATH,
       fetchLatestImpl: async () => "0.47.8",
+      acquireLockImpl: acquire,
+      recordAttemptImpl: record,
     });
 
-    const install = cp.calls[cp.calls.length - 1];
     if (process.platform === "win32") {
-      expect(install.args).toEqual(["install", "-g", "@yawlabs/mcp@latest"]);
+      expect(cp.calls).toHaveLength(0);
+      expect(acquire).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+      const infos = mockLog.mock.calls.filter((c) => c[0] === "info");
+      expect(infos).toHaveLength(1);
+      expect(infos[0][1]).toContain("not upgrading in the background");
+      expect(infos[0][1]).toContain(`install prefix ${nasty} cannot be passed safely`);
+      expect(infos[0][1]).toContain("npm install -g --prefix <prefix> @yawlabs/mcp@latest");
+      expect(infos[0][2]).toMatchObject({ method: "global-npm", prefix: nasty });
     } else {
+      const install = cp.calls[cp.calls.length - 1];
       expect(install.args).toEqual(["install", "-g", "--prefix", nasty, "@yawlabs/mcp@latest"]);
     }
   });
@@ -1222,10 +1171,9 @@ describe("compareWithNpmPrefix -- the multi-prefix warning", () => {
     expect(prefixWarns()).toEqual([{ running: DETECTED_PREFIX, npmPrefix: other }]);
   });
 
-  it("never probes when the prefix could not be quoted (no --prefix was passed)", async () => {
-    // With the flag dropped, npm resolves its own prefix -- so the warning's
-    // claim ("installing into the running prefix") would be false, and the
-    // probe is skipped entirely rather than emitting a misleading diagnostic.
+  it("never probes when the prefix could not be quoted (nothing was spawned)", async () => {
+    // An unquotable prefix ends the run before any spawn, so there is no
+    // install for the multi-prefix warning to describe.
     const nasty = join(sep, "Users", 'we"ird%USERNAME%', "AppData", "Roaming", "npm");
     const probe = await runWithProbe(
       async () => join(sep, "opt", "node"),
@@ -1268,6 +1216,8 @@ describe("maybeAutoUpgrade -- advice for the non-spawnable methods", () => {
   }
 
   it("qualifies the npx restart advice with the @latest condition `upgrade` prints", async () => {
+    // npx installs are upgraded by the `@yawlabs/mcp@latest` entry that
+    // `yaw-mcp install` writes -- there is nothing safe to spawn from here.
     // A restart refetches only for an entry that runs @yawlabs/mcp@latest; a
     // bare @yawlabs/mcp entry keeps its cached copy. The log used to promise
     // the restart alone was enough.
@@ -1278,6 +1228,9 @@ describe("maybeAutoUpgrade -- advice for the non-spawnable methods", () => {
   });
 
   it("points a local-node-modules install at `upgrade --run`, which really can upgrade it", async () => {
+    // If a project has @yawlabs/mcp as a local dep, this process must never
+    // run `npm install -g` against the user's environment -- the project's
+    // lockfile owns that version (adviseFor pins the no-spawn half).
     // upgrade-cmd builds a runSpec for local-node-modules (npm install in the
     // tree root), so --run is honest advice here.
     const [, message, fields] = await adviseFor(LOCAL_NODE_MODULES_PATH);
@@ -1288,6 +1241,8 @@ describe("maybeAutoUpgrade -- advice for the non-spawnable methods", () => {
   });
 
   it("points an unknown install at plain `upgrade` -- `--run` always exits 2 there", async () => {
+    // detectInstallMethod returns "unknown" when argv[1] matches no known
+    // pattern; it must log a hint and never reach a spawn, even when stale.
     // runUpgrade leaves runSpec null for unknown, so --run hits the "can't be
     // upgraded automatically" arm and exits 2. Advertising it was a dead end
     // (a bunx launch, say: its path has no node_modules segment at all).
@@ -1322,6 +1277,8 @@ describe("maybeAutoUpgrade -- advice for the non-spawnable methods", () => {
   });
 
   it("gives a standalone binary the ONE retired-binary hint upgrade-cmd owns", async () => {
+    // A SEA binary has no package manager; the user replaces the executable.
+    // isSeaImpl forces the binary classification regardless of the argv path.
     // upgrade / doctor / this log used to agree only by hand; the string is
     // imported now, so a reworded hint cannot leave the serve log on the old
     // text (which hand-spelled the npm command a second time).
@@ -1338,6 +1295,24 @@ describe("maybeAutoUpgrade -- advice for the non-spawnable methods", () => {
     const infos = mockLog.mock.calls.filter((c) => c[0] === "info" && String(c[1]).includes("standalone binary"));
     expect(infos).toHaveLength(1);
     expect(String(infos[0][1])).toContain(BINARY_RETIRED_HINT);
+  });
+
+  it("routes a stale bundled-app (asar.unpacked) copy to the app-update line, never to `upgrade --run`", async () => {
+    // classifyEntrypoint must test the asar marker BEFORE the generic
+    // node_modules one: this path also contains node_modules/@yawlabs/mcp, and
+    // read as local-node-modules it would log `yaw-mcp upgrade --run` -- advice
+    // that rewrites files inside the app bundle. So the bundled-app branch is
+    // pinned by its own log line, not just by the absence of a spawn.
+    const argvPath =
+      "/Applications/Yaw.app/Contents/Resources/app.asar.unpacked/node_modules/@yawlabs/mcp/dist/index.js";
+    mockRealpathSync.mockReturnValue(argvPath);
+    const spawnImpl = vi.fn();
+    await maybeAutoUpgrade({ currentVersion: "0.47.0", argvPath, fetchLatestImpl: async () => "0.47.8", spawnImpl });
+    expect(spawnImpl).not.toHaveBeenCalled();
+    expect(cp.calls).toHaveLength(0);
+    const infos = mockLog.mock.calls.filter((c) => c[0] === "info");
+    expect(infos.filter((c) => String(c[1]).includes("bundled with Yaw Terminal"))).toHaveLength(1);
+    expect(infos.filter((c) => String(c[1]).includes("upgrade --run"))).toHaveLength(0);
   });
 
   it("never spawns `npm install -g --prefix <repo>/packages` for a workspace package named `lib`", async () => {

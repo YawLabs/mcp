@@ -559,6 +559,10 @@ describe("update moves a branch forward", () => {
     expect(pinned().commit).toBe(elsewhere);
     expect(err.join("")).toContain("The pin did not move.");
     expect(out.join("")).not.toContain("Updated");
+    // buildGitSource recorded the file as pinning the new build; the write that would
+    // have made that true failed, so the record goes back to the pin this run
+    // read -- the same repair the start-check failure makes.
+    expect(Object.values(JSON.parse(readFileSync(gitRefsPath("fx", home), "utf8")))).toEqual([old]);
   }, 120_000);
 
   it("--no-start-check runs no check, so nothing can fail it: the new build is pinned, exit 0", async () => {
@@ -1575,6 +1579,29 @@ describe("rollback guards, host rebuild, state and lock edges", () => {
       `The kept build of ${foreign.slice(0, 7)} was made for another machine and was deleted to rebuild it. The pin did not move (${first.slice(0, 7)}).`,
     );
     expect(text).not.toContain("Nothing was changed");
+  }, 180_000);
+
+  it("a --to rebuild whose pin write then fails puts the refs.json record back on the old pin", async () => {
+    // The rebuild records the file as pinning `foreign`; another writer moves
+    // the pin during it, so the rollback's own write is refused and the file
+    // never pins `foreign`. The record must not keep claiming it does.
+    const { repo, first, foreign } = await foreignBuildOnRealCommit();
+    writeUser(bundlesText(repo.url, first));
+    const elsewhere = "ab".repeat(20);
+    const pm = fakePm(calls);
+    out = [];
+    err = [];
+    const r = await update(["fx", "--to", foreign.slice(0, 7)], {
+      runPm: async (args, cwd, opts) => {
+        if (args.includes("build")) writeUser(bundlesText(repo.url, elsewhere));
+        return pm(args, cwd, opts);
+      },
+    });
+    expect(r.exitCode).toBe(1);
+    expect(pinned().commit).toBe(elsewhere);
+    expect(err.join("")).toContain("The pin did not move.");
+    expect(out.join("")).not.toContain("Rolled back");
+    expect(Object.values(JSON.parse(readFileSync(gitRefsPath("fx", home), "utf8")))).toEqual([first]);
   }, 180_000);
 
   it("a failed --to rebuild of the commit already pinned says the pin now has no build here", async () => {

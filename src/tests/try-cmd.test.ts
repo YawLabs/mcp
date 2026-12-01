@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -23,6 +24,13 @@ import {
   trialMarkerPath,
   trialsDir,
 } from "../try-cmd.js";
+
+// Passthrough spy over the promises mkdir, so a test can see the mode runTry
+// ASKS for (see "the config dir it may be first to create").
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, mkdir: vi.fn(actual.mkdir) };
+});
 
 let synthHome: string;
 let synthCwd: string;
@@ -368,10 +376,15 @@ describe("anon-id retirement", () => {
 
 describe("runTry -- the config dir it may be first to create", () => {
   // On a fresh machine `try` can be the first writer of ~/.yaw-mcp, and no
-  // later writer tightens a dir that already exists. POSIX only: Node maps a
-  // mode to the read-only attribute alone on win32.
-  it.skipIf(process.platform === "win32")("creates ~/.yaw-mcp and trials/ owner-only (0700)", async () => {
-    const { statSync } = await import("node:fs");
+  // later writer tightens a dir that already exists. The REQUEST is asserted,
+  // not the resulting stat: Node maps a mode to the read-only attribute alone
+  // on win32, so a stat check (it used to be one, skipped on win32) ran on no
+  // machine this suite runs on -- the same reason the client-config perms
+  // block below asserts the mode asked for. A recursive mkdir applies the
+  // mode to every directory it creates, ~/.yaw-mcp included.
+  it("asks for ~/.yaw-mcp and trials/ owner-only (0700)", async () => {
+    const mk = vi.mocked(mkdir);
+    mk.mockClear();
     const cap = captureIO();
     const r = await runTry({
       slug: "demo",
@@ -385,8 +398,8 @@ describe("runTry -- the config dir it may be first to create", () => {
       resolveServer: async () => SAMPLE,
     });
     expect(r.exitCode).toBe(0);
-    expect(statSync(join(synthHome, ".yaw-mcp")).mode & 0o777).toBe(0o700);
-    expect(statSync(trialsDir(synthHome)).mode & 0o777).toBe(0o700);
+    expect(trialsDir(synthHome).startsWith(join(synthHome, ".yaw-mcp"))).toBe(true);
+    expect(mk).toHaveBeenCalledWith(trialsDir(synthHome), { recursive: true, mode: 0o700 });
   });
 });
 
@@ -1083,6 +1096,33 @@ describe("marker trust guards", () => {
     const scan = await scanTrials({ home: synthHome });
     expect(scan.expired).toHaveLength(0);
     expect(scan.malformed).toHaveLength(1);
+  });
+
+  it("scanTrials classifies a marker whose slug is not slug-shaped as malformed", async () => {
+    // The slug is printed verbatim, including inside the `yaw-mcp try-cleanup
+    // <slug>` command a peel failure suggests -- a hand-edited one must not put
+    // arbitrary text there.
+    writeMarker("odd", { slug: "x`; rm -rf ~ #" });
+    const scan = await scanTrials({ home: synthHome });
+    expect(scan.expired).toHaveLength(0);
+    expect(scan.live).toHaveLength(0);
+    expect(scan.malformed).toEqual([trialMarkerPath("odd", synthHome)]);
+  });
+
+  it("a peel failure on a marker whose filename is not <slug>.json names both files instead of try-cleanup", () => {
+    // try-cleanup looks the marker up as trials/<slug>.json; the sweep reads
+    // every *.json. Suggesting try-cleanup for a renamed marker sent the user
+    // at a command that answers "nothing to do".
+    const clientPath = join(synthHome, ".claude.json");
+    const renamed = join(trialsDir(synthHome), "copy-of-demo.json");
+    const failure = { slug: "demo", clientPath, markerPath: renamed, stage: "peel" as const, error: "EACCES" };
+    const warning = trialGcFailureWarning(failure);
+    expect(warning).toContain("still wired in");
+    expect(warning).toContain(`edit that file by hand, then delete the marker ${renamed}`);
+    expect(warning).not.toContain("yaw-mcp try-cleanup demo");
+    // The matching filename keeps the command, which does find that marker.
+    const matching = trialGcFailureWarning({ ...failure, markerPath: trialMarkerPath("demo", synthHome) });
+    expect(matching).toContain("run `yaw-mcp try-cleanup demo`");
   });
 
   it("scanTrials classifies a marker with no clientName as malformed rather than printing 'undefined'", async () => {
@@ -2878,7 +2918,7 @@ describe("runTry -- re-running for a slug that is already wired", () => {
 
   it("says nothing about replacing on a FIRST run", async () => {
     const cap = captureIO();
-    await runTry({
+    const r = await runTry({
       slug: "demo",
       clientId: "claude-code",
       home: synthHome,
@@ -2889,6 +2929,11 @@ describe("runTry -- re-running for a slug that is already wired", () => {
       err: cap.pushErr,
       resolveServer: async () => SAMPLE,
     });
+    // The run must have SUCCEEDED and printed its nudge: a run that failed
+    // early prints nothing to stdout and would pass the negative match below
+    // without saying anything about a first run.
+    expect(r.exitCode, cap.errText()).toBe(0);
+    expect(cap.text()).toContain("Trial wired");
     expect(cap.text()).not.toMatch(/[Rr]eplac/);
   });
 
