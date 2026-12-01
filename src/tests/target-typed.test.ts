@@ -35,11 +35,11 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { quoteArgForDisplay } from "../auto-upgrade.js";
-import { yawModeOverlay } from "../claude-code-settings.js";
+import { CLAUDE_CODE_ALLOW_PATTERN, resolveClaudeCodeSettingsPath, yawModeOverlay } from "../claude-code-settings.js";
 import { clientChoices } from "../client-aliases.js";
 import { reloadDoneClause, reloadRemovalClause } from "../client-config.js";
 import { runDoctor } from "../doctor-cmd.js";
@@ -52,13 +52,11 @@ import {
   runUninstall,
 } from "../install-cmd.js";
 import {
-  CLAUDE_CODE_ALLOW_PATTERN,
   type ClientEnvValues,
   ENTRY_NAME,
   INSTALL_TARGETS,
   type InstallOS,
   resolveAlsoReadSites,
-  resolveClaudeCodeSettingsPath,
   resolveInstallPath,
 } from "../install-targets.js";
 import type { OamProbe } from "../oam-spawn.js";
@@ -379,6 +377,19 @@ describe("where the file goes", () => {
       join(home, ".claude.json"),
       join(cfg, ".claude.json"),
     ]);
+    // A padded or relative CLAUDE_CONFIG_DIR names the same directory the
+    // grant's settings.json is resolved in -- absolute, trimmed.
+    const rel = resolve(".claude-work");
+    for (const value of [" .claude-work ", ".claude-work"]) {
+      expect(files(value), value).toEqual([
+        join(home, ".mcp.json"),
+        join(rel, ".mcp.json"),
+        join(home, ".claude.json"),
+        join(rel, ".claude.json"),
+      ]);
+      expect(dirname(resolveClaudeCodeSettingsPath("user", { home, claudeConfigDir: value }) ?? ""), value).toBe(rel);
+    }
+    expect(files("   ")).toEqual(underClaude);
   });
 });
 
@@ -875,6 +886,9 @@ describe("a Yaw Mode pane: the grant outlives the pane", () => {
     // Yaw's older overlay name, and a trailing separator, still count.
     expect(yawModeOverlay({ yawMode: "augment", claudeConfigDir: join(home, "yaw-mode-pty-3") })).toBe("augment");
     expect(yawModeOverlay({ yawMode: "fresh", claudeConfigDir: `${dir}/` })).toBe("fresh");
+    // An absolute value is normalised before its basename is read.
+    expect(yawModeOverlay({ yawMode: "fresh", claudeConfigDir: `${dir}/.` })).toBe("fresh");
+    expect(yawModeOverlay({ yawMode: "augment", claudeConfigDir: `${dir}/nested/..` })).toBe("augment");
     expect(yawModeOverlay({ yawMode: undefined, claudeConfigDir: dir })).toBeNull();
     expect(yawModeOverlay({ yawMode: "off", claudeConfigDir: dir })).toBeNull();
     expect(yawModeOverlay({ yawMode: "augment", claudeConfigDir: undefined })).toBeNull();

@@ -92,6 +92,8 @@ import { type ConfigSite, effectiveConfigFormat, type SyntaxName, siteAt } from 
 import {
   type ClientEnvValues,
   defineTarget,
+  displayJoin,
+  envPathOverride,
   type ImportView,
   type InlineClientId,
   type InlineTarget,
@@ -99,7 +101,6 @@ import {
   type InstallScope,
   type InstallScopeSpec,
   type LaunchEntry,
-  LEGACY_ENTRY_NAMES,
   type ModularTarget,
   type PathBase,
   type ResolvedPath,
@@ -369,9 +370,10 @@ export interface ResolvePathOptions {
    *  (`Claude\claude_desktop_config.json`), which doctor then stat-ed and printed
    *  against the process cwd. */
   appData?: string;
-  /** Claude Code's `CLAUDE_CONFIG_DIR`. When set (truthy), claude-code
-   *  user/local scope writes to `<dir>/.claude.json` instead of
-   *  `<home>/.claude.json`, matching Claude Code's actual read path.
+  /** Claude Code's `CLAUDE_CONFIG_DIR`. When set (not empty or all
+   *  whitespace), claude-code user/local scope writes to `<dir>/.claude.json`
+   *  instead of `<home>/.claude.json`, matching Claude Code's actual read
+   *  path; a relative value is resolved against the cwd (`envPathOverride`).
    *  The resolver never reads this one from the environment on its own:
    *  `readClientEnv` (client-config.ts) is the one reader of
    *  CLAUDE_CONFIG_DIR, and whoever calls it -- the dispatcher in index.ts
@@ -384,7 +386,9 @@ export interface ResolvePathOptions {
    *  user path takes `xdgConfigHome` from it and the rest take their one
    *  variable from `claudeConfigDir` above. Verbatim values, so each row
    *  applies its own resolution policy -- they differ per client, and one
-   *  policy applied here would be wrong for somebody. */
+   *  policy applied here would be wrong for somebody. The two exceptions,
+   *  `claudeConfigDir` and `appData`, are reconciled with the named options
+   *  above (see `PathBase.env`). */
   clientEnv?: ClientEnvValues;
 }
 
@@ -533,14 +537,23 @@ function resolveTargetBase(opts: ResolvePathOptions): {
   // (isAbsolute('/x') is true on win32).
   const absoluteProjectDir = projectDir && !isAbsolute(projectDir) ? resolve(projectDir) : projectDir;
 
-  const cfgDir = claudeConfigDir && claudeConfigDir.length > 0 ? claudeConfigDir : undefined;
   // `claudeConfigDir` is a named option of its own AND a member of `env`
   // because both spellings are load-bearing: the option is how install,
   // uninstall and import have always threaded Claude Code's redirect through
   // (index.ts reads it once per verb), while `env` is what a MODULAR row reads
   // for its own variable. The explicit option wins, so a caller that passes
-  // only one of the two still gets the same answer either way.
-  const env: ClientEnvValues = { ...opts.clientEnv, ...(cfgDir ? { claudeConfigDir: cfgDir } : {}) };
+  // only one of the two still gets the same answer either way. Either one
+  // goes through `envPathOverride`, the rule every other relocating variable
+  // already followed: verbatim, `CLAUDE_CONFIG_DIR=.claude-work` made
+  // `ResolvedPath.absolute` relative, and a padded value named a directory
+  // whose name starts with a space.
+  const cfgDir = envPathOverride(claudeConfigDir) ?? envPathOverride(opts.clientEnv?.claudeConfigDir);
+  // `appData` is overwritten for the same reason in the other direction: the
+  // resolved directory above is the ONLY %APPDATA% a row may use, and a row
+  // that read `env.appData` instead would otherwise get the ambient value
+  // under a home override -- the read/write split resolveAppDataDir exists to
+  // close.
+  const env: ClientEnvValues = { ...opts.clientEnv, appData, claudeConfigDir: cfgDir };
   const base: PathBase = {
     home,
     appData,
@@ -814,20 +827,23 @@ function pathFor(
   },
 ): ResolvedPath {
   const { home, appData, projectDir, claudeConfigDir, xdgConfigHome } = base;
-  const sep = os === "windows" ? "\\" : "/";
-  const joinPath = (...parts: string[]): string => parts.join(sep);
+  const joinPath = (...parts: string[]): string => displayJoin(os, parts);
 
   if (client === "claude-code") {
     if (scope === "user") {
       // Claude Code reads user-scope MCP from ~/.claude.json (top-level
       // mcpServers). The settings.json mcpServers field is silently ignored.
-      // CLAUDE_CONFIG_DIR (if set) relocates this to <DIR>/.claude.json.
+      // CLAUDE_CONFIG_DIR (if set) relocates this to <DIR>/.claude.json;
+      // resolveTargetBase has already made it absolute.
       if (claudeConfigDir) {
         const absolute = join(claudeConfigDir, ".claude.json");
         return { absolute, display: absolute, containerPath: ["mcpServers"] };
       }
-      const display = os === "windows" ? "%USERPROFILE%\\.claude.json" : "~/.claude.json";
-      return { absolute: join(home, ".claude.json"), display, containerPath: ["mcpServers"] };
+      return {
+        absolute: join(home, ".claude.json"),
+        display: joinPath("~", ".claude.json"),
+        containerPath: ["mcpServers"],
+      };
     }
     if (scope === "project") {
       return {
@@ -847,7 +863,7 @@ function pathFor(
     }
     return {
       absolute: join(home, ".claude.json"),
-      display: os === "windows" ? "%USERPROFILE%\\.claude.json" : "~/.claude.json",
+      display: joinPath("~", ".claude.json"),
       containerPath: ["projects", projectKey, "mcpServers"],
     };
   }
@@ -863,7 +879,7 @@ function pathFor(
     if (os === "windows") {
       return {
         absolute: join(appData, "Claude", "claude_desktop_config.json"),
-        display: "%APPDATA%\\Claude\\claude_desktop_config.json",
+        display: joinPath("%APPDATA%", "Claude", "claude_desktop_config.json"),
         containerPath: ["mcpServers"],
       };
     }
@@ -874,7 +890,7 @@ function pathFor(
 
   if (client === "cursor") {
     if (scope === "user") {
-      const display = os === "windows" ? "%USERPROFILE%\\.cursor\\mcp.json" : "~/.cursor/mcp.json";
+      const display = joinPath("~", ".cursor", "mcp.json");
       return { absolute: join(home, ".cursor", "mcp.json"), display, containerPath: ["mcpServers"] };
     }
     // project
@@ -894,7 +910,7 @@ function pathFor(
       if (os === "windows") {
         return {
           absolute: join(appData, "Code", "User", "mcp.json"),
-          display: "%APPDATA%\\Code\\User\\mcp.json",
+          display: joinPath("%APPDATA%", "Code", "User", "mcp.json"),
           containerPath: ["servers"],
         };
       }
@@ -945,8 +961,7 @@ function pathFor(
   if (client === "windsurf") {
     // One cross-platform path: the `~` expansion is %USERPROFILE% on Windows,
     // so a single join covers all three. Windsurf has no workspace config.
-    const display =
-      os === "windows" ? "%USERPROFILE%\\.codeium\\windsurf\\mcp_config.json" : "~/.codeium/windsurf/mcp_config.json";
+    const display = joinPath("~", ".codeium", "windsurf", "mcp_config.json");
     return {
       absolute: join(home, ".codeium", "windsurf", "mcp_config.json"),
       display,
@@ -956,7 +971,7 @@ function pathFor(
 
   if (client === "gemini-cli") {
     if (scope === "user") {
-      const display = os === "windows" ? "%USERPROFILE%\\.gemini\\settings.json" : "~/.gemini/settings.json";
+      const display = joinPath("~", ".gemini", "settings.json");
       return { absolute: join(home, ".gemini", "settings.json"), display, containerPath: ["mcpServers"] };
     }
     // project
@@ -1353,12 +1368,6 @@ export function isProjectLocalEntry(
   return here === root || here.startsWith(`${root}/`);
 }
 
-/** The legacy entry key present in `container`, or null -- lets the upgrade
- *  nudge name the actual stale key it found. */
-export function findLegacyEntry(container: Record<string, unknown>): string | null {
-  return LEGACY_ENTRY_NAMES.find((n) => n in container) ?? null;
-}
-
 /** The by-hand fix for a client config that exists but does not parse as a
  *  JSON object: invalid JSON, or valid JSON whose root is an array, a scalar or
  *  null. `yaw-mcp install` refuses such a file with exit 1 and writes nothing,
@@ -1395,14 +1404,6 @@ export function blockedContainerFix(then: string, syntax: SyntaxName = "JSON"): 
   return `make it ${syntax === "TOML" ? "a table" : "an object"} (or remove the key), then ${then}`;
 }
 
-/** Claude Code's settings.json and the `permissions.allow` grant install adds
- *  to it live in claude-code-settings.ts -- it is a permissions file, not an
- *  MCP server list, and the grant is spliced one array ELEMENT at a time so a
- *  comment inside that list survives. The two path/pattern helpers are
- *  re-exported here because the install, install-targets and typed tests
- *  import them from this module; src/ callers import claude-code-settings.ts
- *  directly. */
-export { CLAUDE_CODE_ALLOW_PATTERN, resolveClaudeCodeSettingsPath } from "./claude-code-settings.js";
 /** The third of that set: the by-hand fix for a file that PARSES for yaw-mcp
  *  but not for the client that owns it -- strict JSON carrying a comment or a
  *  trailing comma, so the client loads no server from it at all.
