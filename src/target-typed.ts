@@ -57,8 +57,12 @@
 //   * `hooks.permissionsPatch: "claude-code"`: typed reads `permissions.allow`
 //     from the same user-scope settings.json Claude Code does
 //     (`<CLAUDE_CONFIG_DIR>/settings.json` when that variable is non-empty,
-//     else `~/.claude/settings.json`), which is exactly the file
-//     `resolveClaudeCodeSettingsPath` names for scope "user". MCP tools are
+//     else `~/.claude/settings.json`), which is the file
+//     `resolveClaudeCodeSettingsPath` names for scope "user" -- for an
+//     unpadded value. yaw-mcp takes the variable through `envPathOverride`
+//     (trimmed, blank = unset, made absolute), and typed and Claude Code are
+//     only assumed to agree with that on a value with no surrounding spaces;
+//     nothing here shows either trims. MCP tools are
 //     named `mcp__<server>__<tool>` there too, so the `mcp__mcp__*` grant
 //     install adds for Claude Code covers typed's "mcp" server as well. Both
 //     rows now share that ONE grant, and `uninstall` keeps it while the other
@@ -111,39 +115,37 @@
 // the advice into a loop. With TYPED_CLI_BUNDLE set that command does not
 // touch the bundle actually run, so that case says so instead.
 
-import { isAbsolute, join, resolve } from "node:path";
-import { defineTarget, type PathBase, type ResolvedPath } from "./install-target-model.js";
+import { join } from "node:path";
+import {
+  defineTarget,
+  displayJoin,
+  envPathOverride,
+  type PathBase,
+  type ResolvedPath,
+} from "./install-target-model.js";
 
 /** The container key, shared with Claude Code's files -- typed reads the same
  *  `{"mcpServers": {...}}` shape from each. */
 const CONTAINER_KEY = "mcpServers";
-
-/** A single backslash, from its code point -- the separator the other rows
- *  spell a Windows display path with. An escape typed into this file is one
- *  shell layer away from collapsing into something else. */
-const WINDOWS_SEP = String.fromCharCode(92);
 
 /** The bundle segments under the home, as typed's installer lays them out. */
 const DEFAULT_BUNDLE_SEGMENTS = [".config", "typed", "typed-cli", "cli.mjs"];
 
 /** `TYPED_CLI_BUNDLE` as an override, or undefined when it is not one: unset,
  *  empty (the launcher's own `${TYPED_CLI_BUNDLE:-...}` rule, which
- *  `readClientEnv` already applies) or whitespace-only, which the Cline row
- *  treats as unset for the same reason -- a path made of spaces is not one
- *  the user can have meant. ONE reader, so the probe's path and its warning's
- *  wording cannot disagree about whether the variable is in play. */
+ *  `readClientEnv` already applies) or whitespace-only -- `envPathOverride`,
+ *  which also resolves a relative value against the current directory. ONE
+ *  reader, so the probe's path and its warning's wording cannot disagree
+ *  about whether the variable is in play. */
 function typedCliBundleOverride(base: PathBase): string | undefined {
-  const trimmed = base.env.typedCliBundle?.trim();
-  return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
+  return envPathOverride(base.env.typedCliBundle);
 }
 
 /** The typed CLI bundle typed's launcher runs: `TYPED_CLI_BUNDLE` when it is
- *  an override (see typedCliBundleOverride), resolved against the current
- *  directory when relative, else the installed default under the home. */
+ *  an override (see typedCliBundleOverride), else the installed default under
+ *  the home. */
 function typedCliBundle(base: PathBase): string {
-  const override = typedCliBundleOverride(base);
-  if (override !== undefined) return isAbsolute(override) ? override : resolve(override);
-  return join(base.home, ...DEFAULT_BUNDLE_SEGMENTS);
+  return typedCliBundleOverride(base) ?? join(base.home, ...DEFAULT_BUNDLE_SEGMENTS);
 }
 
 function staleTypedCliWarning(bundle: string, base: PathBase): string {
@@ -164,7 +166,7 @@ function resolveTypedPath(base: PathBase): ResolvedPath {
 function underHome(base: PathBase, segments: string[]): ResolvedPath {
   return {
     absolute: join(base.home, ...segments),
-    display: base.os === "windows" ? ["%USERPROFILE%", ...segments].join(WINDOWS_SEP) : ["~", ...segments].join("/"),
+    display: displayJoin(base.os, ["~", ...segments]),
     containerPath: [CONTAINER_KEY],
   };
 }
@@ -173,19 +175,24 @@ function underHome(base: PathBase, segments: string[]): ResolvedPath {
  *  file, lowest first -- `collectMcpConfigSources` in the typed CLI
  *  (apps/cli/src/mcp/config.ts): `<home>/.mcp.json`, `<configDir>/.mcp.json`,
  *  and the top-level mcpServers of `<home>/.claude.json` and
- *  `<configDir>/.claude.json`, with `<configDir>` resolved as typed's
- *  `resolveConfigDir` does -- CLAUDE_CONFIG_DIR when non-empty, else
- *  `<home>/.claude`. That is also the rule `resolveClaudeCodeSettingsPath`
- *  applies, so these and the grant move together. typed reads all four
- *  whatever CLAUDE_CONFIG_DIR says; the variable only moves the two
- *  `<configDir>` ones. */
+ *  `<configDir>/.claude.json`. typed's `resolveConfigDir` takes
+ *  `<configDir>` from CLAUDE_CONFIG_DIR when non-empty, else `<home>/.claude`.
+ *  yaw-mcp's rule is CLAUDE_CONFIG_DIR when non-blank after trimming, made
+ *  absolute (`envPathOverride`), else `<home>/.claude`; the two are only
+ *  assumed to agree on a value with no surrounding spaces. It is the rule
+ *  `resolveClaudeCodeSettingsPath` applies too, so these and the grant move
+ *  together. The resolver has already applied it to
+ *  `base.env.claudeConfigDir`, and it is applied again here so a row handed
+ *  a raw PathBase agrees. typed reads all four whatever
+ *  CLAUDE_CONFIG_DIR says; the variable only moves the two `<configDir>`
+ *  ones. */
 function typedAlsoReads(base: PathBase): ResolvedPath[] {
-  const cfg = base.env.claudeConfigDir;
+  const cfg = envPathOverride(base.env.claudeConfigDir);
   const inConfigDir = (name: string): ResolvedPath =>
-    cfg !== undefined && cfg.length > 0
+    cfg !== undefined
       ? {
           absolute: join(cfg, name),
-          display: [cfg, name].join(base.os === "windows" ? WINDOWS_SEP : "/"),
+          display: displayJoin(base.os, [cfg, name]),
           containerPath: [CONTAINER_KEY],
         }
       : underHome(base, [".claude", name]);
