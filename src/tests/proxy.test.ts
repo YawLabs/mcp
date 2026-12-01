@@ -552,6 +552,32 @@ describe("resolveToolInput (#232)", () => {
       ]),
     ).toEqual({ kind: "unknown" });
   });
+
+  it("does not resolve an alias whose wire name is a meta-tool's name", () => {
+    // The meta-tool shadows the route, so the upstream tool is unreachable by
+    // wire name; the alias must not reach it either.
+    const shadowed = new Map([
+      ["mcp_connect_health", route("mcp_connect", "health")],
+      ["mcp_connect_exec", route("mcp", "connect_exec")],
+    ]);
+    expect(resolveToolInput("health", shadowed, [["mcp_connect", ["health"]]])).toEqual({ kind: "unknown" });
+    expect(resolveToolInput("connect_exec", shadowed, [["mcp", ["connect_exec"]]])).toEqual({ kind: "unknown" });
+  });
+
+  it("does not resolve a name prefixed by another installed namespace", () => {
+    // repo has an upstream tool literally named git_status; git is installed
+    // but its tools are not known yet, so git_status means git's `status`.
+    const repo = new Map([["repo_git_status", route("repo", "git_status")]]);
+    const inv: Array<[string, string[]]> = [["repo", ["git_status"]]];
+    expect(resolveToolInput("git_status", repo, inv, ["repo", "git"])).toEqual({ kind: "unknown" });
+    // Without git installed it is just repo's tool.
+    expect(resolveToolInput("git_status", repo, inv, ["repo"])).toEqual({ kind: "route", wire: "repo_git_status" });
+    // The owner's own prefix never blocks it: puppeteer_navigate still resolves.
+    expect(resolveToolInput("puppeteer_navigate", routes, inventory, ["puppeteer", "gh", "a", "b"])).toEqual({
+      kind: "route",
+      wire: "puppeteer_puppeteer_navigate",
+    });
+  });
 });
 
 describe("buildToolRoutes — deferred routes", () => {

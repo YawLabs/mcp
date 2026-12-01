@@ -472,14 +472,27 @@ async function callOnce(
   // #232). Both are checked and either deny refuses, so neither retyping the
   // argument nor a server whose own names embed its namespace gets a denied
   // tool a spawn. The post-connect check below runs against the REAL list.
-  const preSpawnWires = [`${namespace}_${normalizeToolName(namespace, toolArg)}`, `${namespace}_${toolArg}`];
-  const preSpawnDenied = preSpawnWires.find((wire) => isToolDenied(wire, toolPolicy?.blockedTools));
-  if (preSpawnDenied !== undefined) {
+  const strippedName = normalizeToolName(namespace, toolArg);
+  const strippedWire = `${namespace}_${strippedName}`;
+  const ownNameWire = `${namespace}_${toolArg}`;
+  const deniedSource = () => displaySafe(blockedToolsSource(profile));
+  if (isToolDenied(strippedWire, toolPolicy?.blockedTools)) {
     return fail(
       2,
-      `yaw-mcp call: tool "${displaySafe(preSpawnDenied)}" is blocked by the "blockedTools" list in ${displaySafe(
-        blockedToolsSource(profile),
-      )}. Nothing was started.`,
+      `yaw-mcp call: tool "${displaySafe(strippedWire)}" is blocked by the "blockedTools" list in ${deniedSource()}. Nothing was started.`,
+    );
+  }
+  if (ownNameWire !== strippedWire && isToolDenied(ownNameWire, toolPolicy?.blockedTools)) {
+    // Only the OTHER reading matched: say which, because "gh_gh_status is
+    // blocked" names a tool the user never typed and that may not exist.
+    // Still a refusal -- the reading cannot be ruled out before the spawn.
+    return fail(
+      2,
+      `yaw-mcp call: "${displaySafe(toolArg)}" was also read as ${displaySafe(namespace)}'s own tool name "${displaySafe(
+        toolArg,
+      )}", served as "${displaySafe(ownNameWire)}", which is blocked by the "blockedTools" list in ${deniedSource()}. Both readings are checked before the server's tool list is known. Nothing was started. If you meant the tool "${displaySafe(
+        strippedName,
+      )}" (served as "${displaySafe(strippedWire)}"), pass the bare name: yaw-mcp call ${displaySafe(namespace)} ${displaySafe(strippedName)}`,
     );
   }
 

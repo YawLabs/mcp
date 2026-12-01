@@ -277,10 +277,38 @@ describe("runCall -- the policy gates", () => {
       ...cap,
     });
     expect(r.exitCode).toBe(2);
-    expect(cap.errText()).toContain("puppeteer_puppeteer_navigate");
+    expect(cap.errText()).toContain(
+      `"puppeteer_navigate" was also read as puppeteer's own tool name "puppeteer_navigate", served as "puppeteer_puppeteer_navigate", which is blocked`,
+    );
     expect(cap.errText()).toContain("Nothing was started.");
     expect(fake.connected).toEqual([]);
     expect(fake.calls).toEqual([]);
+  });
+
+  it("names which reading matched when only the own-name reading is denied, and how to retype it", async () => {
+    // The user means gh's `status` (served gh_status) and typed the served
+    // name. The own-name reading gh_gh_status is denied; that reading cannot be
+    // ruled out before the spawn, so the call stays refused -- but the message
+    // must not claim a tool "gh_gh_status" the user never named, and must say
+    // the bare name gets through.
+    const home = makeHome([GH], { blockedTools: ["gh_gh_status"] });
+    const fake = fakeConnect({ tools: ["status"] });
+    const cap = capture();
+    const r = await runCall({ namespace: "gh", tool: "gh_status", home, cwd: home, connect: fake.connect, ...cap });
+    expect(r.exitCode).toBe(2);
+    expect(cap.errText()).not.toContain('tool "gh_gh_status" is blocked');
+    expect(cap.errText()).toContain(
+      `"gh_status" was also read as gh's own tool name "gh_status", served as "gh_gh_status", which is blocked`,
+    );
+    expect(cap.errText()).toContain(
+      `If you meant the tool "status" (served as "gh_status"), pass the bare name: yaw-mcp call gh status`,
+    );
+    expect(fake.connected).toEqual([]);
+
+    // The suggested retype runs.
+    const retry = capture();
+    const ok = await runCall({ namespace: "gh", tool: "status", home, cwd: home, connect: fake.connect, ...retry });
+    expect(ok.exitCode).toBe(0);
   });
 
   it("denies the NAMESPACED spelling of a denied tool too", async () => {

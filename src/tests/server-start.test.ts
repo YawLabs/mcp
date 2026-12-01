@@ -2571,7 +2571,10 @@ describe("ConnectServer -- a bare upstream tool name routes (#232)", () => {
     expect(discover).not.toContain("Tool names above are the server's own");
   });
 
-  it("an alias that flattens to a meta-tool's name is refused by exec like the meta-tool", async () => {
+  it("an alias that flattens to a meta-tool's name resolves nowhere, on tools/call and exec alike", async () => {
+    // The meta-tool shadows mcp_connect_health on every entry point, so the
+    // upstream tool behind it is unreachable by its wire name; the bare alias
+    // must not be a back door to it either.
     writeBundles(synthHome, [serverEntry("mcp_connect")]);
     writeCache({ mcp_connect: ["health"] });
     echoUpstreams({ mcp_connect: ["health"] });
@@ -2580,11 +2583,52 @@ describe("ConnectServer -- a bare upstream tool name routes (#232)", () => {
     await prewarmed;
     expect(priv.toolRoutes.get("mcp_connect_health")).toMatchObject({ namespace: "mcp_connect" });
 
-    const res = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "health", args: {} }] });
-    expect(res.isError).toBe(true);
-    expect(res.content[0].text).toBe(
-      'exec: step "0": meta-tool "mcp_connect_health" cannot be called from exec; call it directly',
-    );
+    // Cold: neither path spawns the server.
+    const direct = await priv.handleToolCall("health", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain("Unknown tool: health.");
+    const viaExec = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "health", args: {} }] });
+    expect(viaExec.isError).toBe(true);
+    expect(viaExec.content[0].text).not.toContain("mcp_connect ran");
+    expect(spawnedNamespaces()).toEqual([]);
+
+    // Live: loaded, the upstream tool is still never called through the alias.
+    await priv.handleToolCall("mcp_connect_activate", { server: "mcp_connect" });
+    const callTool = priv.connections.get("mcp_connect").client.callTool;
+    const call = priv.server._requestHandlers.get("tools/call");
+    const ctx = { mcpReq: { requestState: () => undefined } };
+    const live = await call({ method: "tools/call", params: { name: "health", arguments: {} } }, ctx);
+    expect(live.isError).toBe(true);
+    const liveExec = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "health", args: {} }] });
+    expect(liveExec.isError).toBe(true);
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
+  it("a name prefixed by another installed namespace does not resolve to a server that merely has it", async () => {
+    // repo's upstream tool is literally named git_status (served
+    // repo_git_status); git is installed but its tools are not known yet.
+    // git_status is git's served name for `status`, so it must not reach repo.
+    writeBundles(synthHome, [serverEntry("repo"), serverEntry("git")]);
+    writeCache({ repo: ["git_status"] });
+    vi.mocked(connectToUpstream).mockRejectedValue(new Error("not now"));
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    vi.mocked(connectToUpstream).mockClear();
+    echoUpstreams({ repo: ["git_status"] });
+    expect(priv.toolRoutes.get("repo_git_status")).toMatchObject({ namespace: "repo" });
+
+    const direct = await priv.handleToolCall("git_status", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain("Unknown tool: git_status.");
+    const viaExec = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "git_status", args: {} }] });
+    expect(viaExec.isError).toBe(true);
+    expect(JSON.stringify(viaExec)).not.toContain("repo ran");
+    expect(spawnedNamespaces()).toEqual([]);
+
+    // The served name still reaches repo.
+    const served = await priv.handleToolCall("repo_git_status", {});
+    expect(served.content[0].text).toBe("repo ran git_status");
   });
 
   it("tools/call on the bare alias finds the outputSchema advertised for the wire name", async () => {

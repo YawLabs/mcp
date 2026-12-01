@@ -1,6 +1,6 @@
 import { scrubForWarning } from "./health-score.js";
 import { log } from "./logger.js";
-import { LITE_META_TOOL_NAMES, META_TOOLS } from "./meta-tools.js";
+import { LITE_META_TOOL_NAMES, META_TOOL_NAMES, META_TOOLS } from "./meta-tools.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "./types.js";
 import { resolveTimeoutEnv } from "./upstream.js";
 
@@ -376,22 +376,41 @@ export type ToolInputResolution =
  *  resolves only when that server's wire name is a route of that server; two
  *  or more owners are ambiguous and resolve to nothing, so a name that means
  *  two tools never silently picks one. Callers run every deny check on the
- *  RESOLVED wire name, so an alias cannot step around blockedTools. */
+ *  RESOLVED wire name, so an alias cannot step around blockedTools.
+ *
+ *  Two more cases are left unresolved, so they take exactly the path they
+ *  took before aliases existed:
+ *
+ *  - The wire name is one of yaw-mcp's own meta-tool names (namespace
+ *    `mcp_connect` + tool `health`). The meta-tool shadows that route on every
+ *    entry point, so nothing could reach the upstream tool by its wire name;
+ *    an alias must not open a back door to it.
+ *  - The name starts with `<N>_` for an installed namespace N (`installed`:
+ *    configured, profile-allowed) that does not own it. `git_status` is the
+ *    served name of git's `status`, even while git's tools are not known yet;
+ *    resolving it to another server that happens to have an upstream tool
+ *    literally named git_status would call the wrong server, and would skip
+ *    the deferred-route / pre-warm handling the name was meant for. */
 export function resolveToolInput(
   name: string,
   routes: Map<string, ToolRoute>,
   inventory: Iterable<[namespace: string, upstreamNames: readonly string[]]>,
+  installed: Iterable<string> = [],
 ): ToolInputResolution {
   if (routes.has(name)) return { kind: "route", wire: name };
   const owners: string[] = [];
   for (const [namespace, upstreamNames] of inventory) {
     if (upstreamNames.includes(name) && !owners.includes(namespace)) owners.push(namespace);
   }
-  if (owners.length > 1) return { kind: "ambiguous", candidates: owners.map((ns) => `${ns}_${name}`).sort() };
-  if (owners.length === 1) {
-    const wire = `${owners[0]}_${name}`;
-    if (routes.get(wire)?.namespace === owners[0]) return { kind: "route", wire };
+  if (owners.length === 0) return { kind: "unknown" };
+  for (const namespace of installed) {
+    if (!owners.includes(namespace) && name.startsWith(`${namespace}_`)) return { kind: "unknown" };
   }
+  if (owners.length > 1) return { kind: "ambiguous", candidates: owners.map((ns) => `${ns}_${name}`).sort() };
+  const wire = `${owners[0]}_${name}`;
+  // Cast: META_TOOL_NAMES is typed over the literal meta-tool names.
+  if ((META_TOOL_NAMES as Set<string>).has(wire)) return { kind: "unknown" };
+  if (routes.get(wire)?.namespace === owners[0]) return { kind: "route", wire };
   return { kind: "unknown" };
 }
 
