@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CLAUDE_CODE_ALLOW_PATTERN } from "../claude-code-settings.js";
 import { classifyClientConfig, unloadableConfigProblem } from "../client-config.js";
 import { readStrictJson } from "../client-config-json.js";
 import { runDoctor } from "../doctor-cmd.js";
@@ -35,7 +36,6 @@ import {
 import {
   blockedContainerFix,
   buildLaunchEntry,
-  CLAUDE_CODE_ALLOW_PATTERN,
   CURRENT_OS,
   ENTRY_NAME,
   INSTALL_TARGETS,
