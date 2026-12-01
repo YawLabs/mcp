@@ -96,14 +96,37 @@ describe("withTransientUpstream", () => {
     expect(disconnectFromUpstream).not.toHaveBeenCalled();
   });
 
-  it("does not register the connection anywhere or hand it back", async () => {
+  it("a connection the body returns is already closed by the time the caller has it", async () => {
     // The helper is deliberately stateless: a transient upstream must not end
-    // up in a caller's connections map. Returning the connection would be the
-    // one way to leak it, and it is closed by then anyway.
+    // up in a caller's connections map. A body that returns its connection is
+    // the one way to carry it out, and the teardown has run by then.
     const conn = fakeConnection();
     vi.mocked(connectToUpstream).mockResolvedValue(conn);
     const returned = await withTransientUpstream(CONFIG, async (c) => c);
+    expect(returned).toBe(conn);
     expect(returned.status).toBe("disconnected");
+  });
+
+  it("a teardown failure does not replace the body's value", async () => {
+    // transient-upstream.ts catches the disconnect's rejection: an exception
+    // out of a `finally` would REPLACE the caller's result, reporting a
+    // teardown problem whatever actually happened.
+    vi.mocked(connectToUpstream).mockResolvedValue(fakeConnection());
+    vi.mocked(disconnectFromUpstream).mockRejectedValueOnce(new Error("close failed"));
+    await expect(withTransientUpstream(CONFIG, async () => "answer")).resolves.toBe("answer");
+    expect(disconnectFromUpstream).toHaveBeenCalledTimes(1);
+  });
+
+  it("a teardown failure does not replace the body's own error", async () => {
+    vi.mocked(connectToUpstream).mockResolvedValue(fakeConnection());
+    vi.mocked(disconnectFromUpstream).mockRejectedValueOnce(new Error("close failed"));
+    const boom = new Error("body exploded");
+    await expect(
+      withTransientUpstream(CONFIG, async () => {
+        throw boom;
+      }),
+    ).rejects.toBe(boom);
+    expect(disconnectFromUpstream).toHaveBeenCalledTimes(1);
   });
 
   it("passes the bridge through and registers no lifecycle callbacks", async () => {
