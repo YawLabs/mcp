@@ -1456,6 +1456,11 @@ if [ "${SKIP_OAM_FLOOR_VERIFY:-}" = "1" ]; then
   warn "SKIP_OAM_FLOOR_VERIFY=1 -- skipping 'oam floor' (MIN_OAM_VERSION in src/oam-spawn.ts ships re-verified by nobody; the last resort for a machine without a working oam)"
 else
   run_npm_check "oam floor" verify:oam-floor '^\[verify:oam-floor\] FAIL' '^\[verify:oam-floor\] OK'
+  # oam is now proven present and at the floor, so the test suite's oam rows
+  # (secret-entry-modern-process.test.ts) must run: under this they fail
+  # rather than skip when their own probe finds no oam. A SKIP_OAM_FLOOR_VERIFY
+  # run leaves it unset, so a machine without oam still skips them.
+  export YAW_MCP_TEST_REQUIRE_OAM=1
 fi
 # <<< oam floor gate
 # Tests go through the same wrapper as lint/typecheck: `npm test` is an
