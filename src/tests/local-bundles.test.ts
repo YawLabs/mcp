@@ -40,10 +40,12 @@ import { grantTrust, trustStorePath } from "../trust.js";
 // The unreadable-project-file shapes this module discriminates (EACCES,
 // ENOTDIR, ELOOP) are all attacker-controlled ERRNOS, and the code's job is to
 // tell them apart from ENOENT/EISDIR -- not to produce them. Staging them on
-// disk needs POSIX (Windows reports the `.yaw-mcp`-is-a-file shape as ENOENT,
-// has no chmod 000, and needs a privileged account for symlinks), so the errno
-// is injected at the readFile boundary instead and the discrimination is
-// asserted everywhere. Reads of every other path pass straight through.
+// disk needs POSIX (Windows has no chmod 000 and needs a privileged account for
+// symlinks), and ENOTDIR has no on-disk shape left at all: findProjectConfigDir
+// skips a `.yaw-mcp` that is not a directory, so only a race (the dir swapped
+// for a file between the walk and the read) still raises it. So the errno is
+// injected at the readFile boundary instead and the discrimination is asserted
+// everywhere. Reads of every other path pass straight through.
 const { readFileErrors, afterFirstRead } = vi.hoisted(() => ({
   readFileErrors: new Map<string, string>(),
   afterFirstRead: new Map<string, () => void>(),
@@ -1003,33 +1005,36 @@ describe("readBundlesAt error discrimination (fix 1)", () => {
 // An UNREADABLE project bundles.json used to be honoured unconditionally.
 // Honoured commits the loader to the project location, and an unreadable file
 // parses to nothing -- so a repo that made its own bundles.json unreadable
-// wiped out every server the user had, without ever being approved. Both
-// shapes below survive `git clone` byte-for-byte on Linux/macOS, so this was
-// reachable by anyone who opened an MCP client in a hostile checkout.
+// wiped out every server the user had, without ever being approved. The
+// shapes behind these errnos (a symlink loop, a bundles.json that is a
+// directory) survive `git clone` on Linux/macOS, so this was reachable by
+// anyone who opened an MCP client in a hostile checkout.
 describe("an UNAPPROVED unreadable project file cannot blank out user-global", () => {
   const GLOBAL = { version: 1, servers: [{ namespace: "global", name: "Global", command: "npx" }] };
 
-  /** Commit `.yaw-mcp` as a regular FILE. findProjectConfigDir's access()
-   *  check passes (it does not stat for a directory), and the read of
-   *  `<file>/bundles.json` fails ENOTDIR on POSIX. Windows maps the same
-   *  shape to ENOENT, which the reader already treats as absent -- the
-   *  user-global assertion holds either way, which is the point. */
-  function commitYawMcpAsFile(dir: string): void {
-    writeFileSync(join(dir, CONFIG_DIRNAME), "not a directory");
-  }
-
-  it("ENOTDIR (.yaw-mcp committed as a regular file) still loads the user's servers", async () => {
+  // Committing `.yaw-mcp` as a regular FILE used to reach the unreadable
+  // branch below (the read of `<file>/bundles.json` failed ENOTDIR). It no
+  // longer gets that far: findProjectConfigDir stats the candidate and skips a
+  // non-directory, so there is no project file at all -- not even an ignored
+  // one to warn about. This pins that end-to-end; the unreadable branch itself
+  // is staged with injected errnos in the cases after it.
+  it("a `.yaw-mcp` committed as a regular file is skipped by the walk, so the user's servers load", async () => {
     writeBundles(synthHome, GLOBAL);
-    commitYawMcpAsFile(synthCwd);
+    writeFileSync(join(synthCwd, CONFIG_DIRNAME), "not a directory");
     const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd, env: {} });
     expect(r.config?.servers.map((s) => s.namespace)).toEqual(["global"]);
     expect(r.path).toBe(localBundlesPath(join(synthHome, CONFIG_DIRNAME)));
+    expect(r.warnings).toEqual([]);
+    // The skip itself, on every platform: had the walk returned the file as a
+    // project dir, `<file>/bundles.json` would lead consultedPaths (it reads
+    // ENOENT, not ENOTDIR, on Windows, so the two checks above cannot see it).
+    expect(r.consultedPaths).toEqual([localBundlesPath(join(synthHome, CONFIG_DIRNAME))]);
   });
 
-  // ENOTDIR is what `.yaw-mcp` committed as a regular FILE yields on POSIX
-  // (Windows collapses that shape to ENOENT, which is a different branch), so
-  // the errno is injected on an otherwise ordinary project file. What is under
-  // test is the message the loader builds for a read it could not complete.
+  // ENOTDIR stands in for any errno that is not ENOENT/EISDIR (it has no
+  // on-disk shape left -- see the case above), injected on an otherwise
+  // ordinary project file. What is under test is the message the loader builds
+  // for a read it could not complete.
   it("ENOTDIR warns that the project file was ignored", async () => {
     writeBundles(synthHome, GLOBAL);
     writeBundles(synthCwd, { version: 1, servers: [{ namespace: "project", name: "Project", command: "npx" }] });
@@ -1064,9 +1069,13 @@ describe("an UNAPPROVED unreadable project file cannot blank out user-global", (
   });
 
   it("with no user-global file at all, an unreadable project file yields no servers and no crash", async () => {
-    commitYawMcpAsFile(synthCwd);
+    // A real project file whose read fails, and no ~/.yaw-mcp/bundles.json --
+    // the warning is what separates this from the neither-file-exists case.
+    writeBundles(synthCwd, { version: 1, servers: [{ namespace: "project", name: "Project", command: "npx" }] });
+    failReadsOf(projectBundlesPath(synthCwd), "ENOTDIR");
     const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd, env: {} });
     expect(r.config).toBeNull();
+    expect(r.warnings.some((w) => w.includes("could not be read") && w.includes("IGNORED"))).toBe(true);
   });
 
   // The gate must not have been traded for a path-only bypass: approval is
@@ -1086,8 +1095,8 @@ describe("an UNAPPROVED unreadable project file cannot blank out user-global", (
   });
 
   // Platform-independent coverage of the decision itself. The filesystem
-  // shapes above cannot all be produced everywhere (Windows maps the ENOTDIR
-  // shape to ENOENT and needs a privileged account for symlinks), so the
+  // shapes behind the errnos above cannot all be produced everywhere (Windows
+  // has no chmod 000 and needs a privileged account for symlinks), so the
   // predicate is exercised directly over synthesized probes.
   describe("projectFileIsHonoured", () => {
     const base = {
@@ -1151,10 +1160,10 @@ describe("an UNAPPROVED unreadable project file cannot blank out user-global", (
     // larger grant than the path record, so it keeps the pre-gate behaviour:
     // the loader COMMITS to the unreadable project file (config null, path =
     // the project file, a read warning) instead of substituting user-global.
-    // Staged with the injected ENOTDIR, not commitYawMcpAsFile: Windows
-    // reports that on-disk shape as ENOENT, so on the one machine that runs
-    // this suite the case used to assert the fallthrough branch and the
-    // behaviour in its name was never exercised anywhere.
+    // Staged with an injected errno, not an on-disk shape: a `.yaw-mcp`
+    // committed as a regular file is skipped by the walk (and read as ENOENT
+    // on Windows before that), so it would assert the no-project-file branch
+    // and the behaviour in this case's name would go unexercised.
     writeBundles(synthHome, GLOBAL);
     writeBundles(synthCwd, { version: 1, servers: [{ namespace: "project", name: "Project", command: "npx" }] });
     failReadsOf(projectBundlesPath(synthCwd), "ENOTDIR");

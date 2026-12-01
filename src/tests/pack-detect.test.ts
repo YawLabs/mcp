@@ -299,6 +299,18 @@ describe("PackDetector", () => {
     expect(sets).toContain("gh|linear|slack");
   });
 
+  it("a 4-namespace rotation surfaces its first 3-subset at the 15th call (pins the segmentBursts comment)", () => {
+    // [a,b,c] [d,a,b] [c,d,a] [b,c,d] [a,b,c]: the overflow cut walks the
+    // rotation, so {a,b,c} recurs only once per full pass over it.
+    const d = new PackDetector();
+    const rotation = ["a", "b", "c", "d"];
+    const t0 = 1_000_000;
+    for (let i = 0; i < 14; i++) d.recordCall(rotation[i % 4], "t", t0 + i * 1_000);
+    expect(d.detectChains()).toEqual([]);
+    d.recordCall(rotation[14 % 4], "t", t0 + 14 * 1_000);
+    expect(d.detectChains().map((p) => p.namespaces.slice().sort())).toEqual([["a", "b", "c"]]);
+  });
+
   it("an out-of-order snapshot is sorted on load instead of welding into one burst", () => {
     // segmentBursts' boundaries are one-sided comparisons, so a snapshot whose
     // entries arrive newest-first has every backwards step read as "no gap":
@@ -361,17 +373,5 @@ describe("PackDetector -- recordCall validates `at` like loadSnapshot does", () 
     d.recordCall("gh", "d", undefined as unknown as number);
     d.recordCall("gh", "e", 1_000);
     expect(d.getHistory()).toEqual([{ namespace: "gh", toolName: "e", at: 1_000 }]);
-  });
-
-  it("a 4-namespace rotation surfaces its first 3-subset at the 15th call (pins the segmentBursts comment)", () => {
-    // [a,b,c] [d,a,b] [c,d,a] [b,c,d] [a,b,c]: the overflow cut walks the
-    // rotation, so {a,b,c} recurs only once per full pass over it.
-    const d = new PackDetector();
-    const rotation = ["a", "b", "c", "d"];
-    const t0 = 1_000_000;
-    for (let i = 0; i < 14; i++) d.recordCall(rotation[i % 4], "t", t0 + i * 1_000);
-    expect(d.detectChains()).toEqual([]);
-    d.recordCall(rotation[14 % 4], "t", t0 + 14 * 1_000);
-    expect(d.detectChains().map((p) => p.namespaces.slice().sort())).toEqual([["a", "b", "c"]]);
   });
 });
