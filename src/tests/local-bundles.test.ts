@@ -37,11 +37,11 @@ import { ALLOW_UNOWNED_ENV, CONFIG_DIRNAME } from "../paths.js";
 // SATISFIED, so the project-precedence cases keep testing precedence.
 import { grantTrust, trustStorePath } from "../trust.js";
 
-// The unreadable-project-file shapes this module discriminates (EACCES,
-// ENOTDIR, ELOOP) are all attacker-controlled ERRNOS, and the code's job is to
-// tell them apart from ENOENT/EISDIR -- not to produce them. Staging them on
-// disk needs POSIX (Windows has no chmod 000 and needs a privileged account for
-// symlinks), and ENOTDIR has no on-disk shape left at all: findProjectConfigDir
+// The unreadable-project-file shapes this module discriminates (ELOOP, EISDIR,
+// EACCES) are all attacker-controlled ERRNOS, and the code's job is to tell
+// them apart from ENOENT -- not to produce them (EISDIR counts as unreadable
+// too, with its own message). Staging EACCES and ELOOP on disk needs POSIX
+// (Windows has no chmod 000 and needs a privileged account for symlinks), and ENOTDIR has no on-disk shape left at all: findProjectConfigDir
 // skips a `.yaw-mcp` that is not a directory, so only a race (the dir swapped
 // for a file between the walk and the read) still raises it. So the errno is
 // injected at the readFile boundary instead and the discrimination is asserted
