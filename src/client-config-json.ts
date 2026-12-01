@@ -63,12 +63,6 @@ import {
 import { debom, duplicateJsoncKeyOnPath, editJsoncEntry, parseJsonc, removeJsoncEntry } from "./jsonc.js";
 import { DISPLAY_CONTROL_SOURCE } from "./tty-reader.js";
 
-/** U+FEFF, built from its code point rather than written as an escape: a
- *  typed escape sequence in a source file is one backslash level away from
- *  becoming a real control byte, which is a class of bug this repo has
- *  shipped before and which no linter, type-check or test sees. */
-const BOM = String.fromCharCode(0xfeff);
-
 function stripBom(raw: string): { text: string; had: boolean } {
   const text = debom(raw);
   return { text, had: text.length !== raw.length };
@@ -512,7 +506,3 @@ export const JSON_ADAPTER: ConfigAdapter = {
   describeLocation: describeJsonLocation,
   canon: canonJson,
 };
-
-/** Exported so a test can assert the BOM constant is one real U+FEFF rather
- *  than the three bytes a mangled escape would leave behind. */
-export const UTF8_BOM = BOM;
