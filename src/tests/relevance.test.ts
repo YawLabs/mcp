@@ -812,6 +812,8 @@ describe("normalizeTerm (light suffix fold)", () => {
       expect(normalizeTerm(`${base.slice(0, -1)}ed`), base).toBe(normalizeTerm(base));
     }
     expect(normalizeTerm("sizing")).toBe(normalizeTerm("size"));
+    // a non-CVC z stem still takes its e back
+    expect(normalizeTerm("oozes")).toBe(normalizeTerm("ooze"));
     // a 3-letter x stem takes no e back
     expect(normalizeTerm("fixes")).toBe(normalizeTerm("fix"));
     expect(normalizeTerm("boxes")).toBe("box");

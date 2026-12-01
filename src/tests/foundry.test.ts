@@ -166,6 +166,12 @@ describe("redactIntent", () => {
     expect(redactIntent("use sk-abcd1234efgh now").redactedCount).toBe(1);
     expect(redactIntent("use sk-abcdefghijk now").redactedCount).toBe(0);
     expect(redactIntent("use sk-abcdefghijklmnop now").redactedCount).toBe(1);
+    // The floors apply to one unbroken run, not the separated tail as a whole:
+    // a multi-word identifier stays, a key behind a second prefix segment goes.
+    for (const ident of ["tok_count_per_request", "pk_order_items_2024"]) {
+      expect(redactIntent(`use ${ident} here`).redactedCount, ident).toBe(0);
+    }
+    expect(redactIntent("use sk-proj-abcd1234efgh5678 now").redactedCount).toBe(1);
   });
 
   it("does not scrub an ordinary hyphenated word that merely contains a prefix", () => {

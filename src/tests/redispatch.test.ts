@@ -77,6 +77,28 @@ describe("RedispatchTracker", () => {
     });
   });
 
+  it("does not count a namespace's action verb as naming the server", () => {
+    // "search" and "fetch" are what the intent wants done, not a server's
+    // name, so a re-dispatch of the same task is still a miss for both.
+    const t = new RedispatchTracker();
+    t.push("brave-search", tokenize("search for login bug docs"), 1000);
+    t.markReply("brave-search", true);
+    expect(t.detectMiss("confluence", tokenize("search confluence for login bug docs"), 2000, noExclude)).toEqual({
+      loser: "brave-search",
+    });
+    const u = new RedispatchTracker();
+    u.push("fetch", tokenize("fetch the login bug report page"), 1000);
+    u.markReply("fetch", true);
+    expect(u.detectMiss("github", tokenize("fetch the login bug report from github"), 2000, noExclude)).toEqual({
+      loser: "fetch",
+    });
+    // The non-generic half of a namespace still names it.
+    const v = new RedispatchTracker();
+    v.push("brave-search", tokenize("brave search for login bug docs"), 1000);
+    v.markReply("brave-search", true);
+    expect(v.detectMiss("confluence", tokenize("search confluence for login bug docs"), 2000, noExclude)).toBeNull();
+  });
+
   it("markReply grades the record for ITS namespace, not the newest dispatch", () => {
     // Pins markReply's namespace filter. Two dispatches are live and the reply
     // belongs to the OLDER one. With the filter deleted, markReply walks to the

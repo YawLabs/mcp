@@ -91,11 +91,13 @@ function splitTokens(text: string | undefined, minLen: number): string[] {
     .filter((w) => w.length >= minLen);
 }
 
-/** Prose tokenizer (3-char floor). Exactly one production consumer outside
- *  this file: the re-dispatch miss detector in server.ts, which compares intent
- *  text with it, so widening THIS would change its recall too. (foundry.ts used
- *  to be the second, which is what this comment claimed; the harvest moved to
- *  tokenizeQuery so it tokenizes at the floor the live ranker actually uses.) */
+/** Prose tokenizer (3-char floor). Its production consumers outside this file
+ *  are both the re-dispatch miss detector: server.ts tokenizes the intent text
+ *  it compares, and redispatch.ts tokenizes a namespace to tell whether the
+ *  intent named its own server. Widening THIS changes the detector's recall
+ *  and what counts as "named". (foundry.ts used to be a consumer too; the
+ *  harvest moved to tokenizeQuery so it tokenizes at the floor the live
+ *  ranker actually uses.) */
 export function tokenize(text: string | undefined): string[] {
   return splitTokens(text, MIN_TOKEN_LEN);
 }
@@ -321,9 +323,13 @@ export function normalizeTerm(token: string): string {
   else if (s.endsWith("sses")) s = s.slice(0, -2);
   // restoreE gives a 3-letter CVC stem back the e its singular keeps, so
   // "sizes" -> "siz" -> "size" meets "size", which is too short for the
-  // final-e strip below. No e after x: "fixes" -> "fix".
-  else if (/(?:x|z|ch|sh)es$/.test(s)) s = restoreE(s.slice(0, -2));
-  else if (s.endsWith("s") && !/(?:ss|us|is)$/.test(s)) s = s.slice(0, -1);
+  // final-e strip below. No e after x: "fixes" -> "fix". Any 3-letter z stem
+  // takes the e, CVC or not: no English singular ends in a bare vowel-vowel-z,
+  // so "oozes" -> "ooz" is "ooze".
+  else if (/(?:x|z|ch|sh)es$/.test(s)) {
+    const stem = s.slice(0, -2);
+    s = stem.length === 3 && stem.endsWith("z") ? `${stem}e` : restoreE(stem);
+  } else if (s.endsWith("s") && !/(?:ss|us|is)$/.test(s)) s = s.slice(0, -1);
 
   if (s.endsWith("ied") && s.length > 4) s = `${s.slice(0, -3)}y`;
   else if (s.endsWith("ing") && s.length >= 6 && VOWEL.test(s.slice(0, -3))) s = restoreE(s.slice(0, -3));
@@ -688,7 +694,7 @@ function docFor(docKey: string, server: RankableServer): IndexedDoc {
 /** Generic action verbs that lead most tool names. A phrase starting or
  *  containing one is an operation, not a noun people abbreviate: `get_user`
  *  is not "gu". */
-const ACTION_VERBS = new Set([
+export const ACTION_VERBS = new Set([
   "get",
   "set",
   "list",
@@ -729,7 +735,17 @@ const ACTION_VERBS = new Set([
  *  so a phrase containing one is packaging, not a noun people abbreviate:
  *  "MCP Server" twice in an install must not make "ms" an alias that routes
  *  "50 ms" to whichever servers carry the filler. */
-const GENERIC_PRODUCT_WORDS = new Set(["mcp", "server", "tool", "api", "client", "plugin", "service", "sdk", "app"]);
+export const GENERIC_PRODUCT_WORDS = new Set([
+  "mcp",
+  "server",
+  "tool",
+  "api",
+  "client",
+  "plugin",
+  "service",
+  "sdk",
+  "app",
+]);
 
 const MIN_NUMERONYM_WORD = 8;
 

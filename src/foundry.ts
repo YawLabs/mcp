@@ -280,14 +280,19 @@ const RAW_SECRET_PREFIX_PATTERN: RegExp | null =
 /** True when a nominated prefix match carries key material, not just a
  *  prefix-shaped identifier. The pattern needs only one character after the
  *  prefix, so on its own it scrubbed "sk-learn", "pk_id", "tok_count" and
- *  "SK-II" whole. Real keys carry a long tail; the floors are the ones
- *  looksSensitive applies to a bare token: 16+ characters, or 12+ that mix
- *  letters and digits. */
+ *  "SK-II" whole. Real keys carry a long unbroken run after the prefix
+ *  (ghp_<36>, sk-proj-<long>), so the test is on the tail's longest
+ *  [A-Za-z0-9] run, which is the single run looksSensitive sees as a token:
+ *  16+ characters, or 12+ that mix letters and digits. Measuring the whole
+ *  tail instead counted separators, and scrubbed multi-word identifiers like
+ *  "tok_count_per_request" and "pk_order_items_2024". */
 function hasSecretTail(match: string): boolean {
   const lower = match.toLowerCase();
   const prefix = RAW_SECRET_PREFIXES.find((p) => lower.startsWith(p)) ?? "";
-  const tail = match.slice(prefix.length);
-  return tail.length >= 16 || (tail.length >= 12 && /[A-Za-z]/.test(tail) && /[0-9]/.test(tail));
+  return match
+    .slice(prefix.length)
+    .split(/[^A-Za-z0-9]+/)
+    .some((run) => run.length >= 16 || (run.length >= 12 && /[A-Za-z]/.test(run) && /[0-9]/.test(run)));
 }
 
 // Scrubbed off the raw string in order. The secret-prefix pattern runs FIRST so

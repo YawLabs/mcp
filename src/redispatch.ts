@@ -12,7 +12,7 @@
 // so a test controls the clock. Nothing here is persisted or restorable: the
 // ring lives and dies with the process.
 
-import { QUERY_FUNCTION_WORDS, tokenize } from "./relevance.js";
+import { ACTION_VERBS, GENERIC_PRODUCT_WORDS, QUERY_FUNCTION_WORDS, tokenize } from "./relevance.js";
 
 export interface RedispatchMiss {
   loser: string;
@@ -82,8 +82,12 @@ function contentTokens(intentTokens: readonly string[]): Set<string> {
 // (0.67), but that is a second task on a second tracker, not a correction,
 // and github used to take a persisted recordMiss for doing what it was asked.
 // A namespace token under tokenize's 3-character floor ("gh") cannot match.
+// Nor can one that is an action verb or a generic product word: "brave-search"
+// and "fetch" carry the verbs an intent uses to say what it wants done, so
+// "search for login bug docs" -> brave-search names no server, and a
+// re-dispatch to confluence for the same task is still brave-search's miss.
 function namesOwnServer(namespace: string, tokens: Set<string>): boolean {
-  return tokenize(namespace).some((t) => tokens.has(t));
+  return tokenize(namespace).some((t) => !ACTION_VERBS.has(t) && !GENERIC_PRODUCT_WORDS.has(t) && tokens.has(t));
 }
 
 function jaccard(a: Set<string>, b: Set<string>): { score: number; shared: number } {

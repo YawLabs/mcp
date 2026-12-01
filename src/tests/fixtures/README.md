@@ -73,7 +73,8 @@ This gate exists only to add the thing that file cannot have: real traffic.
    `src/foundry-cmd.ts`): `0` corpus written; `1` any runtime failure -- no
    harvest file, no parseable traces, or no usable entries after folding
    (every trace's `chosen` is unknown to the local server catalog, or all
-   tokens were empty); `2` bad argv, the CLI-wide usage-error code.
+   tokens were empty), or the default `--out` from a cwd that is not the
+   yaw-mcp repo root; `2` bad argv, the CLI-wide usage-error code.
 
 4. **Review before committing.** Skim the token bags in the written JSON. They
    are what ships to the repo forever. Anything you would not put in a commit
