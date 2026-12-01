@@ -18,7 +18,7 @@
 //     back on.
 
 import { isAbsolute, join } from "node:path";
-import { defineTarget, type PathBase, type ResolvedPath } from "./install-target-model.js";
+import { defineTarget, displayJoin, type PathBase, type ResolvedPath } from "./install-target-model.js";
 
 /** Zed's config root on this OS.
  *
@@ -37,7 +37,7 @@ import { defineTarget, type PathBase, type ResolvedPath } from "./install-target
  *  `$FLATPAK_XDG_CONFIG_HOME/zed` instead, and `zed --user-data-dir <dir>`. */
 function zedConfigDir(base: PathBase): { dir: string; display: string } {
   if (base.os === "windows") {
-    return { dir: join(base.appData, "Zed"), display: "%APPDATA%\\Zed" };
+    return { dir: join(base.appData, "Zed"), display: displayJoin(base.os, ["%APPDATA%", "Zed"]) };
   }
   const xdg = base.env.xdgConfigHome?.trim();
   if (base.os === "linux" && xdg && isAbsolute(xdg)) {
@@ -47,11 +47,10 @@ function zedConfigDir(base: PathBase): { dir: string; display: string } {
 }
 
 function resolveZedPath(base: PathBase): ResolvedPath {
-  const sep = base.os === "windows" ? "\\" : "/";
   if (base.scope === "project") {
     return {
       absolute: join(base.projectDir, ".zed", "settings.json"),
-      display: ["<project folder>", ".zed", "settings.json"].join(sep),
+      display: displayJoin(base.os, ["<project folder>", ".zed", "settings.json"]),
       containerPath: ["context_servers"],
     };
   }
@@ -60,7 +59,7 @@ function resolveZedPath(base: PathBase): ResolvedPath {
   const cfg = zedConfigDir(base);
   return {
     absolute: join(cfg.dir, "settings.json"),
-    display: [cfg.display, "settings.json"].join(sep),
+    display: displayJoin(base.os, [cfg.display, "settings.json"]),
     containerPath: ["context_servers"],
   };
 }

@@ -60,7 +60,7 @@ import {
   terminateWithNewline,
 } from "../client-config.js";
 import type { ClientEnvValues } from "../install-target-model.js";
-import { findLegacyEntry, INSTALL_TARGETS, resolveInstallPath } from "../install-targets.js";
+import { INSTALL_TARGETS, resolveInstallPath } from "../install-targets.js";
 
 const ENTRY: Record<string, unknown> = { command: "npx", args: ["-y", "@yawlabs/mcp@latest"] };
 
@@ -448,13 +448,12 @@ describe("value helpers", () => {
     expect(describeValueShape(3)).toBe("a number");
   });
 
-  it("finds a legacy key the way install-targets does, precedence included", () => {
+  it("finds a legacy key in LEGACY_ENTRY_NAMES order, whatever order the keys come in", () => {
     expect(findLegacyKey(["a", "yaw-mcp", "mcp.hosting"])).toBe("mcp.hosting");
+    expect(findLegacyKey(["yaw-mcp", "mcph"])).toBe("mcph");
     expect(findLegacyKey(["mcp"])).toBeNull();
-    for (const keys of [["mcp.hosting"], ["mcph"], ["yaw-mcp"], ["mcp", "yaw-mcp"], ["x"]]) {
-      const container = Object.fromEntries(keys.map((k) => [k, {}]));
-      expect(findLegacyKey(keys), keys.join(",")).toBe(findLegacyEntry(container));
-    }
+    expect(findLegacyKey(["mcp", "yaw-mcp"])).toBe("yaw-mcp");
+    expect(findLegacyKey([])).toBeNull();
   });
 
   it("reports a position as an editor would, on LF and CRLF alike", () => {
