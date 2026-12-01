@@ -83,7 +83,14 @@ describe("runSet -- a bundles.json that will not parse", () => {
     const token = "zq9Xv7Kp2Lm4Rt8Wn3Yb6Hc1Jd5Fg0";
     writeBundles(`{\n  "servers": [\n    { "namespace": "gh", "command": "npx", "env": { "T": ${token} } }\n  ]\n}\n`);
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["isActive=false"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(1);
     const all = cap.text() + cap.errText();
     expect(all).toContain("invalid JSON at line 3, column 58");
@@ -97,7 +104,14 @@ describe("runSet -- comment preservation", () => {
     // that one round-trips through JSON.stringify and would drop the comment.
     writeBundles(SAMPLE);
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["isActive=false"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(0);
 
     const text = readFileSync(bundlesPath(), "utf8");
@@ -160,6 +174,8 @@ describe("runSet -- scalar fields", () => {
     writeBundles(SAMPLE);
     const cap = capture();
     await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["runtime=oam", "connectTimeoutMs=60000", "description=GitHub API"],
       home: synthHome,
@@ -172,7 +188,14 @@ describe("runSet -- scalar fields", () => {
     expect(cap.text()).toContain('runtime: unset -> "oam"');
 
     const cap2 = capture();
-    await runSet({ target: "gh", assignments: ["runtime=", "connectTimeoutMs="], home: synthHome, ...cap2 });
+    await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["runtime=", "connectTimeoutMs="],
+      home: synthHome,
+      ...cap2,
+    });
     entry = read().servers[0];
     expect(entry.runtime).toBeUndefined();
     expect(entry.connectTimeoutMs).toBeUndefined();
@@ -183,7 +206,14 @@ describe("runSet -- scalar fields", () => {
     // `description=true` stores the WORD. Guessing the type from the text
     // would make description and isActive disagree about the same characters.
     writeBundles(SAMPLE);
-    await runSet({ target: "gh", assignments: ["description=true"], home: synthHome, ...capture() });
+    await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["description=true"],
+      home: synthHome,
+      ...capture(),
+    });
     expect(read().servers[0].description).toBe("true");
   });
 
@@ -199,7 +229,14 @@ describe("runSet -- scalar fields", () => {
       ["connectTimeoutMs=3000000000", "must be in 1.."],
     ] as const) {
       const cap = capture();
-      const r = await runSet({ target: "gh", assignments: [assignment], home: synthHome, ...cap });
+      const r = await runSet({
+        cwd: synthHome,
+        env: {},
+        target: "gh",
+        assignments: [assignment],
+        home: synthHome,
+        ...cap,
+      });
       expect(r.exitCode, assignment).toBe(2);
       expect(cap.errText(), assignment).toContain(expected);
     }
@@ -211,7 +248,14 @@ describe("runSet -- scalar fields", () => {
     writeBundles(SAMPLE);
     for (const key of ["command", "args", "url", "namespace", "transport", "type"]) {
       const cap = capture();
-      const r = await runSet({ target: "gh", assignments: [`${key}=x`], home: synthHome, ...cap });
+      const r = await runSet({
+        cwd: synthHome,
+        env: {},
+        target: "gh",
+        assignments: [`${key}=x`],
+        home: synthHome,
+        ...cap,
+      });
       expect(r.exitCode, key).toBe(2);
       expect(cap.errText(), key).toContain("is not settable");
     }
@@ -224,12 +268,12 @@ describe("runSet -- scalar fields", () => {
     // wholesale, dropping the comments around it.
     writeBundles(SAMPLE);
     const cap = capture();
-    await runSet({ target: "gh", assignments: ["pinned=true"], home: synthHome, ...cap });
+    await runSet({ cwd: synthHome, env: {}, target: "gh", assignments: ["pinned=true"], home: synthHome, ...cap });
     expect(read().servers[0].pinned).toBe(true);
     expect(cap.text()).toContain("pinned: false -> true");
 
     const cap2 = capture();
-    await runSet({ target: "gh", assignments: ["pinned=false"], home: synthHome, ...cap2 });
+    await runSet({ cwd: synthHome, env: {}, target: "gh", assignments: ["pinned=false"], home: synthHome, ...cap2 });
     expect(read().servers[0].pinned).toBe(false);
     expect(cap2.text()).toContain("pinned: true -> false");
   });
@@ -242,7 +286,14 @@ describe("runSet -- scalar fields", () => {
     writeBundles(SAMPLE);
     const before = readFileSync(bundlesPath(), "utf8");
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["pinned=false"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["pinned=false"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(0);
     expect(r.written).toEqual([]);
     expect(cap.text()).toContain("pinned: already false");
@@ -253,7 +304,14 @@ describe("runSet -- scalar fields", () => {
     writeBundles(SAMPLE);
     const before = readFileSync(bundlesPath(), "utf8");
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["isActive=true"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["isActive=true"],
+      home: synthHome,
+      ...cap,
+    });
     // Absent reads as true, so this is a no-op rather than a write.
     expect(r.exitCode).toBe(0);
     expect(r.written).toEqual([]);
@@ -268,7 +326,15 @@ describe("runSet -- env", () => {
     const cap = capture();
     // --force because this OVERWRITES a stored value, which is confirmed now;
     // the subject here is the splice (one key changes, its siblings do not).
-    await runSet({ target: "gh", assignments: ["env.GITHUB_TOKEN=new"], home: synthHome, force: true, ...cap });
+    await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["env.GITHUB_TOKEN=new"],
+      home: synthHome,
+      force: true,
+      ...cap,
+    });
     expect(read().servers[0].env).toEqual({ GITHUB_TOKEN: "new", OTHER: "o" });
     // The value is never echoed: this output gets pasted into bug reports.
     expect(cap.text()).toContain("env.GITHUB_TOKEN: set (value not shown)");
@@ -286,6 +352,8 @@ describe("runSet -- env", () => {
     // --force: overwriting a stored value is gated, and the subject here is
     // the trim, not the gate.
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=  padded  "],
       home: synthHome,
@@ -309,6 +377,8 @@ describe("runSet -- env", () => {
     writeBundles(SAMPLE);
     const cap = capture();
     const gated = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=   "],
       home: synthHome,
@@ -321,6 +391,8 @@ describe("runSet -- env", () => {
 
     const cap2 = capture();
     const forced = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=   "],
       home: synthHome,
@@ -335,7 +407,15 @@ describe("runSet -- env", () => {
   it("clears one variable with --force, keeping the others", async () => {
     writeBundles(SAMPLE);
     const cap = capture();
-    await runSet({ target: "gh", assignments: ["env.OTHER="], force: true, home: synthHome, ...cap });
+    await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["env.OTHER="],
+      force: true,
+      home: synthHome,
+      ...cap,
+    });
     expect(read().servers[0].env).toEqual({ GITHUB_TOKEN: "t" });
     expect(cap.text()).toContain("env.OTHER: cleared");
   });
@@ -343,6 +423,8 @@ describe("runSet -- env", () => {
   it("removes the whole map rather than leaving an empty husk", async () => {
     writeBundles(SAMPLE);
     await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=", "env.OTHER="],
       force: true,
@@ -357,7 +439,14 @@ describe("runSet -- env", () => {
     // no-opping, so this path has to be guarded rather than attempted.
     writeBundles(SAMPLE);
     const cap = capture();
-    const r = await runSet({ target: "pg", assignments: ["env.NOPE="], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "pg",
+      assignments: ["env.NOPE="],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(0);
     expect(cap.text()).toContain("env.NOPE: already unset");
   });
@@ -369,6 +458,8 @@ describe("runSet -- env", () => {
     const before = readFileSync(bundlesPath(), "utf8");
     const cap = capture();
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN="],
       home: synthHome,
@@ -384,6 +475,8 @@ describe("runSet -- env", () => {
     writeBundles(SAMPLE);
     const cap = capture();
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN="],
       home: synthHome,
@@ -406,6 +499,8 @@ describe("runSet -- env", () => {
       writeBundles(SAMPLE);
       const cap = capture();
       const r = await runSet({
+        cwd: synthHome,
+        env: {},
         target: "gh",
         assignments: ["env.GITHUB_TOKEN="],
         home: synthHome,
@@ -447,6 +542,8 @@ describe("runSet -- the clear prompt over a real readline", () => {
     const stdout = new PassThrough();
     stdout.resume();
     const pending = runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN="],
       home: synthHome,
@@ -479,6 +576,8 @@ describe("runSet -- the clear prompt over a real readline", () => {
     // Ended with nothing written: the interface attaches and sees EOF at once.
     stdin.end();
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN="],
       home: synthHome,
@@ -510,6 +609,8 @@ describe("runSet -- the [y/N] prompt runs outside the bundles lock", () => {
     let lockHeld = true;
     const prompted = new Promise<void>((resolve) => stdout.on("data", () => resolve()));
     const pending = runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments,
       home: synthHome,
@@ -560,6 +661,8 @@ describe("runSet -- the [y/N] prompt runs outside the bundles lock", () => {
     const cap = capture();
     const prompted = new Promise<void>((resolve) => stdout.on("data", () => resolve()));
     const pending = runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN="],
       home: synthHome,
@@ -617,7 +720,14 @@ describe("runSet -- an env this command cannot edit", () => {
       const body = withEnv(envLiteral);
       writeBundles(body);
       const cap = capture();
-      const r = await runSet({ target: "gh", assignments: [assignment], home: synthHome, ...cap });
+      const r = await runSet({
+        cwd: synthHome,
+        env: {},
+        target: "gh",
+        assignments: [assignment],
+        home: synthHome,
+        ...cap,
+      });
       expect(r.exitCode, label).toBe(1);
       expect(r.written, label).toEqual([]);
       expect(cap.errText(), label).toContain(bundlesPath());
@@ -635,7 +745,14 @@ describe("runSet -- an env this command cannot edit", () => {
     // way -- so refusing it would be a bigger change than the bug.
     writeBundles(withEnv("null"));
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["isActive=false"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(0);
     expect(read().servers[0].isActive).toBe(false);
   });
@@ -648,7 +765,7 @@ describe("runSet -- an env this command cannot edit", () => {
     const body = withEnv('{ "A": 5 }');
     writeBundles(body);
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["env.A="], home: synthHome, ...cap });
+    const r = await runSet({ cwd: synthHome, env: {}, target: "gh", assignments: ["env.A="], home: synthHome, ...cap });
     expect(r.exitCode).toBe(1);
     expect(r.written).toEqual([]);
     expect(cap.errText()).toContain(bundlesPath());
@@ -664,13 +781,22 @@ describe("runSet -- an env this command cannot edit", () => {
     // non-undefined and not a string, which is exactly what the refusal above
     // tests for. So the CLI reported a broken field in the user file over a key
     // that was never in it, the same false-report class that refusal exists to
-    // prevent. Nothing else stops this: parseAssignment puts no name rule on an
-    // env key. "is a function" was the tell -- no JSON parse can produce one.
+    // prevent. parseAssignment's name rule (ENV_KEY_RE) does not stop it: it
+    // admits every Object.prototype member name -- these four are all valid
+    // identifiers -- which is why the map must be prototype-less. "is a
+    // function" was the tell -- no JSON parse can produce one.
     const body = withEnv('{ "TOKEN": "x" }');
     writeBundles(body);
     for (const name of ["constructor", "toString", "valueOf", "hasOwnProperty"]) {
       const cap = capture();
-      const r = await runSet({ target: "gh", assignments: [`env.${name}=`], home: synthHome, ...cap });
+      const r = await runSet({
+        cwd: synthHome,
+        env: {},
+        target: "gh",
+        assignments: [`env.${name}=`],
+        home: synthHome,
+        ...cap,
+      });
       expect(r.exitCode, name).toBe(0);
       expect(cap.text(), name).toContain("already unset");
       expect(cap.errText(), name).not.toContain("not a string");
@@ -689,7 +815,14 @@ describe("runSet -- an env this command cannot edit", () => {
     const body = withEnv('{ "A": "secret", "B": 5 }');
     writeBundles(body);
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["env.A=", "env.B="], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["env.A=", "env.B="],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(1);
     expect(r.written).toEqual([]);
     expect(cap.errText()).toContain("env.B");
@@ -708,7 +841,14 @@ describe("runSet -- target resolution", () => {
   ]
 }
 `);
-    const r = await runSet({ target: "brave-search", assignments: ["isActive=false"], home: synthHome, ...capture() });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "brave-search",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...capture(),
+    });
     expect(r.exitCode).toBe(0);
     expect(read().servers[0].isActive).toBe(false);
   });
@@ -716,14 +856,28 @@ describe("runSet -- target resolution", () => {
   it("reports a miss without writing", async () => {
     writeBundles(SAMPLE);
     const cap = capture();
-    const r = await runSet({ target: "nope", assignments: ["isActive=false"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "nope",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(1);
     expect(cap.errText()).toContain('no server named "nope"');
   });
 
   it("reports a missing bundles.json rather than creating one", async () => {
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["isActive=false"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(1);
     expect(cap.errText()).toContain("no servers configured yet");
   });
@@ -731,7 +885,14 @@ describe("runSet -- target resolution", () => {
   it("refuses to guess at a malformed file", async () => {
     writeBundles("{oops");
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["isActive=false"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(1);
     expect(cap.errText()).toContain("could not be parsed");
   });
@@ -747,7 +908,7 @@ describe("runSet -- output", () => {
 }
 `);
     const cap = capture();
-    await runSet({ target: "gh", assignments: ["runtime=oam"], home: synthHome, ...cap });
+    await runSet({ cwd: synthHome, env: {}, target: "gh", assignments: ["runtime=oam"], home: synthHome, ...cap });
     expect(cap.text()).toContain("will NOT load");
     expect(cap.text()).toContain("yaw-mcp enable gh");
   });
@@ -759,7 +920,7 @@ describe("runSet -- output", () => {
 }
 `);
     const cap = capture();
-    await runSet({ target: "gh", assignments: ["isActive=true"], home: synthHome, ...cap });
+    await runSet({ cwd: synthHome, env: {}, target: "gh", assignments: ["isActive=true"], home: synthHome, ...cap });
     expect(cap.text()).not.toContain("will NOT load");
   });
 
@@ -767,6 +928,8 @@ describe("runSet -- output", () => {
     writeBundles(SAMPLE);
     const cap = capture();
     await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["isActive=false", "env.GITHUB_TOKEN=shhh"],
       json: true,
@@ -802,29 +965,47 @@ describe("runEnableDisable", () => {
       [false, "disable"],
     ] as const) {
       const bad = capture();
-      const r1 = await runEnableDisable({ target: "Not A Server!", enabled, home: synthHome, ...bad });
+      const r1 = await runEnableDisable({
+        cwd: synthHome,
+        env: {},
+        target: "Not A Server!",
+        enabled,
+        home: synthHome,
+        ...bad,
+      });
       expect(r1.exitCode, verb).toBe(2);
       expect(bad.errText(), verb).toContain(`yaw-mcp ${verb}:`);
       expect(bad.errText(), verb).not.toContain("yaw-mcp set:");
 
       const missing = capture();
-      await runEnableDisable({ target: "nosuchns", enabled, home: synthHome, ...missing });
+      const r2 = await runEnableDisable({
+        cwd: synthHome,
+        env: {},
+        target: "nosuchns",
+        enabled,
+        home: synthHome,
+        ...missing,
+      });
+      expect(r2.exitCode, verb).toBe(1);
       expect(missing.errText(), verb).toContain(`yaw-mcp ${verb}:`);
       expect(missing.errText(), verb).not.toContain("yaw-mcp set:");
     }
 
-    // The control: `set` itself must still say `set`, so the fix cannot be a
-    // blanket rename that breaks the command the message was right about.
-    const asSet = capture();
-    await runSet({ target: "Not A Server!", assignments: ["isActive=false"], home: synthHome, ...asSet });
-    expect(asSet.errText()).toContain("yaw-mcp set:");
+    // The control: `set` itself must still say `set` on both paths, so the fix
+    // cannot be a blanket rename that breaks the command the message was right
+    // about.
+    for (const target of ["Not A Server!", "nosuchns"]) {
+      const asSet = capture();
+      await runSet({ cwd: synthHome, env: {}, target, assignments: ["isActive=false"], home: synthHome, ...asSet });
+      expect(asSet.errText(), target).toContain("yaw-mcp set:");
+    }
   });
 
   it("is exactly set isActive=<bool>", async () => {
     writeBundles(SAMPLE);
-    await runEnableDisable({ target: "gh", enabled: false, home: synthHome, ...capture() });
+    await runEnableDisable({ cwd: synthHome, env: {}, target: "gh", enabled: false, home: synthHome, ...capture() });
     expect(read().servers[0].isActive).toBe(false);
-    await runEnableDisable({ target: "gh", enabled: true, home: synthHome, ...capture() });
+    await runEnableDisable({ cwd: synthHome, env: {}, target: "gh", enabled: true, home: synthHome, ...capture() });
     expect(read().servers[0].isActive).toBe(true);
   });
 
@@ -836,7 +1017,7 @@ describe("runEnableDisable", () => {
     // one instruction they are most likely to follow.
     writeBundles(SAMPLE);
     const cap = capture();
-    await runEnableDisable({ target: "gh", enabled: false, home: synthHome, ...cap });
+    await runEnableDisable({ cwd: synthHome, env: {}, target: "gh", enabled: false, home: synthHome, ...cap });
     expect(read().servers[0].isActive).toBe(false);
     expect(cap.text()).not.toMatch(/Restart your MCP client/);
     expect(cap.text()).toContain("no client restart");
@@ -847,6 +1028,8 @@ describe("runEnableDisable", () => {
     // `yaw-mcp enable gh runtime=oam` silently do two things.
     writeBundles(SAMPLE);
     await runEnableDisable({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       enabled: false,
       assignments: ["runtime=oam"],
@@ -876,7 +1059,14 @@ describe("runSet -- env on a REMOTE entry", () => {
     // clear a credential because the credential lives in `headers`.
     writeBundles(REMOTE_SAMPLE);
     const cap = capture();
-    const r = await runSet({ target: "remote1", assignments: ["env.FOO=bar"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "remote1",
+      assignments: ["env.FOO=bar"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(1);
     expect(r.written).toEqual([]);
     expect(cap.errText()).toContain("headers");
@@ -887,7 +1077,14 @@ describe("runSet -- env on a REMOTE entry", () => {
   it("refuses a CLEAR too, since the env path cannot reach a header", async () => {
     writeBundles(REMOTE_SAMPLE);
     const cap = capture();
-    const r = await runSet({ target: "remote1", assignments: ["env.Authorization="], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "remote1",
+      assignments: ["env.Authorization="],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(1);
     expect(cap.errText()).toContain("headers");
     expect(readFileSync(bundlesPath(), "utf8")).toBe(REMOTE_SAMPLE);
@@ -897,7 +1094,14 @@ describe("runSet -- env on a REMOTE entry", () => {
     // The refusal is scoped to env. isActive/description/connectTimeoutMs all
     // mean the same thing on a remote entry as on a local one.
     writeBundles(REMOTE_SAMPLE);
-    const r = await runSet({ target: "remote1", assignments: ["isActive=false"], home: synthHome, ...capture() });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "remote1",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...capture(),
+    });
     expect(r.exitCode).toBe(0);
     expect(read().servers[0].isActive).toBe(false);
   });
@@ -911,6 +1115,8 @@ describe("runSet -- overwriting a stored env value", () => {
     writeBundles(SAMPLE);
     const cap = capture();
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=new"],
       home: synthHome,
@@ -926,6 +1132,8 @@ describe("runSet -- overwriting a stored env value", () => {
   it("--force overwrites without asking", async () => {
     writeBundles(SAMPLE);
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=new"],
       home: synthHome,
@@ -940,6 +1148,8 @@ describe("runSet -- overwriting a stored env value", () => {
   it("a yes at the prompt overwrites; a bare Enter does not", async () => {
     writeBundles(SAMPLE);
     const declined = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=new"],
       home: synthHome,
@@ -950,6 +1160,8 @@ describe("runSet -- overwriting a stored env value", () => {
     expect(read().servers[0].env).toEqual({ GITHUB_TOKEN: "t", OTHER: "o" });
 
     const accepted = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=new"],
       home: synthHome,
@@ -963,6 +1175,8 @@ describe("runSet -- overwriting a stored env value", () => {
   it("does not ask when the key is NEW -- nothing is destroyed", async () => {
     writeBundles(SAMPLE);
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.BRAND_NEW=x"],
       home: synthHome,
@@ -980,6 +1194,8 @@ describe("runSet -- overwriting a stored env value", () => {
     writeBundles(seeded);
     const fill = capture();
     const filled = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=new", "env.BLANK="],
       home: synthHome,
@@ -994,6 +1210,8 @@ describe("runSet -- overwriting a stored env value", () => {
   it("does not ask when the value is unchanged -- that write never happens", async () => {
     writeBundles(SAMPLE);
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=t"],
       home: synthHome,
@@ -1001,12 +1219,18 @@ describe("runSet -- overwriting a stored env value", () => {
       ...capture(),
     });
     expect(r.exitCode).toBe(0);
+    expect(r.written).toEqual([]);
+    expect(readFileSync(bundlesPath(), "utf8")).toBe(SAMPLE);
   });
 
   it("never prints the old or the new value while asking", async () => {
-    writeBundles(SAMPLE);
+    // A distinctive stored value: SAMPLE's one-character "t" could not be
+    // asserted absent.
+    writeBundles(SAMPLE.replace('"GITHUB_TOKEN": "t"', '"GITHUB_TOKEN": "oldsecret123"'));
     const cap = capture();
     await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN=brandnewsecret"],
       home: synthHome,
@@ -1015,6 +1239,7 @@ describe("runSet -- overwriting a stored env value", () => {
     });
     const all = cap.text() + cap.errText();
     expect(all).not.toContain("brandnewsecret");
+    expect(all).not.toContain("oldsecret123");
   });
 });
 
@@ -1023,6 +1248,8 @@ describe("runSet --json on a destructive refusal", () => {
     writeBundles(SAMPLE);
     const cap = capture();
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN="],
       home: synthHome,
@@ -1041,6 +1268,8 @@ describe("runSet --json on a destructive refusal", () => {
     writeBundles(SAMPLE);
     const cap = capture();
     const r = await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN="],
       home: synthHome,
@@ -1059,6 +1288,8 @@ describe("runSet --json on a destructive refusal", () => {
     writeBundles(SAMPLE);
     const cap = capture();
     await runSet({
+      cwd: synthHome,
+      env: {},
       target: "gh",
       assignments: ["env.GITHUB_TOKEN="],
       home: synthHome,
@@ -1078,7 +1309,14 @@ describe("runSet -- message quality", () => {
     // array, or start over from a file that is not there.
     writeBundles('{ "version": 1 }');
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["isActive=false"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(1);
     expect(cap.errText()).toContain('has no "servers" array');
     expect(cap.errText()).toContain('"servers": []');
@@ -1090,35 +1328,17 @@ describe("runSet -- message quality", () => {
     // on a directory, read)"), which reads as a permissions problem.
     mkdirSync(bundlesPath(), { recursive: true });
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["isActive=false"], home: synthHome, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["isActive=false"],
+      home: synthHome,
+      ...cap,
+    });
     expect(r.exitCode).toBe(1);
     expect(cap.errText()).toContain("is a directory, not a file");
     expect(cap.errText()).not.toContain("EISDIR");
-  });
-});
-
-describe("runEnableDisable -- error prefix", () => {
-  it("names the verb the user typed, not `set`", async () => {
-    // `yaw-mcp enable nosuch` reported "yaw-mcp set: no server named ..." --
-    // a verb the user never ran, which reads as an internal detail leaking.
-    writeBundles(SAMPLE);
-    const enableCap = capture();
-    const enabled = await runEnableDisable({ target: "nosuch", enabled: true, home: synthHome, ...enableCap });
-    expect(enabled.exitCode).toBe(1);
-    expect(enableCap.errText()).toContain("yaw-mcp enable:");
-    expect(enableCap.errText()).not.toContain("yaw-mcp set:");
-
-    const disableCap = capture();
-    await runEnableDisable({ target: "nosuch", enabled: false, home: synthHome, ...disableCap });
-    expect(disableCap.errText()).toContain("yaw-mcp disable:");
-    expect(disableCap.errText()).not.toContain("yaw-mcp set:");
-  });
-
-  it("still says `yaw-mcp set:` when set is what ran", async () => {
-    writeBundles(SAMPLE);
-    const cap = capture();
-    await runSet({ target: "nosuch", assignments: ["isActive=true"], home: synthHome, ...cap });
-    expect(cap.errText()).toContain("yaw-mcp set:");
   });
 });
 
@@ -1127,7 +1347,15 @@ describe("runSet -- env.KEY takes the same name rule as `add --env` [full-pass 2
     it(`refuses env.${bad}= (exit 2, nothing written)`, async () => {
       writeBundles(SAMPLE);
       const cap = capture();
-      const r = await runSet({ target: "gh", assignments: [`env.${bad}=1`], home: synthHome, force: true, ...cap });
+      const r = await runSet({
+        cwd: synthHome,
+        env: {},
+        target: "gh",
+        assignments: [`env.${bad}=1`],
+        home: synthHome,
+        force: true,
+        ...cap,
+      });
       expect(r.exitCode, bad).toBe(2);
       expect(r.written, bad).toEqual([]);
       expect(cap.errText(), bad).toContain("is not a valid environment variable name");
@@ -1138,7 +1366,15 @@ describe("runSet -- env.KEY takes the same name rule as `add --env` [full-pass 2
   it("still accepts a shell identifier, underscores and digits included", async () => {
     writeBundles(SAMPLE);
     const cap = capture();
-    const r = await runSet({ target: "gh", assignments: ["env._X9=v"], home: synthHome, force: true, ...cap });
+    const r = await runSet({
+      cwd: synthHome,
+      env: {},
+      target: "gh",
+      assignments: ["env._X9=v"],
+      home: synthHome,
+      force: true,
+      ...cap,
+    });
     expect(r.exitCode).toBe(0);
     expect(read().servers[0].env).toMatchObject({ _X9: "v" });
   });

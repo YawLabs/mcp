@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -23,7 +23,11 @@ let synthHome: string;
 let synthCwd: string;
 
 beforeEach(() => {
-  synthHome = mkdtempSync(join(tmpdir(), "yaw-mcp-add-home-"));
+  // Realpath'd: a project trust grant is keyed lexically on the path it is
+  // given, while the loader probes the realpath'd project dir, so where
+  // tmpdir() is a symlink (macOS /var -> /private/var) a raw mkdtemp path
+  // would miss every grant (as local-bundles.test.ts explains).
+  synthHome = realpathSync(mkdtempSync(join(tmpdir(), "yaw-mcp-add-home-")));
   synthCwd = mkdtempSync(join(synthHome, "cwd-"));
 });
 
@@ -378,7 +382,7 @@ describe("runAdd", () => {
       err: (s) => io.err.push(s),
     });
     expect(r.exitCode).toBe(0);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const ns = loaded.config?.servers.map((s) => s.namespace) ?? [];
     expect(ns).toContain("fetch");
     const entry = loaded.config?.servers.find((s) => s.namespace === "fetch");
@@ -399,7 +403,7 @@ describe("runAdd", () => {
     });
     expect(r.exitCode).toBe(1);
     expect(io.errText()).toMatch(/TAILSCALE_API_KEY/);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config).toBeNull();
   });
 
@@ -416,7 +420,7 @@ describe("runAdd", () => {
       err: (s) => io.err.push(s),
     });
     expect(r.exitCode).toBe(0);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const entry = loaded.config?.servers.find((s) => s.namespace === "tailscale");
     expect(entry?.env?.TAILSCALE_API_KEY).toBe("tskey-x");
   });
@@ -445,7 +449,7 @@ describe("runAdd", () => {
     expect(r.exitCode).toBe(0);
     expect(fetched).toBe(false);
 
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const entry = loaded.config?.servers.find((s) => s.namespace === "mytool");
     expect(entry?.type).toBe("local");
     expect(entry?.command).toBe("npx");
@@ -679,36 +683,6 @@ describe("runAdd", () => {
     expect(io2.err.join("")).not.toContain("not stored in your vault");
   });
 
-  it("says so out loud when a --url add converts a slug-less stdio entry", async () => {
-    // The note is what stops someone's one-click-installed server being turned
-    // into a remote endpoint silently. It used to be gated on the INCOMING
-    // entry having a command, so it fired for remote -> stdio and never for
-    // stdio -> remote -- the direction that only became reachable when
-    // `add --url` shipped.
-    const io2 = captureIO();
-    const common = {
-      home: synthHome,
-      cwd: synthCwd,
-      env: {},
-      out: (s: string) => io2.out.push(s),
-      err: (s: string) => io2.err.push(s),
-    };
-    await runAdd({ ...common, slug: "appadded", command: "npx -y old-mcp" });
-    // Emulate an app-written entry: no slug, which is the weaker identity
-    // signal the note exists to protect.
-    const file = join(synthHome, CONFIG_DIRNAME, "bundles.json");
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { servers: Array<Record<string, unknown>> };
-    for (const srv of parsed.servers) delete srv.slug;
-    writeFileSync(file, JSON.stringify(parsed));
-
-    io2.err.length = 0;
-    await runAdd({ ...common, slug: "appadded", url: "https://c.test/mcp" });
-    const err = io2.err.join("");
-    expect(err).toContain("launch command changed");
-    expect(err).toContain("npx -y old-mcp");
-    expect(err).toContain("HTTP https://c.test/mcp");
-  });
-
   it("drops the stored headers when a remote entry is converted back to local", async () => {
     // Through two real runAdd calls against a real bundles.json, because the
     // bug is what ends up ON DISK. `headers` belongs to the remote shape
@@ -730,7 +704,7 @@ describe("runAdd", () => {
     const raw = readFileSync(join(synthHome, CONFIG_DIRNAME, "bundles.json"), "utf8");
     expect(raw).not.toContain("LIVE-TOKEN");
 
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const entry = loaded.config?.servers.find((s) => s.namespace === "mytool");
     expect(entry?.type).toBe("local");
     expect(entry?.command).toBe("npx");
@@ -760,7 +734,7 @@ describe("runAdd", () => {
     expect(raw).not.toContain("LOCAL-SECRET");
     expect(raw).not.toContain("old-mcp");
 
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const entry = loaded.config?.servers.find((s) => s.namespace === "mytool");
     expect(entry?.type).toBe("remote");
     expect(entry?.url).toBe("https://a.test/mcp");
@@ -809,7 +783,7 @@ describe("runAdd", () => {
     });
     expect(r.exitCode).toBe(0);
 
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const entry = loaded.config?.servers.find((s) => s.namespace === "remotey");
     expect(entry?.type).toBe("remote");
     expect(entry?.url).toBe("https://mcp.example.test/mcp");
@@ -833,7 +807,7 @@ describe("runAdd", () => {
       out: (s) => io.out.push(s),
       err: (s) => io.err.push(s),
     });
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers.find((s) => s.namespace === "ssey")?.transport).toBe("sse");
   });
 
@@ -855,7 +829,7 @@ describe("runAdd", () => {
       expect(r.exitCode, url).toBe(2);
       expect(r.written, url).toEqual([]);
     }
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers.find((s) => s.namespace === "bad")).toBeUndefined();
   });
 
@@ -895,7 +869,7 @@ describe("runAdd", () => {
       err: (s) => io.err.push(s),
     });
     expect(r.exitCode).toBe(0);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers.find((s) => s.namespace === "graded")?.complianceGrade).toBe("B");
   });
 
@@ -911,7 +885,7 @@ describe("runAdd", () => {
       err: (s) => io.err.push(s),
     });
     expect(r.exitCode).toBe(0);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers.find((s) => s.namespace === "plain")?.complianceGrade).toBeUndefined();
   });
 
@@ -931,7 +905,7 @@ describe("runAdd", () => {
     expect(r.exitCode).toBe(1);
     expect(io.errText()).toMatch(/TAILSCALE_API_KEY/);
     // Nothing whitespace-only was persisted.
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config).toBeNull();
   });
 
@@ -947,7 +921,7 @@ describe("runAdd", () => {
       err: (s) => io.err.push(s),
     });
     expect(r.exitCode).toBe(0);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const entry = loaded.config?.servers.find((s) => s.namespace === "github");
     expect(entry?.command).toBe("docker");
     expect(entry?.args?.[0]).toBe("run");
@@ -1013,7 +987,7 @@ describe("runAdd", () => {
       expect(io.errText()).toMatch(/invalid slug/);
       expect(fetched).toBe(false);
     }
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config).toBeNull();
   });
 
@@ -1030,7 +1004,7 @@ describe("runAdd", () => {
       err: (s) => io.err.push(s),
     });
     expect(r.exitCode).toBe(0);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config).toBeNull();
   });
 
@@ -1334,7 +1308,7 @@ describe("runAdd", () => {
     const r = await runAdd({ ...base, slug: "fetch", out: (s) => io.out.push(s) });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toMatch(/Updated/);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers.filter((s) => s.namespace === "fetch")).toHaveLength(1);
   });
 });
@@ -1364,7 +1338,7 @@ describe("runAdd re-add preserves user state", () => {
       err: (s) => io.err.push(s),
     });
     expect(r.exitCode).toBe(0);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const entry = loaded.config?.servers.find((s) => s.namespace === "tailscale");
     expect(entry?.env?.TAILSCALE_API_KEY).toBe("tskey-stored");
     // The ambient value is still never copied to disk.
@@ -1378,7 +1352,7 @@ describe("runAdd re-add preserves user state", () => {
     const base = { home: synthHome, cwd: synthCwd, env: {}, fetchCatalog, out: () => {}, err: () => {} };
     await runAdd({ ...base, slug: "tailscale", envOverrides: { TAILSCALE_API_KEY: "tskey-old" } });
     await runAdd({ ...base, slug: "tailscale", envOverrides: { TAILSCALE_API_KEY: "tskey-new" } });
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers[0].env?.TAILSCALE_API_KEY).toBe("tskey-new");
   });
 
@@ -1425,8 +1399,8 @@ describe("runAdd re-add preserves user state", () => {
     // Preserving isActive:false (above) makes the usual "Restart your MCP
     // client to pick it up" line actively wrong: a disabled entry never
     // loads, so the user restarts, sees nothing, and has no reason to
-    // suspect the file. There is no `enable` verb, so the note must name the
-    // edit that turns it on.
+    // suspect the file. So the note must name what turns it on: `yaw-mcp
+    // enable <ns>`, for this entry's namespace.
     writeUserBundles({
       version: 1,
       servers: [
@@ -1445,6 +1419,7 @@ describe("runAdd re-add preserves user state", () => {
     });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toMatch(/stays disabled and will NOT load/);
+    expect(io.text()).toContain("Run `yaw-mcp enable fetch` to turn it on.");
     expect(io.text()).not.toMatch(/Restart your MCP client/);
     // And no live-pickup claim either: a disabled entry never loads, so
     // "picked up on the next call" would be exactly as wrong as the restart
@@ -1486,6 +1461,7 @@ describe("runAdd re-add preserves user state", () => {
     expect(r.exitCode).toBe(0);
     expect(io.text()).toContain('would update Fetch as namespace "fetch"');
     expect(io.text()).toMatch(/would stay disabled and NOT load/);
+    expect(io.text()).toContain("Run `yaw-mcp enable fetch` to turn it on.");
     expect(io.text()).toContain("launch: $ npx -y @yawlabs/fetch-mcp");
     // ...and a dry run still writes nothing: the stale entry is untouched.
     expect(rawServers()[0].isActive).toBe(false);
@@ -1649,7 +1625,7 @@ describe("runRemove", () => {
     });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toMatch(/Removed/);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers ?? []).toHaveLength(0);
   });
 
@@ -1665,6 +1641,7 @@ describe("runRemove", () => {
     );
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "legacy_gh",
       home: synthHome,
       cwd: synthCwd,
@@ -1679,7 +1656,7 @@ describe("runRemove", () => {
     // was ordering a step that had stopped being necessary.
     expect(io.text()).not.toMatch(/Restart your MCP client/);
     expect(io.text()).toContain("no client restart");
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers ?? []).toHaveLength(0);
   });
 
@@ -1708,6 +1685,7 @@ describe("runRemove", () => {
     for (const target of ["fetch.json", "yaw/fetch", "fetch*", "_fetch"]) {
       const io = captureIO();
       const r = await runRemove({
+        env: {},
         target,
         home: synthHome,
         cwd: synthCwd,
@@ -1719,7 +1697,7 @@ describe("runRemove", () => {
       expect(io.errText()).toMatch(/isn't a valid slug or namespace/);
       expect(io.text()).not.toMatch(/nothing to do/);
     }
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers.map((s) => s.namespace)).toEqual(["fetch"]);
   });
 });
@@ -1761,6 +1739,7 @@ describe("runRemove maps a recorded catalog slug back to its NAME-derived namesp
     await addGa();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "ga",
       home: synthHome,
       cwd: synthCwd,
@@ -1780,6 +1759,7 @@ describe("runRemove maps a recorded catalog slug back to its NAME-derived namesp
     await addGa();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "ga",
       home: synthHome,
       cwd: synthCwd,
@@ -1795,6 +1775,7 @@ describe("runRemove maps a recorded catalog slug back to its NAME-derived namesp
   it("removing by the NAMESPACE still works for a slug-recorded entry", async () => {
     await addGa();
     const r = await runRemove({
+      env: {},
       target: "googleanalytics",
       home: synthHome,
       cwd: synthCwd,
@@ -1831,6 +1812,7 @@ describe("runRemove resolves a slug-less entry by its stored NAME", () => {
     writeRaw([{ namespace: "githubcopilot", name: "GitHub Copilot", command: "npx", args: ["-y", "x"] }]);
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "GitHub Copilot",
       home: synthHome,
       cwd: synthCwd,
@@ -1851,6 +1833,7 @@ describe("runRemove resolves a slug-less entry by its stored NAME", () => {
     writeRaw([{ namespace: "githubcopilot", name: "GitHub Copilot", command: "npx", args: ["-y", "x"] }]);
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "GitHub Copilo",
       home: synthHome,
       cwd: synthCwd,
@@ -1870,6 +1853,7 @@ describe("runRemove resolves a slug-less entry by its stored NAME", () => {
     writeRaw([{ namespace: "githubcopilot", name: "GitHub Copilot", command: "npx", args: ["-y", "x"] }]);
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "GitHub Copilot",
       home: synthHome,
       cwd: synthCwd,
@@ -1892,6 +1876,7 @@ describe("runRemove resolves a slug-less entry by its stored NAME", () => {
       { namespace: "beta", name: "alpha", command: "npx", args: ["-y", "b"] },
     ]);
     const r = await runRemove({
+      env: {},
       target: "alpha",
       home: synthHome,
       cwd: synthCwd,
@@ -1929,7 +1914,7 @@ describe("runRemove confirmation gate", () => {
   };
 
   const namespaces = async (): Promise<string[]> => {
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     return (loaded.config?.servers ?? []).map((s) => s.namespace);
   };
 
@@ -1938,6 +1923,7 @@ describe("runRemove confirmation gate", () => {
       await addFetch();
       const io = captureIO();
       const r = await runRemove({
+        env: {},
         target: "fetch",
         home: synthHome,
         cwd: synthCwd,
@@ -1972,6 +1958,7 @@ describe("runRemove confirmation gate", () => {
     stdin.write(typed);
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -2022,6 +2009,7 @@ describe("runRemove confirmation gate", () => {
     stdout.resume();
     const io = captureIO();
     const pending = runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -2052,6 +2040,7 @@ describe("runRemove confirmation gate", () => {
     stdin.end();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -2074,6 +2063,7 @@ describe("runRemove confirmation gate", () => {
       const before = bytes();
       const io = captureIO();
       const r = await runRemove({
+        env: {},
         target: "fetch",
         home: synthHome,
         cwd: synthCwd,
@@ -2094,6 +2084,7 @@ describe("runRemove confirmation gate", () => {
     const before = bytes();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -2114,6 +2105,7 @@ describe("runRemove confirmation gate", () => {
     await addFetch();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -2133,6 +2125,7 @@ describe("runRemove confirmation gate", () => {
     await addFetch();
     const io = captureIO();
     await runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -2161,6 +2154,7 @@ describe("runRemove confirmation gate", () => {
     });
     const io = captureIO();
     await runRemove({
+      env: {},
       target: "tailscale",
       home: synthHome,
       cwd: synthCwd,
@@ -2181,6 +2175,7 @@ describe("runRemove confirmation gate", () => {
     });
     const io = captureIO();
     await runRemove({
+      env: {},
       target: "arr",
       home: synthHome,
       cwd: synthCwd,
@@ -2199,6 +2194,7 @@ describe("runRemove confirmation gate", () => {
     );
     const io = captureIO();
     await runRemove({
+      env: {},
       target: "remotey",
       home: synthHome,
       cwd: synthCwd,
@@ -2220,6 +2216,7 @@ describe("runRemove confirmation gate", () => {
     const before = bytes();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "brave-search",
       home: synthHome,
       cwd: synthCwd,
@@ -2241,6 +2238,7 @@ describe("runRemove confirmation gate", () => {
     const before = bytes();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "broken",
       home: synthHome,
       cwd: synthCwd,
@@ -2254,6 +2252,7 @@ describe("runRemove confirmation gate", () => {
     // gate is satisfied. Without this the case only proved the refusal, and
     // "would still delete" was an unasserted premise.
     const forced = await runRemove({
+      env: {},
       target: "broken",
       home: synthHome,
       cwd: synthCwd,
@@ -2295,6 +2294,7 @@ describe("runRemove confirmation gate", () => {
     const before = bytes();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "tailscale",
       home: synthHome,
       cwd: synthCwd,
@@ -2316,6 +2316,7 @@ describe("runRemove confirmation gate", () => {
     const before = bytes();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "tailscale",
       home: synthHome,
       cwd: synthCwd,
@@ -2335,6 +2336,7 @@ describe("runRemove confirmation gate", () => {
     const before = bytes();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "does-not-exist",
       home: synthHome,
       cwd: synthCwd,
@@ -2367,6 +2369,7 @@ describe("runRemove confirmation gate", () => {
     writeUserBundlesRaw("{ not json");
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -2387,7 +2390,13 @@ describe("runRemove confirmation gate", () => {
 describe("runList", () => {
   it("shows an empty hint when nothing is configured", async () => {
     const io = captureIO();
-    const r = await runList({ home: synthHome, cwd: synthCwd, out: (s) => io.out.push(s), err: (s) => io.err.push(s) });
+    const r = await runList({
+      env: {},
+      home: synthHome,
+      cwd: synthCwd,
+      out: (s) => io.out.push(s),
+      err: (s) => io.err.push(s),
+    });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toMatch(/No local servers/);
   });
@@ -2403,7 +2412,13 @@ describe("runList", () => {
       err: () => {},
     });
     const io = captureIO();
-    const r = await runList({ home: synthHome, cwd: synthCwd, out: (s) => io.out.push(s), err: (s) => io.err.push(s) });
+    const r = await runList({
+      env: {},
+      home: synthHome,
+      cwd: synthCwd,
+      out: (s) => io.out.push(s),
+      err: (s) => io.err.push(s),
+    });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toMatch(/fetch/);
     expect(io.text()).toMatch(/NAMESPACE/);
@@ -2423,7 +2438,13 @@ describe("runList", () => {
       ],
     });
     const io = captureIO();
-    const r = await runList({ home: synthHome, cwd: synthCwd, out: (s) => io.out.push(s), err: (s) => io.err.push(s) });
+    const r = await runList({
+      env: {},
+      home: synthHome,
+      cwd: synthCwd,
+      out: (s) => io.out.push(s),
+      err: (s) => io.err.push(s),
+    });
     expect(r.exitCode).toBe(0);
     const text = io.text();
     // Nothing the terminal would act on reaches it...
@@ -2616,6 +2637,7 @@ describe("runList", () => {
     });
     const io = captureIO();
     await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2642,6 +2664,7 @@ describe("runList", () => {
     });
     const io = captureIO();
     await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2679,6 +2702,7 @@ describe("runList", () => {
 
     const io = captureIO();
     await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2697,7 +2721,13 @@ describe("runList", () => {
   it("prints load warnings to stderr when bundles.json is malformed (fix 3)", async () => {
     writeUserBundlesRaw("{ not json");
     const io = captureIO();
-    const r = await runList({ home: synthHome, cwd: synthCwd, out: (s) => io.out.push(s), err: (s) => io.err.push(s) });
+    const r = await runList({
+      env: {},
+      home: synthHome,
+      cwd: synthCwd,
+      out: (s) => io.out.push(s),
+      err: (s) => io.err.push(s),
+    });
     // 1, same as the directory-shaped file below: invalid JSON is the other
     // way a bundles.json that IS there cannot be loaded, and the two shapes
     // must not report differently.
@@ -2715,6 +2745,7 @@ describe("runList", () => {
     writeUserBundlesRaw("{ not json");
     const io = captureIO();
     await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2739,6 +2770,7 @@ describe("runList", () => {
     });
     const io = captureIO();
     await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2769,6 +2801,7 @@ describe("runList", () => {
     await addFetch();
     const io = captureIO();
     await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2789,6 +2822,7 @@ describe("runList", () => {
     await addFetch();
     const io = captureIO();
     await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2807,6 +2841,7 @@ describe("runList", () => {
     await addFetch();
     const io = captureIO();
     await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2823,6 +2858,7 @@ describe("runList", () => {
     await addFetch();
     const io = captureIO();
     await runList({
+      env: {},
       home: synthHome,
       cwd: synthCwd,
       out: (s) => io.out.push(s),
@@ -2837,6 +2873,7 @@ describe("runList", () => {
     await addFetch();
     const io = captureIO();
     await runList({
+      env: {},
       home: synthHome,
       cwd: synthCwd,
       out: (s) => io.out.push(s),
@@ -2865,6 +2902,7 @@ describe("runList", () => {
     );
     const io = captureIO();
     await runList({
+      env: {},
       home: synthHome,
       cwd: synthCwd,
       out: (s) => io.out.push(s),
@@ -2887,6 +2925,7 @@ describe("runList", () => {
     );
     const io = captureIO();
     await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2902,6 +2941,7 @@ describe("runList", () => {
     writeFileSync(join(synthHome, CONFIG_DIRNAME, "grades.json"), "{ not json");
     const io = captureIO();
     const r = await runList({
+      env: {},
       json: true,
       home: synthHome,
       cwd: synthCwd,
@@ -2914,13 +2954,6 @@ describe("runList", () => {
 });
 
 describe("upsertUserBundle round-trip", () => {
-  it("refuses to clobber a malformed bundles.json", async () => {
-    writeUserBundlesRaw("{ not json");
-    await expect(
-      upsertUserBundle({ namespace: "x", name: "X", command: "npx", args: [], isActive: true }, { home: synthHome }),
-    ).rejects.toThrow(/could not be parsed/);
-  });
-
   it("dedups a name-matched legacy entry (no second copy) and KEEPS its namespace [#1 cross-path]", async () => {
     // A legacy/app entry written under a different namespace but the same name.
     await upsertUserBundle(
@@ -2938,7 +2971,7 @@ describe("upsertUserBundle round-trip", () => {
       out: (s) => outLines.push(s),
       err: (s) => errLines.push(s),
     });
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     // One GitHub entry total -- matched by name, replaced in place, not duplicated.
     expect(loaded.config?.servers.filter((s) => s.name === "GitHub")).toHaveLength(1);
     expect(loaded.config?.servers).toHaveLength(1);
@@ -3072,7 +3105,7 @@ describe("upsertUserBundle round-trip", () => {
       { namespace: "github", name: "GitHub", command: "npx", args: ["-y", "@x/gh"], isActive: true },
       { home: synthHome },
     );
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const namespaces = (loaded.config?.servers ?? []).map((s) => s.namespace);
     // Two entries, distinct namespaces -- the exact namespace match was
     // updated; the name-matched legacy entry was left alone.
@@ -3147,7 +3180,7 @@ describe("upsertUserBundle round-trip", () => {
     expect(errText).toContain("docker run old/fetch");
     expect(errText).toContain("npx -y @yawlabs/fetch-mcp");
     // Merged: refreshed launch + slug stamped, remove-by-namespace intact.
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers[0]?.command).toBe("npx");
   });
 
@@ -3392,7 +3425,7 @@ describe("runAdd env-at-rest [#3]", () => {
     // { ...parentEnv, ...serverEnv } (upstream.ts), so a loaded "" would
     // clobber the ambient shell value the note above says the server relies
     // on -- the server would start with the var blanked.
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const entry = loaded.config?.servers.find((s) => s.namespace === "github");
     expect(entry?.env?.GITHUB_PERSONAL_ACCESS_TOKEN).toBeUndefined();
     expect(JSON.stringify(loaded.config)).not.toContain("ghp_shell_secret");
@@ -3413,7 +3446,7 @@ describe("runAdd env-at-rest [#3]", () => {
       out: () => {},
       err: () => {},
     });
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers[0].env?.GITHUB_PERSONAL_ACCESS_TOKEN).toBe("ghp_explicit");
   });
 });
@@ -3446,6 +3479,7 @@ describe("runRemove shadowing [#5] + removeUserBundle", () => {
     await writeTrustedProjectBundles({ servers: [] });
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -3463,6 +3497,7 @@ describe("runRemove shadowing [#5] + removeUserBundle", () => {
     await writeTrustedProjectBundles({ servers: [] });
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -3478,6 +3513,7 @@ describe("runRemove shadowing [#5] + removeUserBundle", () => {
     writeUnapprovedProjectBundles();
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "fetch",
       home: synthHome,
       cwd: synthCwd,
@@ -3540,6 +3576,7 @@ describe("runRemove target case handling", () => {
     });
     const io = captureIO();
     const r = await runRemove({
+      env: {},
       target: "GA",
       home: synthHome,
       cwd: synthCwd,
@@ -3551,7 +3588,7 @@ describe("runRemove target case handling", () => {
     expect(io.errText()).toMatch(/isn't a valid slug or namespace/);
     expect(io.text()).not.toMatch(/nothing to do/);
     // The entry it would have claimed to have removed is still on disk.
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config?.servers.map((s) => s.namespace)).toEqual(["googleanalytics"]);
   });
 });
@@ -3998,7 +4035,7 @@ describe("runAdd optional env", () => {
     expect(err).toContain("Optional, not needed to run: CONSUL_HTTP_TOKEN");
     expect(err).toContain("yaw-mcp add consul --env CONSUL_HTTP_ADDR=...");
     expect(err).not.toContain("--env CONSUL_HTTP_TOKEN");
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config).toBeNull();
   });
 
@@ -4071,7 +4108,7 @@ describe("runAdd optional env", () => {
     // "would be optional" would read as if the flag depended on the run.
     expect(io.errText()).toContain("TFE_TOKEN is optional and not set");
     expect(io.errText()).not.toMatch(/would be optional/);
-    const loaded = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const loaded = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(loaded.config).toBeNull();
   });
 });

@@ -35,6 +35,7 @@ import {
   gitAvailable,
   gitCheckoutDir,
   gitLivenessWarning,
+  lockedVaultRemedy,
   normalizeRepoUrl,
   parseGitSpec,
   planGitRemoval,
@@ -671,13 +672,12 @@ async function printPostWriteNotes(
   if (opts.dangling.missing.length > 0) {
     const names = opts.dangling.missing;
     const one = names.length === 1;
-    // The plural branch names the COMMAND SHAPE, not the first secret. Saying
-    // "Store them with `secrets set aa`" hands the user a command that stores
-    // exactly one of the names it just listed, and nothing tells them a second
-    // run is needed. doctor's equivalent line already gets this right.
-    const remedy = one ? `\`yaw-mcp secrets set ${names[0]}\`` : "`yaw-mcp secrets set <name>`, once per name";
+    // The plural branch names the COMMAND SHAPE, not the first secret
+    // (secretsSetRemedy). Saying "Store them with `secrets set aa`" hands the
+    // user a command that stores exactly one of the names it just listed, and
+    // nothing tells them a second run is needed.
     printErr(
-      `Note: ${names.join(", ")} ${one ? "is" : "are"} referenced by this entry but not stored in your vault; the server will be refused until ${one ? "it is" : "they are"} set. Store ${one ? "it" : "each"} with ${remedy}.`,
+      `Note: ${names.join(", ")} ${one ? "is" : "are"} referenced by this entry but not stored in your vault; the server will be refused until ${one ? "it is" : "they are"} set. Store ${one ? "it" : "each"} with ${secretsSetRemedy(names)}.`,
     );
   }
   if (opts.dangling.malformed.length > 0) {
@@ -1414,7 +1414,7 @@ function startRemedy(
     return `Store ${missingSecrets.length === 1 ? "its secret" : "its secrets"} with ${secretsSetRemedy(missingSecrets)}, then check with yaw-mcp doctor.`;
   }
   if (started !== null && !started.ok && started.error.startsWith("vault locked:")) {
-    return "Set YAW_MCP_VAULT_PASSPHRASE where yaw-mcp runs (the passphrase that unlocks your vault), then check with yaw-mcp doctor.";
+    return `${lockedVaultRemedy("where yaw-mcp runs (the passphrase that unlocks your vault)")}, then check with yaw-mcp doctor.`;
   }
   const how = projectFile !== undefined ? `edit ${projectFile} by hand` : `yaw-mcp set ${namespace} env.KEY ...`;
   return `Set its env (${how}) and check with yaw-mcp doctor.`;

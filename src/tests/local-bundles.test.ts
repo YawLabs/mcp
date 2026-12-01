@@ -178,7 +178,7 @@ describe("namespace validation regex", () => {
 
 describe("loadLocalBundles", () => {
   it("returns null config when neither user-global nor project file exists", async () => {
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config).toBeNull();
     expect(r.path).toBeNull();
     expect(r.warnings).toEqual([]);
@@ -191,7 +191,7 @@ describe("loadLocalBundles", () => {
         { namespace: "github", name: "GitHub", command: "npx", args: ["-y", "@modelcontextprotocol/server-github"] },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers).toHaveLength(1);
     expect(r.config?.servers[0]).toMatchObject({
       id: "local-github",
@@ -210,7 +210,7 @@ describe("loadLocalBundles", () => {
         { namespace: "fetch", name: "Fetch", command: "node", args: ["/srv/fetch/dist/index.js"], runtime: "oam" },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].runtime).toBe("oam");
   });
 
@@ -219,7 +219,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "fetch", name: "Fetch", command: "node", args: ["/x"], runtime: "wasm" }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].runtime).toBeUndefined();
   });
 
@@ -235,7 +235,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "graded", name: "Graded", command: "npx", args: ["-y", "g-mcp"], complianceGrade: "B" }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].complianceGrade).toBe("B");
   });
 
@@ -246,7 +246,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "graded", name: "Graded", command: "npx", args: ["-y", "g-mcp"], complianceGrade: "c" }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].complianceGrade).toBe("C");
   });
 
@@ -260,7 +260,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "weird", name: "Weird", command: "npx", args: ["-y", "w-mcp"], complianceGrade: "ZZZ" }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].complianceGrade).toBe("ZZZ");
   });
 
@@ -270,7 +270,7 @@ describe("loadLocalBundles", () => {
         version: 1,
         servers: [{ namespace: "blank", name: "Blank", command: "npx", args: ["-y", "b-mcp"], complianceGrade: bad }],
       });
-      const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+      const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
       expect(r.config?.servers[0].complianceGrade, JSON.stringify(bad)).toBeUndefined();
     }
   });
@@ -285,7 +285,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "slow", name: "Slow", command: "npx", args: ["-y", "slow-mcp"], connectTimeoutMs: 60000 }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].connectTimeoutMs).toBe(60000);
   });
 
@@ -306,7 +306,7 @@ describe("loadLocalBundles", () => {
         },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].type).toBe("remote");
     expect(r.config?.servers[0].headers).toEqual({ Authorization: "Bearer ${secret:tok}" });
   });
@@ -319,7 +319,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "both", name: "Both", command: "npx", args: ["-y", "x"], url: "https://x.test/mcp" }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].type).toBe("local");
   });
 
@@ -341,7 +341,7 @@ describe("loadLocalBundles", () => {
         },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].type).toBe("remote");
   });
 
@@ -352,7 +352,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "vsc", name: "VSC", type: "http", url: "https://x.test/mcp" }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].type).toBe("remote");
     expect(r.warnings.some((w) => w.includes('invalid type "http"') && w.includes('"vsc"'))).toBe(true);
   });
@@ -362,7 +362,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "forced", name: "Forced", type: "local", url: "https://x.test/mcp" }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].type).toBe("local");
   });
 
@@ -383,7 +383,7 @@ describe("loadLocalBundles", () => {
         },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].headers).toEqual({
       Authorization: "Bearer ${secret:linear}",
       "X-Tenant": "acme",
@@ -413,7 +413,7 @@ describe("loadLocalBundles", () => {
         },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].headers).toEqual({ "X-Real": " keep " });
     expect(r.warnings.some((w) => w.includes('ignoring header "Authorization" on "api" (empty value)'))).toBe(true);
     expect(r.warnings.some((w) => w.includes('ignoring header "X-Num" on "api" (expected a string value)'))).toBe(true);
@@ -436,7 +436,7 @@ describe("loadLocalBundles", () => {
         },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].headers).toEqual({ "Good-Name": "z" });
     expect(
       r.warnings.some((w) => w.includes('ignoring header "Bad Name" on "api" (not a valid HTTP header name)')),
@@ -467,7 +467,7 @@ describe("loadLocalBundles", () => {
         },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].headers).toEqual({ Authorization: "keep" });
     expect(
       r.warnings.some((w) =>
@@ -489,7 +489,7 @@ describe("loadLocalBundles", () => {
         { namespace: "b", name: "B", type: "remote", url: "https://b.test/mcp", headers: ["Bearer x"] },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].headers).toBeUndefined();
     expect(r.config?.servers[1].headers).toBeUndefined();
     expect(r.warnings.filter((w) => w.includes("expected an object of string values")).length).toBe(2);
@@ -502,7 +502,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "fetch", name: "Fetch", command: "node", args: ["/x"] }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].headers).toBeUndefined();
     expect(r.warnings.some((w) => w.includes("header"))).toBe(false);
   });
@@ -529,7 +529,7 @@ describe("loadLocalBundles", () => {
         { namespace: "nul", name: "Nul", command: "npx", args: ["-y", "d"], connectTimeoutMs: null },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers.map((s) => s.connectTimeoutMs)).toEqual([undefined, undefined, undefined, undefined]);
     // One per offending entry, each naming its own namespace and value -- every
     // CLI entry point prints these as `warning: ...`.
@@ -555,7 +555,7 @@ describe("loadLocalBundles", () => {
         { namespace: "set", name: "Set", command: "npx", args: ["-y", "b"], connectTimeoutMs: 60000 },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.warnings.filter((w) => w.includes("connectTimeoutMs"))).toEqual([]);
   });
 
@@ -577,7 +577,7 @@ describe("loadLocalBundles", () => {
         { namespace: "absent", name: "Absent", command: "npx", args: ["-y", "c"] },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers.map((s) => s.pinned)).toEqual([true, undefined, undefined]);
     expect(r.warnings.filter((w) => w.includes("pinned"))).toEqual([]);
   });
@@ -596,7 +596,7 @@ describe("loadLocalBundles", () => {
         { namespace: "num", name: "Num", command: "npx", args: ["-y", "b"], pinned: 1 },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers.map((s) => s.pinned)).toEqual([undefined, undefined]);
     const pinWarnings = r.warnings.filter((w) => w.includes("pinned"));
     expect(pinWarnings).toHaveLength(2);
@@ -611,7 +611,7 @@ describe("loadLocalBundles", () => {
       defaultRuntime: "oam",
       servers: [{ namespace: "fetch", name: "Fetch", command: "npx", args: ["-y", "@yawlabs/fetch-mcp"] }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.defaultRuntime).toBe("oam");
     // The knob is config-level, not per-server: the entry itself stays unset.
     expect(r.config?.servers[0].runtime).toBeUndefined();
@@ -619,21 +619,21 @@ describe("loadLocalBundles", () => {
 
   it("warns on and drops an invalid top-level defaultRuntime", async () => {
     writeBundles(synthHome, { version: 1, defaultRuntime: "wasm", servers: [] });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.defaultRuntime).toBeUndefined();
     expect(r.warnings.some((w) => w.includes("defaultRuntime"))).toBe(true);
   });
 
   it("leaves defaultRuntime undefined when the file doesn't set it", async () => {
     writeBundles(synthHome, { version: 1, servers: [] });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.defaultRuntime).toBeUndefined();
   });
 
   it("falls back to user-global defaultRuntime when the winning project file doesn't set it", async () => {
     writeBundles(synthHome, { version: 1, defaultRuntime: "oam", servers: [] });
     await writeTrustedProjectBundles(synthCwd, { version: 1, servers: [] });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     // Servers follow winner-takes-all (project), but defaultRuntime is a
     // MACHINE-level knob: a committed team bundles.json that doesn't mention
     // it must not silently turn it off. See LoadLocalBundlesResult.
@@ -646,7 +646,7 @@ describe("loadLocalBundles", () => {
   it("project defaultRuntime wins over user-global when both are set", async () => {
     writeBundles(synthHome, { version: 1, defaultRuntime: "oam", servers: [] });
     await writeTrustedProjectBundles(synthCwd, { version: 1, defaultRuntime: "node", servers: [] });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.defaultRuntime).toBe("node");
     expect(r.defaultRuntimePath).toBe(localBundlesPath(join(synthCwd, CONFIG_DIRNAME)));
   });
@@ -656,7 +656,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "slack", name: "Slack", command: "uvx", args: ["mcp-server-slack"] }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers).toHaveLength(1);
     expect(r.config?.servers[0].namespace).toBe("slack");
   });
@@ -670,7 +670,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "slack", name: "Slack-Project", command: "uvx" }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers).toHaveLength(1);
     expect(r.config?.servers[0].namespace).toBe("slack");
     expect(r.config?.servers[0].name).toBe("Slack-Project");
@@ -687,7 +687,7 @@ describe("loadLocalBundles", () => {
         { namespace: "ok_under_30_chars_allowed", name: "ok", command: "npx" },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers.map((s) => s.namespace)).toEqual(["github", "ok_under_30_chars_allowed"]);
     expect(r.warnings.length).toBe(3);
   });
@@ -697,7 +697,7 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ id: "my-custom-id", namespace: "linear", name: "Linear", command: "npx" }],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].id).toBe("my-custom-id");
   });
 
@@ -709,7 +709,7 @@ describe("loadLocalBundles", () => {
         { namespace: "b", name: "B", type: "remote", url: "https://example.com/mcp" },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].type).toBe("local");
     expect(r.config?.servers[1].type).toBe("remote");
   });
@@ -722,7 +722,7 @@ describe("loadLocalBundles", () => {
         { namespace: "b", name: "B", command: "npx", isActive: false },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].isActive).toBe(true);
     expect(r.config?.servers[1].isActive).toBe(false);
   });
@@ -739,7 +739,7 @@ describe("loadLocalBundles", () => {
         },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].env).toEqual({ GITHUB_TOKEN: "ghp_abc", OK: "yes" });
   });
 
@@ -761,7 +761,7 @@ describe("loadLocalBundles", () => {
         },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].env).toEqual({ KEPT: "value" });
     // And SILENTLY. This is the one env drop that must never warn: `add`
     // seeds a "" for every required key of every server it writes, so warning
@@ -784,7 +784,7 @@ describe("loadLocalBundles", () => {
         version: 1,
         servers: [{ namespace: "github", name: "GitHub", command: "npx", env: bad }],
       });
-      const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+      const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
       // Still LOADS. Refusing the entry would be a bigger behavioural change
       // than warning about it -- a remote entry can authenticate via headers,
       // and a stdio one can rely on the ambient shell.
@@ -810,7 +810,7 @@ describe("loadLocalBundles", () => {
         },
       ],
     });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].env).toEqual({ OK: "yes" });
     expect(r.warnings.some((w) => w.includes(`ignoring env "GITHUB_TOKEN" on "github"`))).toBe(true);
     expect(r.warnings.some((w) => w.includes(`ignoring env "NULLED" on "github"`))).toBe(true);
@@ -819,7 +819,7 @@ describe("loadLocalBundles", () => {
 
   it("warns on schema version newer than supported", async () => {
     writeBundles(synthHome, { version: 999, servers: [] });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.warnings.some((w) => w.includes("schema version 999"))).toBe(true);
     expect(r.config?.servers).toEqual([]);
   });
@@ -827,7 +827,7 @@ describe("loadLocalBundles", () => {
   it("returns null when file is not valid JSON", async () => {
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
     writeFileSync(localBundlesPath(join(synthHome, CONFIG_DIRNAME)), "{not json");
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config).toBeNull();
     expect(r.warnings.some((w) => w.includes("invalid JSON"))).toBe(true);
   });
@@ -849,7 +849,7 @@ describe("loadLocalBundles", () => {
     });
     let r: Awaited<ReturnType<typeof loadLocalBundles>>;
     try {
-      r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+      r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     } finally {
       spy.mockRestore();
     }
@@ -904,14 +904,14 @@ describe("loadLocalBundles", () => {
   it("returns null when root is an array, not an object", async () => {
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
     writeFileSync(localBundlesPath(join(synthHome, CONFIG_DIRNAME)), JSON.stringify([{ namespace: "x" }]));
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config).toBeNull();
     expect(r.warnings.some((w) => w.includes("root must be a JSON object"))).toBe(true);
   });
 
   it("returns null when servers is not an array", async () => {
     writeBundles(synthHome, { version: 1, servers: "not an array" });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config).toBeNull();
     expect(r.warnings.some((w) => w.includes("'servers' must be an array"))).toBe(true);
   });
@@ -921,8 +921,8 @@ describe("loadLocalBundles", () => {
       version: 1,
       servers: [{ namespace: "github", name: "GitHub", command: "npx" }],
     });
-    const r1 = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
-    const r2 = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r1 = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
+    const r2 = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r1.config?.configVersion).toEqual(r2.config?.configVersion);
     expect(r1.config?.configVersion).toMatch(/^local-/);
   });
@@ -935,7 +935,7 @@ describe("loadLocalBundles", () => {
     mkdirSync(join(synthCwd, CONFIG_DIRNAME), { recursive: true });
     writeFileSync(projectBundlesPath(synthCwd), "{not json");
     await trustProject(synthCwd);
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config).toBeNull();
     expect(r.warnings.some((w) => w.includes("invalid JSON"))).toBe(true);
   });
@@ -948,7 +948,7 @@ describe("loadLocalBundles", () => {
     mkdirSync(join(synthCwd, CONFIG_DIRNAME), { recursive: true });
     writeFileSync(projectBundlesPath(synthCwd), "{not json");
     await trustProject(synthCwd);
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config).toBeNull();
     expect(r.warnings.some((w) => w.includes("invalid JSON"))).toBe(true);
     expect(r.defaultRuntime).toBe("oam");
@@ -974,7 +974,7 @@ describe("readBundlesAt error discrimination (fix 1)", () => {
       servers: [{ namespace: "project", name: "Project", command: "npx" }],
     });
     failReadsOf(projectBundlesPath(synthCwd), "EACCES");
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     // exists:true committed to project path -- config is null (unreadable),
     // but the global file must NOT have been loaded.
     expect(r.config).toBeNull();
@@ -994,7 +994,7 @@ describe("readBundlesAt error discrimination (fix 1)", () => {
       servers: [{ namespace: "global", name: "Global", command: "npx" }],
     });
     // No project bundles.json -- pure fallthrough expected.
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.config?.servers[0].namespace).toBe("global");
     expect(r.warnings).toHaveLength(0);
   });
@@ -1170,13 +1170,16 @@ describe("an UNAPPROVED unreadable project file cannot blank out user-global", (
 describe("readRawUserBundles error message branching (fix 9)", () => {
   it("throws a parse-error message when bundles.json is invalid JSON", async () => {
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
-    writeFileSync(localBundlesPath(join(synthHome, CONFIG_DIRNAME)), "{ bad json }");
+    const file = localBundlesPath(join(synthHome, CONFIG_DIRNAME));
+    writeFileSync(file, "{ bad json }");
     await expect(
       upsertUserBundle(
         { namespace: "test", name: "Test", command: "npx", args: [], isActive: true },
         { home: synthHome },
       ),
     ).rejects.toThrow(/could not be parsed.*fix the JSON/i);
+    // ...and the refusal never clobbers the user's file.
+    expect(readFileSync(file, "utf8")).toBe("{ bad json }");
   });
 
   it("throws a permissions-error message when bundles.json is unreadable", async () => {
@@ -1263,7 +1266,7 @@ describe("defaultRuntime round-trip through the write path", () => {
       { namespace: "fetch", name: "Fetch", command: "npx", args: [], isActive: true },
       { home: synthHome },
     );
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.defaultRuntime).toBe("oam");
     expect(r.config?.servers.map((s) => s.namespace)).toEqual(["fetch"]);
   });
@@ -1275,7 +1278,7 @@ describe("defaultRuntime round-trip through the write path", () => {
       servers: [{ namespace: "fetch", name: "Fetch", command: "npx" }],
     });
     await removeUserBundle("fetch", { home: synthHome });
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     expect(r.defaultRuntime).toBe("oam");
     expect(r.config?.servers).toEqual([]);
   });
@@ -1431,7 +1434,7 @@ describe("upsertUserBundle / removeUserBundle serializer (fix 2)", () => {
         ),
       ),
     );
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const writtenNs = (r.config?.servers ?? []).map((s) => s.namespace).sort();
     expect(writtenNs).toEqual([...namespaces].sort());
   });
@@ -1460,7 +1463,7 @@ describe("upsertUserBundle / removeUserBundle serializer (fix 2)", () => {
         { home: synthHome },
       ),
     ]);
-    const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd });
+    const r = await loadLocalBundles({ env: {}, home: synthHome, cwd: synthCwd });
     const writtenNs = (r.config?.servers ?? []).map((s) => s.namespace).sort();
     expect(writtenNs).toContain("alpha");
     expect(writtenNs).toContain("gamma");

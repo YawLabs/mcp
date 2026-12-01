@@ -24,7 +24,8 @@
 // `to` is that unmoved commit, and its error says the change was written and
 // the pinned build does not start.
 // --no-start-check runs no check, so there is nothing to fail. Ctrl+C at a
-// repo's script-consent prompt stops the run with exit 130.
+// repo's script-consent prompt or the vault passphrase prompt stops the run
+// with exit 130.
 // Only `git.commit` (and `ref` / `tokenSecret` when
 // asked) is spliced into the file, so comments survive. Old builds are
 // collected under the git lock, keeping the current and the previous one and
@@ -440,7 +441,8 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
   const state: Record<string, GitStateEntry> = {};
   const reports: UpdateReport[] = [];
   let projectTrust: "regranted" | "untrusted" | undefined;
-  // Ctrl+C at a repo's consent prompt: the entries after it are not tried.
+  // Ctrl+C at a repo's consent prompt or the vault passphrase prompt: the
+  // entries after it are not tried.
   let cancelled = false;
   const buildCtx = (prepared?: PreparedGit): GitBuildContext => ({
     home,
@@ -582,6 +584,11 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
     });
     if (!prepared.ok) {
       failed(prepared.message);
+      // Ctrl+C at the vault passphrase prompt stops the run like the consent one.
+      if (prepared.cancelled) {
+        cancelled = true;
+        break;
+      }
       continue;
     }
     const listed = await listRemoteRefs(parsed.spec, prepared, tokenSecret, file.configDir !== undefined);

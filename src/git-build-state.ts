@@ -10,7 +10,7 @@
 // `.yaw-build.json` a repo ships means nothing here.
 
 import { readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { GIT_BUILD_SHA_LEN, GIT_BUILT_SUFFIX, gitBuildDir } from "./paths.js";
 import type { GitSource } from "./types.js";
 
@@ -42,10 +42,19 @@ function mtimeMs(file: string): number | null {
   }
 }
 
+/** `abs` relative to `base` (platform separators) when it is `base` itself
+ *  ("") or anywhere under it, else null. The one containment test for the
+ *  git build code. Only a whole ".." segment leaves `base`: a directory named
+ *  "..foo" is inside it. Across Windows drives relative() answers an absolute
+ *  path, which is outside too. */
+export function relativeInside(base: string, abs: string): string | null {
+  const rel = relative(base, abs);
+  return /^\.\.(?:[\\/]|$)/.test(rel) || isAbsolute(rel) ? null : rel;
+}
+
 function isFileInside(base: string, segments: string[]): boolean {
   const abs = resolve(base, ...segments);
-  const rel = relative(base, abs);
-  if (rel === "" || rel.startsWith("..") || /^[A-Za-z]:/.test(rel) || rel.startsWith("/")) return false;
+  if (!relativeInside(base, abs)) return false;
   try {
     return statSync(abs).isFile();
   } catch {

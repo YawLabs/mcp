@@ -4,6 +4,7 @@
 // real clone/install/build runs live in git-source-build.test.ts.
 
 import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
   existsSync,
@@ -19,16 +20,21 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { relativeInside } from "../git-build-state.js";
 import {
   buildGitSource,
   consentLines,
   detectPackageManager,
   GIT_CREDENTIALS_REFUSAL,
+  GIT_MISSING_MESSAGE,
   gitAuthMessage,
+  gitConsentPath,
   gitHostKeyMessage,
   hasRepoConsent,
+  inferredEntry,
   lifecycleScripts,
+  listRemoteRefs,
   normalizeRepoUrl,
   PNPM_FILTER_NAME_RE,
   parseGitSpec,
@@ -42,6 +48,8 @@ import {
   repoConfigFiles,
   resolvePmCommand,
   resolveRefIn,
+  revListCount,
+  runGit,
   scrubRepoUrlUserinfo,
   scrubUrlUserinfo,
   sweepStaging,
@@ -63,7 +71,22 @@ import {
   vaultCheckCorruptHint,
   vaultPath,
 } from "../secrets-vault.js";
+import { clearSessionVaultPassphrase } from "../upstream.js";
 import { fakeFinishedBuild } from "./git-fixture.js";
+
+// Pass-through spies (vi.mock is hoisted above the imports), so a case can
+// assert the mode writeAskpassHelper asks for on a platform whose disk does
+// not show it.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, chmodSync: vi.fn(actual.chmodSync), writeFileSync: vi.fn(actual.writeFileSync) };
+});
+// Likewise spawn, so a case can hand runGit a child killed by a signal on
+// every platform (Windows has no signal that ends a process with one).
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 
 let dir: string;
 
@@ -726,6 +749,82 @@ describe("readGitManifest (yaw-mcp.json)", () => {
   });
 });
 
+describe("relativeInside (the one containment test)", () => {
+  it("takes the base itself and anything under it, a ..-prefixed NAME included", () => {
+    expect(relativeInside(dir, dir)).toBe("");
+    expect(relativeInside(dir, join(dir, "a", "b"))).toBe(join("a", "b"));
+    expect(relativeInside(dir, join(dir, "..foo"))).toBe("..foo");
+    expect(relativeInside(dir, join(dir, "..foo", "x"))).toBe(join("..foo", "x"));
+  });
+
+  it("refuses a parent, a sibling and another drive", () => {
+    expect(relativeInside(dir, join(dir, ".."))).toBeNull();
+    expect(relativeInside(dir, join(dir, "..", "sibling"))).toBeNull();
+    if (process.platform === "win32") {
+      const other = dir.toUpperCase().startsWith("Z:") ? "Y:\\x" : "Z:\\x";
+      expect(relativeInside(dir, other)).toBeNull();
+    }
+  });
+
+  it("inferredEntry and repoConfigFiles see a ..-prefixed directory as inside", () => {
+    write("pkg/package.json", JSON.stringify({ name: "p", bin: "..bin/cli.js" }));
+    write("pkg/..bin/cli.js", "");
+    expect(inferredEntry(join(dir, "pkg"))).toBe("..bin/cli.js");
+    write("..sub/.npmrc", "node-options=--require ./x.js\n");
+    expect(repoConfigFiles(dir, join(dir, "..sub")).map((c) => c.label)).toContain("..sub/.npmrc");
+  });
+});
+
+describe("runGit failure shapes", () => {
+  it("marks a git that cannot be started, and only then is git reported missing", async () => {
+    // An empty PATH: the spawn itself fails, which is the one "not installed".
+    const env = { PATH: dir, Path: dir };
+    const r = await runGit(["--version"], { env, interactive: false });
+    expect(r).toMatchObject({ code: -1, spawnFailed: true });
+    const p = parseGitSpec("https://git.example/acme/x.git");
+    if (!p.ok) throw new Error(p.error);
+    const listed = await listRemoteRefs(p.spec, { run: { env, interactive: false }, secrets: {} });
+    expect(listed).toEqual({ ok: false, exitCode: 2, message: GIT_MISSING_MESSAGE });
+  });
+
+  it("a git killed by a signal is not reported as missing, and says what stopped it", async () => {
+    // A killed child closes with code null and a signal, usually with no
+    // stderr; once that read as code -1 with nothing said, i.e. "not installed".
+    const killed = (): ReturnType<typeof spawn> => {
+      const child = Object.assign(new EventEmitter(), { stdout: null, stderr: null });
+      setImmediate(() => child.emit("close", null, "SIGKILL"));
+      return child as unknown as ReturnType<typeof spawn>;
+    };
+    vi.mocked(spawn).mockImplementationOnce(killed);
+    const r = await runGit(["--version"], { env: process.env, interactive: false });
+    expect(r).toEqual({ code: -1, stdout: "", stderr: "git was stopped by SIGKILL" });
+    const p = parseGitSpec("https://git.example/acme/x.git");
+    if (!p.ok) throw new Error(p.error);
+    vi.mocked(spawn).mockImplementationOnce(killed);
+    const listed = await listRemoteRefs(p.spec, { run: { env: process.env, interactive: false }, secrets: {} });
+    expect(listed).toMatchObject({ ok: false, exitCode: 1 });
+    if (listed.ok) return;
+    expect(listed.message).not.toBe(GIT_MISSING_MESSAGE);
+    expect(listed.message).toContain("git was stopped by SIGKILL");
+  });
+
+  it("a git that ran and failed is not marked as missing", async () => {
+    const r = await runGit(["rev-parse", "--verify", "--quiet", "HEAD"], { env: process.env, interactive: false }, dir);
+    expect(r.code).not.toBe(0);
+    expect(r.spawnFailed).toBeUndefined();
+  });
+
+  it("revListCount takes only a clean count", () => {
+    expect(revListCount({ code: 0, stdout: "3\n" })).toBe(3);
+    expect(revListCount({ code: 0, stdout: "0\n" })).toBe(0);
+    // A failed or silent rev-list must not read as zero commits.
+    expect(revListCount({ code: 128, stdout: "" })).toBeUndefined();
+    expect(revListCount({ code: -1, stdout: "" })).toBeUndefined();
+    expect(revListCount({ code: 0, stdout: "" })).toBeUndefined();
+    expect(revListCount({ code: 0, stdout: "12abc\n" })).toBeUndefined();
+  });
+});
+
 describe("repo consent store", () => {
   it("is granted once per normalized repo URL", async () => {
     expect(hasRepoConsent("git@github.com:acme/x.git", dir)).toBe(false);
@@ -733,7 +832,9 @@ describe("repo consent store", () => {
     expect(hasRepoConsent("https://github.com/acme/x", dir)).toBe(true);
     expect(hasRepoConsent("ssh://git@github.com/acme/x.git", dir)).toBe(true);
     expect(hasRepoConsent("git@github.com:acme/y.git", dir)).toBe(false);
-    const stored = JSON.parse(readFileSync(join(gitRoot(dir), "consent.json"), "utf8"));
+    // The documented location (REMOVE_USAGE, the --yes help text).
+    expect(gitConsentPath(dir)).toBe(join(gitRoot(dir), "consent.json"));
+    const stored = JSON.parse(readFileSync(gitConsentPath(dir), "utf8"));
     expect(Object.keys(stored.repos)).toEqual(["github.com/acme/x"]);
   });
 });
@@ -1090,6 +1191,18 @@ describe("the GIT_ASKPASS helper", () => {
     writeAskpassHelper(dir);
     expect(statSync(askpass).mode & 0o700).toBe(0o700);
   });
+
+  it("asks for an executable mode on a rewrite too, not only at create (every platform)", () => {
+    // The decision behind the POSIX case above, which Windows cannot observe
+    // on disk: the create mode applies only to a new file, so a rewrite must
+    // chmod explicitly.
+    writeAskpassHelper(dir);
+    vi.mocked(chmodSync).mockClear();
+    vi.mocked(writeFileSync).mockClear();
+    const askpass = writeAskpassHelper(dir);
+    expect(vi.mocked(writeFileSync)).toHaveBeenCalledWith(askpass, expect.any(String), { mode: 0o700 });
+    expect(vi.mocked(chmodSync)).toHaveBeenCalledWith(askpass, 0o700);
+  });
 });
 
 describe("prepareGit", () => {
@@ -1130,6 +1243,7 @@ describe("prepareGit", () => {
     });
     afterEach(() => {
       lock();
+      clearSessionVaultPassphrase();
       if (saved === undefined) delete process.env.YAW_MCP_VAULT_PASSPHRASE;
       else process.env.YAW_MCP_VAULT_PASSPHRASE = saved;
     });
@@ -1179,7 +1293,84 @@ describe("prepareGit", () => {
       expect(r).toMatchObject({ ok: false, exitCode: 1 });
       if (r.ok) return;
       expect(r.message).toContain('the vault is locked, so the git token in secret "GH_READ" cannot be read');
-      expect(r.message).toContain("YAW_MCP_VAULT_PASSPHRASE");
+      // The suite runs with remembering off (vitest.config.ts), where
+      // `secrets unlock` refuses: only the passphrase is offered.
+      expect(r.message).toContain("Set YAW_MCP_VAULT_PASSPHRASE for this command.");
+      expect(r.message).not.toContain("secrets unlock");
+      expect(r.message).not.toContain("ghp_vaultvalue");
+    });
+
+    async function prepareAsking(interactive: boolean, answer: string | null | "cancelled") {
+      const p = parseGitSpec(HTTPS);
+      if (!p.ok) throw new Error(p.error);
+      const asked: string[] = [];
+      const r = await prepareGit(p.spec, "GH_READ", {
+        home: dir,
+        env: {},
+        interactive,
+        warn: () => {},
+        askPassphrase: async (name) => {
+          asked.push(name);
+          return answer;
+        },
+      });
+      return { r, asked };
+    }
+
+    it("asks for the passphrase on an interactive run and reads the token with it", async () => {
+      await seedVault({ GH_READ: "ghp_vaultvalue" });
+      const { r, asked } = await prepareAsking(true, PASS);
+      expect(asked).toEqual(["GH_READ"]);
+      if (!r.ok) throw new Error(r.message);
+      expect(r.run.token?.value).toBe("ghp_vaultvalue");
+    });
+
+    it("asks once per command: a typed passphrase serves every later entry", async () => {
+      // `update` / `sidecars install` prepare one entry at a time, and with
+      // remembering off nothing is sealed for the next entry to recall.
+      await seedVault({ GH_READ: "ghp_vaultvalue" });
+      const first = await prepareAsking(true, PASS);
+      const second = await prepareAsking(true, PASS);
+      expect(first.asked).toEqual(["GH_READ"]);
+      expect(second.asked).toEqual([]);
+      if (!second.r.ok) throw new Error(second.r.message);
+      expect(second.r.run.token?.value).toBe("ghp_vaultvalue");
+    });
+
+    it("never asks on a non-interactive run", async () => {
+      await seedVault({ GH_READ: "ghp_vaultvalue" });
+      const { r, asked } = await prepareAsking(false, PASS);
+      expect(asked).toEqual([]);
+      expect(r).toMatchObject({ ok: false, exitCode: 1 });
+    });
+
+    it("does not ask when the env passphrase opens the vault", async () => {
+      await seedVault({ GH_READ: "ghp_vaultvalue" });
+      process.env.YAW_MCP_VAULT_PASSPHRASE = PASS;
+      const { r, asked } = await prepareAsking(true, "unused");
+      expect(asked).toEqual([]);
+      expect(r.ok).toBe(true);
+    });
+
+    it("^C at the prompt is a cancelled failure (exit 130)", async () => {
+      await seedVault({ GH_READ: "ghp_vaultvalue" });
+      const { r } = await prepareAsking(true, "cancelled");
+      expect(r).toMatchObject({ ok: false, exitCode: 130, cancelled: true });
+    });
+
+    it("no answer at the prompt keeps the locked-vault failure", async () => {
+      await seedVault({ GH_READ: "ghp_vaultvalue" });
+      const { r } = await prepareAsking(true, null);
+      expect(r).toMatchObject({ ok: false, exitCode: 1 });
+      if (r.ok) return;
+      expect(r.message).toContain("the vault is locked");
+    });
+
+    it("a wrong typed passphrase fails without reading the token", async () => {
+      await seedVault({ GH_READ: "ghp_vaultvalue" });
+      const { r } = await prepareAsking(true, "not-the-passphrase");
+      expect(r).toMatchObject({ ok: false, exitCode: 1 });
+      if (r.ok) return;
       expect(r.message).not.toContain("ghp_vaultvalue");
     });
 
