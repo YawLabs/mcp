@@ -1615,6 +1615,10 @@ describe("runDoctor — registry cache", () => {
     // Lift the VITEST auto-skip, or it alone would skip the check and this
     // would pass with skipRegistryCheck deleted. Nothing can reach the
     // network even then: the fresh cache entry answers before any GET.
+    // Lifting it also un-sandboxes every other isTestSandbox() default the
+    // run reaches, so the COPIES reads (Yaw Terminal's real bundled pin and
+    // the package.json it names) and the oam probe are injected here, or the
+    // report would depend on what this machine has installed.
     vi.stubEnv("VITEST", "");
     try {
       await runDoctor({
@@ -1627,6 +1631,9 @@ describe("runDoctor — registry cache", () => {
         now: () => fixedNow,
         currentVersion: "0.40.0",
         skipRegistryCheck: true,
+        oamProbe: oamNotInstalled,
+        bundledPin: () => ({ state: "absent", pinPath: join(synthHome, "bundled-pin.json") }),
+        copyVersion: () => null,
       });
     } finally {
       vi.unstubAllEnvs();
