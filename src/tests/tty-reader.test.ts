@@ -184,11 +184,23 @@ describe("readLineFromTTY -- control bytes and echo", () => {
     expect(await readLineFromTTY(asStream(stdin), stream)).toBe("second");
   });
 
-  it("restores the previous raw mode on every exit", async () => {
-    const stdin = new FakeTTYStdin(["x\n"]);
-    await readLineFromTTY(asStream(stdin), fakeStdout().stream);
-    expect(stdin.rawModeCalls).toEqual([true, false]);
-    expect(stdin.isRaw).toBe(false);
+  it.each([
+    ["Enter", "x\n", "x"],
+    ["^C", "x\x03", CANCELLED],
+    ["^D", "x\x04", ""],
+  ])("restores the previous raw mode on the %s exit, whichever mode the caller left it in", async (_exit, typed, result) => {
+    // Cooked before the read: cooked after it.
+    const cooked = new FakeTTYStdin([typed]);
+    expect(await readLineFromTTY(asStream(cooked), fakeStdout().stream)).toBe(result);
+    expect(cooked.rawModeCalls).toEqual([true, false]);
+    expect(cooked.isRaw).toBe(false);
+    // Already raw (a caller that owns raw mode itself): still raw after it,
+    // not dropped to cooked behind the caller's back.
+    const raw = new FakeTTYStdin([typed]);
+    raw.isRaw = true;
+    expect(await readLineFromTTY(asStream(raw), fakeStdout().stream)).toBe(result);
+    expect(raw.rawModeCalls).toEqual([true, true]);
+    expect(raw.isRaw).toBe(true);
   });
 });
 
