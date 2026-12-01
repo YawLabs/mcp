@@ -14,7 +14,10 @@ import { collectStatus, parseStatusArgs, runStatus, STATUS_SCHEMA_VERSION, STATU
 // module boundary, only while `loaderFault.error` is set; every other call
 // passes straight through to the real loader (doctor-cmd.test.ts stages the
 // same fault the same way).
-const { loaderFault } = vi.hoisted(() => ({ loaderFault: { error: null as Error | null } }));
+const { loaderFault, gradesFault } = vi.hoisted(() => ({
+  loaderFault: { error: null as Error | null },
+  gradesFault: { error: null as Error | null },
+}));
 
 vi.mock("../local-bundles.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../local-bundles.js")>();
@@ -23,6 +26,18 @@ vi.mock("../local-bundles.js", async (importOriginal) => {
     return actual.loadLocalBundles(...args);
   };
   return { ...actual, loadLocalBundles };
+});
+
+// readGradesCache swallows its own read and parse failures, so its rejection
+// has no on-disk shape either; staged the same way, only while
+// `gradesFault.error` is set.
+vi.mock("../grades-cache.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../grades-cache.js")>();
+  const readGradesCache: typeof actual.readGradesCache = (...args) => {
+    if (gradesFault.error !== null) return Promise.reject(gradesFault.error);
+    return actual.readGradesCache(...args);
+  };
+  return { ...actual, readGradesCache };
 });
 
 // Every test runs against an isolated fake home so the developer's real
@@ -209,6 +224,20 @@ describe("status", () => {
     const io = captureIO();
     await runStatus({ home, cwd: home, env: {}, out: io.push, err: io.pushErr });
     expect(io.out.join("")).not.toContain("NaN");
+  });
+
+  it("keeps the config letter of a server namespaced `constructor` when the grade reader rejects", async () => {
+    // The catch fallback stands in for the cache, and a plain {} there would
+    // hand a bare index Object's constructor function: a truthy "audit" hit
+    // with no grade, blanking the catalog letter.
+    writeServers([{ namespace: "constructor", name: "Ctor", command: "npx", complianceGrade: "B" }]);
+    gradesFault.error = new Error("EIO: grades read failed");
+    try {
+      const payload = await collect();
+      expect(payload.servers[0]).toMatchObject({ grade: "B", gradeSource: "catalog", score: null, gradedAt: null });
+    } finally {
+      gradesFault.error = null;
+    }
   });
 
   it("keeps a malformed grades.json off stderr: the cache reads as empty", async () => {

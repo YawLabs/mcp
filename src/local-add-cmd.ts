@@ -2448,11 +2448,16 @@ export async function runList(opts: ListCommandOptions): Promise<AddCommandResul
   // the config one is what the catalog claimed at add time. A miss leaves
   // `s.complianceGrade` standing rather than blanking it. Applied to BOTH
   // --json and the table so the two surfaces agree. readGradesCache never
-  // throws -- a missing or garbled cache just means no overlay.
+  // throws -- a missing or garbled cache just means no overlay. Own-property
+  // reads, as status makes them: NAMESPACE_RE admits `constructor`, and on a
+  // plain object (the catch fallback, or an injected reader's map) a bare
+  // index found Object.prototype's member -- truthy, with no `.grade`, so the
+  // overlay blanked the entry's own letter.
   const gradesReader = opts.gradesReader ?? readGradesCache;
-  const grades = await gradesReader(home).catch(() => ({}) as GradesCache);
+  const grades = await gradesReader(home).catch(() => Object.create(null) as GradesCache);
+  const cachedGrade = (namespace: string) => (Object.hasOwn(grades, namespace) ? grades[namespace] : undefined);
   const graded: UpstreamServerConfig[] = servers.map((s) => {
-    const cached = grades[s.namespace];
+    const cached = cachedGrade(s.namespace);
     return cached ? { ...s, complianceGrade: cached.grade } : s;
   });
 
@@ -2475,7 +2480,7 @@ export async function runList(opts: ListCommandOptions): Promise<AddCommandResul
       // entry with its own raw keys even when the namespace is duplicated.
       const keys = rawEnvKeys.get(s.namespace)?.shift();
       if (keys !== undefined && keys.length > 0) entry.envKeys = keys;
-      const cached = grades[s.namespace];
+      const cached = cachedGrade(s.namespace);
       if (cached) {
         entry.complianceGradedAt = cached.gradedAt;
         if (cached.suiteVersion) entry.complianceSuiteVersion = cached.suiteVersion;
