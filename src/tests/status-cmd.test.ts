@@ -192,6 +192,44 @@ describe("status", () => {
     expect(payload.servers[0]).toMatchObject({ grade: null, gradeSource: null });
   });
 
+  it("reads a server namespaced `constructor` as never called, not as NaN%", async () => {
+    // NAMESPACE_RE admits `constructor`, and the learning map is a plain {}:
+    // a bare index with no row found Object's constructor function, and
+    // successRateOf turned it into NaN -- `NaN%` in the text table.
+    writeServers([{ namespace: "constructor", name: "Ctor", command: "npx", complianceGrade: "B" }]);
+    writeState({ version: STATE_SCHEMA_VERSION, savedAt: 1, learning: {}, packHistory: [] });
+    const payload = await collect();
+    expect(payload.servers[0]).toMatchObject({
+      calls: 0,
+      successRate: null,
+      lastUsedAt: null,
+      grade: "B",
+      gradeSource: "catalog",
+    });
+    const io = captureIO();
+    await runStatus({ home, cwd: home, env: {}, out: io.push, err: io.pushErr });
+    expect(io.out.join("")).not.toContain("NaN");
+  });
+
+  it("keeps a malformed grades.json off stderr: the cache reads as empty", async () => {
+    // readGradesCache's own warn reached process.stderr on every `status
+    // --json` poll, past the command's `err` sink.
+    writeServers([{ namespace: "gh", name: "GitHub", command: "npx", complianceGrade: "C" }]);
+    mkdirSync(yawMcpDir, { recursive: true });
+    writeFileSync(join(yawMcpDir, GRADES_FILENAME), "{ not json", "utf8");
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const io = captureIO();
+      const r = await runStatus({ home, cwd: home, env: {}, json: true, out: io.push, err: io.pushErr });
+      expect(r.exitCode).toBe(0);
+      expect(JSON.parse(io.out.join("")).servers[0]).toMatchObject({ grade: "C", gradeSource: "catalog" });
+      expect(stderr.mock.calls.map((c) => String(c[0])).filter((s) => s.includes("grades.json"))).toEqual([]);
+      expect(io.err).toEqual([]);
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   // --- unreadable config --------------------------------------------------
 
   it("exits 1 and says why when bundles.json exists but cannot be parsed", async () => {

@@ -50,6 +50,7 @@ vi.mock("../try-cmd.js", async (importOriginal) => {
 
 import { runDoctor as runDoctorUnstubbed } from "../doctor-cmd.js";
 import { ENTRY_NAME } from "../install-target-model.js";
+import { claudeCodeProjectKey } from "../install-targets.js";
 
 const oamNotInstalled = () => ({
   bin: null,
@@ -156,7 +157,8 @@ describe("runDoctor -- a throw in the JSON classifier past the parse", () => {
     // The parse and everything after it shared one catch that answered
     // MALFORMED, so this file -- which parses -- sent the user after a syntax
     // error that is not there. The TOML path already reported the same throw
-    // as `unreadable: launch check failed`.
+    // as `unreadable: launch check failed` -- now `checkFailed`, since the
+    // file WAS read (see the next describe).
     const command = join(synthHome, EXISTS_THROWS, "oam");
     writeFileSync(
       join(synthHome, ".claude.json"),
@@ -167,12 +169,13 @@ describe("runDoctor -- a throw in the JSON classifier past the parse", () => {
     const client = r.snapshot.clients.find((c) => c.clientId === "claude-code" && c.scope === "user");
     expect(client?.malformed).toBe(false);
     expect(client?.hasMcpEntry).toBe(true);
-    expect(client?.unreadable).toBe("launch check failed: injected exists failure");
+    expect(client?.unreadable).toBeNull();
+    expect(client?.checkFailed).toBe("launch check failed: injected exists failure");
     expect(cap.text()).not.toContain("JSON is malformed");
     expect(r.exitCode).toBe(2);
   });
 
-  it("reports a throw before the launch checks as unreadable, worded as a classify failure", async () => {
+  it("reports a throw before the launch checks as a failed check, worded as a classify failure", async () => {
     // The outer catch: everything past the parse that is not the launch
     // checks. Reached here through the blocked-container question, which is
     // asked only when the file holds no container -- hence no mcpServers key.
@@ -182,7 +185,51 @@ describe("runDoctor -- a throw in the JSON classifier past the parse", () => {
     const client = r.snapshot.clients.find((c) => c.clientId === "claude-code" && c.scope === "user");
     expect(client?.malformed).toBe(false);
     expect(client?.hasMcpEntry).toBe(false);
-    expect(client?.unreadable).toBe("could not classify the parsed file: injected classify failure");
+    expect(client?.unreadable).toBeNull();
+    expect(client?.checkFailed).toBe("could not classify the parsed file: injected classify failure");
     expect(cap.text()).not.toContain("JSON is malformed");
+  });
+});
+
+describe("runDoctor -- a failed check is doctor's fault, not the file's", () => {
+  it("says so on the CLIENTS line, with no permissions advice for a file it read", async () => {
+    // The throw rode in `unreadable`, so renderClientStatus printed "exists
+    // but could not be read (...) -- check the file and its permissions" over
+    // a file that was read and parsed.
+    const command = join(synthHome, EXISTS_THROWS, "oam");
+    writeFileSync(
+      join(synthHome, ".claude.json"),
+      JSON.stringify({ mcpServers: { [ENTRY_NAME]: { command, args: ["run", "--no-check", "x.js"] } } }),
+    );
+    const cap = captureOut();
+    const r = await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, err: () => {} });
+    expect(cap.text()).toContain(
+      "read, but doctor could not check this entry (launch check failed: injected exists failure) -- please report this as a yaw-mcp bug",
+    );
+    expect(cap.text()).not.toContain("could not be read");
+    expect(cap.text()).not.toContain("permissions, then rerun doctor");
+    // Still a cannot-vouch state for the exit gate, as before.
+    expect(r.snapshot.config.warnings.some((w) => w.includes("doctor could not check this entry"))).toBe(true);
+    expect(r.exitCode).toBe(2);
+  });
+
+  it("warns once per container, not once per file: two scopes' entries in one file stay two lines", async () => {
+    // Keyed as `unreadable` -- a FILE-level state -- the fold merged Claude
+    // Code's user and local rows on ~/.claude.json into one "(user, local)"
+    // line under the user row's wording, though each scope's own entry threw.
+    const command = join(synthHome, EXISTS_THROWS, "oam");
+    const entry = { command, args: ["run", "--no-check", "x.js"] };
+    writeFileSync(
+      join(synthHome, ".claude.json"),
+      JSON.stringify({
+        mcpServers: { [ENTRY_NAME]: entry },
+        projects: { [claudeCodeProjectKey(synthCwd)]: { mcpServers: { [ENTRY_NAME]: entry } } },
+      }),
+    );
+    const r = await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: () => {}, err: () => {} });
+    const local = r.snapshot.clients.find((c) => c.clientId === "claude-code" && c.scope === "local");
+    expect(local?.checkFailed).toBe("launch check failed: injected exists failure");
+    const lines = r.snapshot.config.warnings.filter((w) => w.includes("doctor could not check this entry"));
+    expect(lines.map((w) => /Claude Code \(([^)]*)\)/.exec(w)?.[1])).toEqual(["user", "local"]);
   });
 });

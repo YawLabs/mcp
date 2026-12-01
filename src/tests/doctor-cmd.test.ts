@@ -1004,6 +1004,66 @@ describe("runDoctor — STATE section", () => {
     expect(txt).toMatch(/last saved: +5m ago/);
   });
 
+  it("counts the rows of a file whose savedAt did not parse, on both surfaces, with the age unknown", async () => {
+    // persistence.ts maps a non-numeric savedAt to 0 and still loads every
+    // row, and the broker and `yaw-mcp status` use them. doctor gated on
+    // savedAt === 0 alone, so this file read as "no persisted state yet",
+    // zero counts and no RELIABILITY.
+    mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
+    const now = Date.now();
+    writeFileSync(
+      join(synthHome, ".yaw-mcp", STATE_FILENAME),
+      JSON.stringify({
+        version: STATE_SCHEMA_VERSION,
+        savedAt: "2026-11-01T00:00:00Z",
+        learning: { flaky: { dispatched: 10, succeeded: 2, lastUsedAt: now - 3 * 24 * 60 * 60 * 1000 } },
+        packHistory: [{ namespace: "flaky", toolName: "x", at: now - 1000 }],
+      }),
+    );
+    const cap = captureOut();
+    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, skipRegistryCheck: true });
+    const txt = cap.text();
+    expect(txt).not.toMatch(/no persisted state yet/);
+    expect(txt).toMatch(/last saved: +unknown\n/);
+    expect(txt).toMatch(/learning entries: +1/);
+    expect(txt).toMatch(/pack history entries: +1/);
+    expect(txt).toMatch(/RELIABILITY[^\n]*\n {2}flaky -- 10 calls, 20% success/);
+
+    const json = await runDoctor({
+      cwd: synthCwd,
+      home: synthHome,
+      env: {},
+      os: "linux",
+      out: () => {},
+      json: true,
+      skipRegistryCheck: true,
+    });
+    const parsed = JSON.parse(json.lines[0]);
+    expect(parsed.state).toMatchObject({ status: "ok", savedAt: null, learningEntries: 1, packHistoryEntries: 1 });
+    expect(parsed.reliability.map((r: { namespace: string }) => r.namespace)).toEqual(["flaky"]);
+  });
+
+  it("still calls a file with no savedAt and no rows fresh", async () => {
+    mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
+    writeFileSync(
+      join(synthHome, ".yaw-mcp", STATE_FILENAME),
+      JSON.stringify({ version: STATE_SCHEMA_VERSION, learning: {}, packHistory: [] }),
+    );
+    const cap = captureOut();
+    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, skipRegistryCheck: true });
+    expect(cap.text()).toMatch(/no persisted state yet/);
+    const json = await runDoctor({
+      cwd: synthCwd,
+      home: synthHome,
+      env: {},
+      os: "linux",
+      out: () => {},
+      json: true,
+      skipRegistryCheck: true,
+    });
+    expect(JSON.parse(json.lines[0]).state).toMatchObject({ savedAt: null, learningEntries: 0, packHistoryEntries: 0 });
+  });
+
   it("shows 'disabled via YAW_MCP_DISABLE_PERSISTENCE' and skips the file read", async () => {
     // Seed a state file so we can verify doctor doesn't read its contents.
     mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
@@ -4357,6 +4417,55 @@ describe("runDoctor — SECRET VAULT", () => {
 
     writeFileSync(join(synthHome, ".yaw-mcp", "secrets.json"), "{ not json at all");
     expect(await vaultBlock()).toMatchObject({ unreadable: expect.any(String), recovery: null, recoveryCreated: null });
+  });
+
+  it("reports vault load faults in its own words, never through loadVault's own stderr line", async () => {
+    // loadVault was called with no onWarning, so on each of these it wrote a
+    // server-worded `warning:` line straight to process.stderr -- past
+    // doctor's `err` sink, on every `doctor --json` poll -- for a fault the
+    // section reports itself.
+    writeBundlesWithRef();
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const run = async (json: boolean) => {
+        const cap = captureOut();
+        const r = await runDoctor({
+          cwd: synthCwd,
+          home: synthHome,
+          env: {},
+          os: "linux",
+          out: cap.out,
+          err: () => {},
+          json,
+          skipRegistryCheck: true,
+        });
+        return { text: cap.text(), vault: json ? JSON.parse(r.lines[0]).vault : null };
+      };
+
+      // A v2 vault whose check marker is malformed: loadVault drops it and
+      // the vault still loads. Nothing else in the section carries the fact.
+      writeLegacyVault(2, {});
+      const file = join(synthHome, ".yaw-mcp", "secrets.json");
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), check: "garbage" }));
+      expect((await run(true)).vault).toMatchObject({ checkMarkerIgnored: true, unreadable: null });
+      expect((await run(false)).text).toContain(
+        "  check:      verification marker malformed and ignored -- the vault still opens; the",
+      );
+
+      // A damaged recovery slot: the `recovery:` line already says so.
+      writeV3Fixture((v) => {
+        v.keyslots.recovery.kdf = "scrypt";
+      });
+      expect((await run(true)).vault).toMatchObject({ recovery: "malformed", checkMarkerIgnored: false });
+
+      // Not JSON: `entries: unreadable -- ...`, under the `file:` line.
+      writeFileSync(file, "{ not json at all");
+      expect((await run(true)).vault.unreadable).toMatch(/not valid JSON/);
+
+      expect(stderr.mock.calls.map((c) => String(c[0])).filter((s) => /vault|Vault/.test(s))).toEqual([]);
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   // The two JSON surfaces PROMISE the same value for the same bytes:

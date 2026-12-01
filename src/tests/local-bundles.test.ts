@@ -20,6 +20,7 @@ import {
   BUNDLES_LOCK_NAME,
   BUNDLES_LOCK_WAIT_MS,
   bundlesSignature,
+  isUserGlobalBundlesPath,
   jsonErrorLocation,
   loadLocalBundles,
   localBundlesPath,
@@ -130,6 +131,32 @@ async function writeTrustedProjectBundles(dir: string, content: unknown): Promis
 describe("localBundlesPath", () => {
   it("joins dir with the canonical filename", () => {
     expect(localBundlesPath("/some/dir")).toBe(join("/some/dir", BUNDLES_FILENAME));
+  });
+});
+
+describe("isUserGlobalBundlesPath", () => {
+  // The one answer status (config scope) and doctor (vault, git sections)
+  // share. status compared byte-exact and doctor resolved and case-folded, so
+  // a loader that returned the path in another spelling would have flipped
+  // status to "project" while doctor still said user-global.
+  const home = join(tmpdir(), "yaw-mcp-global-home");
+  const globalPath = localBundlesPath(join(home, CONFIG_DIRNAME));
+
+  it("is true for the user-global file, in any spelling that resolves to it", () => {
+    expect(isUserGlobalBundlesPath(globalPath, home)).toBe(true);
+    expect(isUserGlobalBundlesPath(join(home, CONFIG_DIRNAME, ".", BUNDLES_FILENAME), home)).toBe(true);
+    expect(isUserGlobalBundlesPath(join(home, "sub", "..", CONFIG_DIRNAME, BUNDLES_FILENAME), home)).toBe(true);
+  });
+
+  it.runIf(process.platform === "win32" || process.platform === "darwin")(
+    "folds case where the filesystem does",
+    () => {
+      expect(isUserGlobalBundlesPath(globalPath.toUpperCase(), home)).toBe(true);
+    },
+  );
+
+  it("is false for a project file", () => {
+    expect(isUserGlobalBundlesPath(localBundlesPath(join(home, "repo", CONFIG_DIRNAME)), home)).toBe(false);
   });
 });
 

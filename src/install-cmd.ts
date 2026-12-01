@@ -3371,6 +3371,11 @@ function statusFor(p: ClientProbeResult, rootPlan: RootDefaultPlan | null = null
   // row does not send the user to fix JSON that may be perfectly fine, and so
   // it does not fall through to "other-entries" as if the file had been read.
   if (p.unreadable) return `unreadable: ${p.unreadable}`;
+  // The bytes were read and parsed, but the probe's own check on the entry
+  // threw (ClientProbeResult.checkFailed). Not `unreadable`, which the legend
+  // defines as bytes that could not be read; and not a fall-through to an
+  // entry state the probe never finished deciding.
+  if (p.checkFailed) return `check failed: ${p.checkFailed}`;
   // ABOVE every entry state on purpose, `installed` included: the client
   // reads this file with JSON.parse and loads no server from it, so a row
   // saying "installed" would be naming an entry that is present and inert --
