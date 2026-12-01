@@ -246,6 +246,50 @@ describe("parseGrade", () => {
   });
 });
 
+describe("parseGrade: the bare-word fallback", () => {
+  it("does not read an ordinary mid-sentence `no` as the verdict", () => {
+    expect(parseGrade("Yes, the call succeeded with no errors")).toBe(1.0);
+    expect(parseGrade("The call succeeded with no errors reported")).toBeNull();
+    expect(parseGrade("There is no way to tell from this output")).toBeNull();
+  });
+
+  it("does not read a sentence-opening `No <noun>` as the verdict", () => {
+    expect(parseGrade("No errors were reported and the list came back")).toBeNull();
+  });
+
+  it("still accepts a verdict at a line edge or in the capitals the prompt asks for", () => {
+    expect(parseGrade("The tool returned the list.\nyes")).toBe(1.0);
+    expect(parseGrade("It returned an auth error, so the answer is no.")).toBe(0.0);
+    expect(parseGrade("Partial: half the rows came back")).toBe(0.5);
+    expect(parseGrade("It ran, but NO it did not help")).toBe(0.0);
+  });
+
+  it("accepts a line-opening verdict set off by a dash", () => {
+    expect(parseGrade("Yes - the tool returned the list")).toBe(1.0);
+    expect(parseGrade("Yes — it worked")).toBe(1.0);
+    expect(parseGrade("No—it returned an auth error")).toBe(0.0);
+    expect(parseGrade("Partial -- half the rows came back")).toBe(0.5);
+  });
+
+  it("does not read a hyphenated compound as a dash-separated verdict", () => {
+    expect(parseGrade("No-op completed and nothing changed")).toBeNull();
+    expect(parseGrade("Yes-or-no questions are not answered by this tool output")).toBeNull();
+  });
+});
+
+describe("parseGrade: bare verdicts wrapped in markdown or quotes", () => {
+  it("grades a bolded, blockquoted or quoted verdict word with no GRADE label", () => {
+    expect(parseGrade("**Yes**, the list came back")).toBe(1.0);
+    expect(parseGrade("The call returned an auth error.\n**No**")).toBe(0.0);
+    expect(parseGrade("> Partial: half the rows")).toBe(0.5);
+    expect(parseGrade('It returned an auth error, so the answer is "no".')).toBe(0.0);
+  });
+
+  it("still ignores a lowercase bolded word in the middle of a line", () => {
+    expect(parseGrade("The call returned **no** errors")).toBeNull();
+  });
+});
+
 describe("gradeOutcomeViaSampling", () => {
   const ctx = { toolName: "t", resultText: "r" };
 

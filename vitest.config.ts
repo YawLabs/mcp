@@ -36,6 +36,8 @@ const TIMING_SENSITIVE = [
   // Two "stays linear" budgets on the secret scrubber: elapsed time is the
   // only observable for a quadratic regex, so they are measured serialized.
   "src/tests/health-score.test.ts",
+  // The same class: the grader prompt's fence strip, timed over 400 KB.
+  "src/tests/reward-grader-linear.test.ts",
   // Spawns the real powershell.exe (DPAPI) against vault-remember.ts's store
   // deadline; in the parallel run the process start alone overran it.
   "src/tests/vault-remember-dpapi.test.ts",
