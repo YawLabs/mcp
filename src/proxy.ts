@@ -356,6 +356,45 @@ export function buildToolRoutes(
   return routes;
 }
 
+/** What a tool name a caller typed resolves to. */
+export type ToolInputResolution =
+  | { kind: "route"; wire: string }
+  | { kind: "ambiguous"; candidates: string[] }
+  | { kind: "unknown" };
+
+/** Resolve the tool name a caller passed to exec or tools/call to the wire
+ *  name it routes under. The served name is always `${namespace}_${upstream}`,
+ *  but discover's `known tools:` line and a server's own docs name the BARE
+ *  upstream tool (puppeteer's own tools are already called
+ *  `puppeteer_navigate`, served as `puppeteer_puppeteer_navigate`), so a model
+ *  that passes the name it was shown hit "Unknown tool" (#232).
+ *
+ *  A known route always wins unchanged, so no served name ever shifts meaning.
+ *  Otherwise `name` is taken as an INPUT ALIAS: the upstream name of a tool in
+ *  exactly one server's live or cached tool list (`inventory`: namespace ->
+ *  upstream tool names, the same sets buildToolRoutes builds from). It
+ *  resolves only when that server's wire name is a route of that server; two
+ *  or more owners are ambiguous and resolve to nothing, so a name that means
+ *  two tools never silently picks one. Callers run every deny check on the
+ *  RESOLVED wire name, so an alias cannot step around blockedTools. */
+export function resolveToolInput(
+  name: string,
+  routes: Map<string, ToolRoute>,
+  inventory: Iterable<[namespace: string, upstreamNames: readonly string[]]>,
+): ToolInputResolution {
+  if (routes.has(name)) return { kind: "route", wire: name };
+  const owners: string[] = [];
+  for (const [namespace, upstreamNames] of inventory) {
+    if (upstreamNames.includes(name) && !owners.includes(namespace)) owners.push(namespace);
+  }
+  if (owners.length > 1) return { kind: "ambiguous", candidates: owners.map((ns) => `${ns}_${name}`).sort() };
+  if (owners.length === 1) {
+    const wire = `${owners[0]}_${name}`;
+    if (routes.get(wire)?.namespace === owners[0]) return { kind: "route", wire };
+  }
+  return { kind: "unknown" };
+}
+
 /** One resources/list entry as this proxy publishes it. `title` and `_meta`
  *  are MCP 2025-06-18 passthrough fields -- see the forwarding note in the
  *  upstream loop below. */

@@ -2420,3 +2420,124 @@ describe("ConnectServer.start() -- the 2026-07-28 session", () => {
     });
   });
 });
+
+describe("ConnectServer -- a bare upstream tool name routes (#232)", () => {
+  // puppeteer's own tools are already called puppeteer_navigate etc., and the
+  // served name is always `${namespace}_${upstream}`, so the wire name is
+  // puppeteer_puppeteer_navigate. discover's `known tools:` line shows the
+  // bare name, and exec / tools/call used to answer "Unknown tool" for it --
+  // even for a cached-but-unloaded server exec promises to load on first use.
+  const learnedAt = Date.now() - 60_000;
+
+  function writeCache(toolCache: Record<string, string[]>): void {
+    writeState({
+      version: 2,
+      savedAt: Date.now(),
+      learning: {},
+      packHistory: [],
+      toolCache: Object.fromEntries(
+        Object.entries(toolCache).map(([ns, names]) => [ns, { tools: names.map((name) => ({ name })), learnedAt }]),
+      ),
+    });
+  }
+
+  /** Every upstream answers with its namespace and the upstream tool name it
+   *  was asked for, so a test can see which tool a call really reached. */
+  function echoUpstreams(toolsByNs: Record<string, string[]>): void {
+    vi.mocked(connectToUpstream).mockImplementation((async (config: UpstreamServerConfig) => {
+      const conn = fakeConnection(config, toolsByNs[config.namespace] ?? []);
+      (conn.client as { callTool: unknown }).callTool = vi.fn(async (req: { name: string }) => ({
+        content: [{ type: "text", text: `${config.namespace} ran ${req.name}` }],
+      }));
+      return conn;
+    }) as unknown as typeof connectToUpstream);
+  }
+
+  const PUPPETEER = ["puppeteer_navigate", "puppeteer_screenshot"];
+
+  it("discover names a tool that routes, exec loads the cached server on the bare name, and tools/call takes both", async () => {
+    writeBundles(synthHome, [serverEntry("puppeteer")]);
+    writeCache({ puppeteer: PUPPETEER });
+    echoUpstreams({ puppeteer: PUPPETEER });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    expect(spawnedNamespaces()).toEqual([]);
+
+    // discover still lists the server's own names, and its footer names the
+    // wire form with a worked example that is a real route.
+    const discover = priv.handleDiscover().content[0].text as string;
+    expect(discover).toContain("known tools: puppeteer_navigate, puppeteer_screenshot");
+    expect(discover).toContain("call one as <namespace>_<tool> (e.g. puppeteer_puppeteer_navigate)");
+    expect(priv.toolRoutes.get("puppeteer_puppeteer_navigate")).toMatchObject({ deferred: true });
+
+    // exec on the bare name discover showed: the cached server loads on first
+    // use and the upstream's own puppeteer_navigate runs.
+    const res = await priv.handleToolCall("mcp_connect_exec", {
+      steps: [{ id: "a", tool: "puppeteer_navigate", args: {} }],
+    });
+    const parsed = JSON.parse(res.content[0].text);
+    expect(parsed.ok).toBe(true);
+    expect(JSON.stringify(parsed)).toContain("puppeteer ran puppeteer_navigate");
+    expect(spawnedNamespaces()).toEqual(["puppeteer"]);
+
+    // After the load, tools/call through the real handler takes the wire name
+    // and the bare alias alike, and both reach the same upstream tool.
+    const call = priv.server._requestHandlers.get("tools/call");
+    const ctx = { mcpReq: { requestState: () => undefined } };
+    for (const name of ["puppeteer_puppeteer_screenshot", "puppeteer_screenshot"]) {
+      const out = await call({ method: "tools/call", params: { name, arguments: {} } }, ctx);
+      expect(out.isError).toBeFalsy();
+      expect(out.content[0].text).toBe("puppeteer ran puppeteer_screenshot");
+    }
+    // The served names did not move.
+    expect(priv.toolRoutes.has("puppeteer_puppeteer_navigate")).toBe(true);
+    expect(priv.toolRoutes.has("puppeteer_navigate")).toBe(false);
+  });
+
+  it("refuses a bare name two servers have, naming both wire names, and loads neither", async () => {
+    writeBundles(synthHome, [serverEntry("a"), serverEntry("b")]);
+    writeCache({ a: ["shared_tool", "only_a"], b: ["shared_tool"] });
+    echoUpstreams({ a: ["shared_tool", "only_a"], b: ["shared_tool"] });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+
+    const res = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "shared_tool", args: {} }] });
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toBe(
+      'exec: step "0": Tool "shared_tool" is ambiguous: more than one server has a tool by that name. Call it by its full name: a_shared_tool, b_shared_tool. No step ran.',
+    );
+    const direct = await priv.handleToolCall("shared_tool", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain("Call it by its full name: a_shared_tool, b_shared_tool.");
+    expect(spawnedNamespaces()).toEqual([]);
+
+    // A name only one of them has still resolves.
+    const unique = await priv.handleToolCall("only_a", {});
+    expect(unique.isError).toBeFalsy();
+    expect(unique.content[0].text).toBe("a ran only_a");
+  });
+
+  it("a blockedTools deny on the wire name also refuses the bare alias, before anything spawns", async () => {
+    writeBundles(synthHome, [serverEntry("puppeteer")]);
+    writeCache({ puppeteer: PUPPETEER });
+    echoUpstreams({ puppeteer: PUPPETEER });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    priv.profile = { path: "/synthetic/config.json", blockedTools: ["puppeteer_puppeteer_navigate"] };
+
+    const viaExec = await priv.handleToolCall("mcp_connect_exec", {
+      steps: [{ tool: "puppeteer_navigate", args: {} }],
+    });
+    expect(viaExec.isError).toBe(true);
+    expect(viaExec.content[0].text).toContain(
+      'exec: step "0": tool "puppeteer_puppeteer_navigate" is blocked by the "blockedTools" list',
+    );
+    const direct = await priv.handleToolCall("puppeteer_navigate", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain('Tool "puppeteer_puppeteer_navigate" is blocked');
+    expect(spawnedNamespaces()).toEqual([]);
+  });
+});

@@ -13,6 +13,7 @@ import {
   isRoutingFaultResult,
   type PromptRoute,
   type ResourceRoute,
+  resolveToolInput,
   routePromptGet,
   routeResourceRead,
   routeToolCall,
@@ -496,6 +497,47 @@ describe("buildToolList — cross-namespace name collisions", () => {
     connections.set("ns", conn);
     const tools = buildToolList(connections);
     expect(tools.filter((t) => t.name === metaName)).toHaveLength(1);
+  });
+});
+
+describe("resolveToolInput (#232)", () => {
+  const route = (namespace: string, originalName: string) => ({ namespace, originalName });
+  const routes = new Map([
+    ["puppeteer_puppeteer_navigate", route("puppeteer", "puppeteer_navigate")],
+    ["a_shared", route("a", "shared")],
+    ["b_shared", route("b", "shared")],
+    ["gh_list_prs", route("gh", "list_prs")],
+  ]);
+  const inventory: Array<[string, string[]]> = [
+    ["puppeteer", ["puppeteer_navigate"]],
+    ["a", ["shared"]],
+    ["b", ["shared"]],
+    ["gh", ["list_prs"]],
+  ];
+
+  it("returns a known route unchanged, so a served name never shifts", () => {
+    expect(resolveToolInput("gh_list_prs", routes, inventory)).toEqual({ kind: "route", wire: "gh_list_prs" });
+  });
+
+  it("resolves a bare upstream name only one server has to its wire name", () => {
+    expect(resolveToolInput("puppeteer_navigate", routes, inventory)).toEqual({
+      kind: "route",
+      wire: "puppeteer_puppeteer_navigate",
+    });
+    expect(resolveToolInput("list_prs", routes, inventory)).toEqual({ kind: "route", wire: "gh_list_prs" });
+  });
+
+  it("refuses a bare name two servers have, naming the candidates", () => {
+    expect(resolveToolInput("shared", routes, inventory)).toEqual({
+      kind: "ambiguous",
+      candidates: ["a_shared", "b_shared"],
+    });
+  });
+
+  it("does not resolve a name with no owner, or one whose wire name does not route to its owner", () => {
+    expect(resolveToolInput("nope", routes, inventory)).toEqual({ kind: "unknown" });
+    // "x" is in c's list but c_x has no route (shadowed, or filtered out).
+    expect(resolveToolInput("x", routes, [["c", ["x"]]])).toEqual({ kind: "unknown" });
   });
 });
 
