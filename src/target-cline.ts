@@ -15,8 +15,15 @@
 // says "json" rather than "jsonc" for exactly that reason, and the strict
 // adapter is what refuses a write into a file Cline could not read.
 
-import { isAbsolute, join, resolve } from "node:path";
-import { defineTarget, type ImportView, type PathBase, type SiteSpec } from "./install-target-model.js";
+import { isAbsolute, join } from "node:path";
+import {
+  defineTarget,
+  displayJoin,
+  envPathOverride,
+  type ImportView,
+  type PathBase,
+  type SiteSpec,
+} from "./install-target-model.js";
 
 /** The Cline VS Code extension's publisher.extension id, which names its
  *  globalStorage directory. One constant, because it appears in five paths. */
@@ -36,20 +43,6 @@ const CLINE_HOSTS = [
   { id: "cursor", label: "Cursor", dir: "Cursor" },
   { id: "windsurf", label: "Windsurf", dir: "Windsurf" },
 ] as const;
-
-/** Join display SEGMENTS with the target OS's separator, spelling a leading
- *  `~` as `%USERPROFILE%` on Windows like every other row's display strings.
- *
- *  Display is BUILT from the same segments the absolute path is built from,
- *  never derived by comparing the absolute path against the home prefix: that
- *  comparison is defeated by a forward-slash USERPROFILE, by a case-variant
- *  home, and by a sibling directory sharing the prefix -- which is why
- *  paths.ts owns the one helper that does it and nothing here re-rolls it. */
-function displayPath(base: PathBase, segments: readonly string[]): string {
-  const sep = base.os === "windows" ? "\\" : "/";
-  const head = segments[0] === "~" && base.os === "windows" ? "%USERPROFILE%" : segments[0];
-  return [head, ...segments.slice(1)].join(sep);
-}
 
 /** The directory an editor keeps its User/ tree in, per OS, as BOTH the
  *  absolute path and the display segments naming it, so the two cannot drift.
@@ -76,46 +69,34 @@ function editorRoot(base: PathBase, dirName: string): { dir: string; display: st
 
 /** The shared file's directory: `CLINE_MCP_SETTINGS_PATH` names the FILE
  *  outright, `CLINE_DATA_DIR` its data dir, `CLINE_DIR` the dir above that --
- *  Cline's own precedence. Values arrive verbatim from `readClientEnv` (empty
- *  already counts as unset); a surrounding-whitespace-only value is treated as
- *  unset here because a path made of spaces is not one the user can have
- *  meant. A RELATIVE value is resolved against the process cwd, the rule the
- *  Codex, Continue and typed rows apply to theirs (Cline itself hands each
- *  value to `path.resolve`, which does the same): used verbatim, a relative
- *  path made every consumer's `absolute` relative too, so install, doctor and
- *  heal each stat-ed it against their OWN cwd and could name three files.
+ *  Cline's own precedence. Each value goes through `envPathOverride`: a
+ *  whitespace-only value counts as unset, and a RELATIVE one is resolved
+ *  against the process cwd (Cline itself hands each value to `path.resolve`,
+ *  which does the same).
  *
  *  Cline's own `$HOME`-before-`%USERPROFILE%` rule is deliberately NOT
  *  mirrored on Windows: yaw-mcp resolves every client path from one `home`
  *  (os.homedir(), i.e. %USERPROFILE%), and forking that for one client would
  *  make install and doctor disagree on a box where the two differ. */
 function sharedSettingsFile(base: PathBase): { absolute: string; display: string } {
-  const trimmed = (v: string | undefined): string | undefined => {
-    const t = v?.trim();
-    return t && t.length > 0 ? t : undefined;
-  };
-  const absolutized = (v: string): string => (isAbsolute(v) ? v : resolve(v));
   // An env-directed path is shown VERBATIM, the `CLAUDE_CONFIG_DIR`
   // precedent: a `~` spelling would hide the redirect that put the file
   // somewhere else.
-  const exact = trimmed(base.env.clineMcpSettingsPath);
-  if (exact) {
-    const absolute = absolutized(exact);
-    return { absolute, display: absolute };
-  }
-  const dataDir = trimmed(base.env.clineDataDir);
+  const exact = envPathOverride(base.env.clineMcpSettingsPath);
+  if (exact) return { absolute: exact, display: exact };
+  const dataDir = envPathOverride(base.env.clineDataDir);
   if (dataDir) {
-    const absolute = join(absolutized(dataDir), "settings", SETTINGS_FILE);
+    const absolute = join(dataDir, "settings", SETTINGS_FILE);
     return { absolute, display: absolute };
   }
-  const clineDir = trimmed(base.env.clineDir);
+  const clineDir = envPathOverride(base.env.clineDir);
   if (clineDir) {
-    const absolute = join(absolutized(clineDir), "data", "settings", SETTINGS_FILE);
+    const absolute = join(clineDir, "data", "settings", SETTINGS_FILE);
     return { absolute, display: absolute };
   }
   return {
     absolute: join(base.home, ".cline", "data", "settings", SETTINGS_FILE),
-    display: displayPath(base, ["~", ".cline", "data", "settings", SETTINGS_FILE]),
+    display: displayJoin(base.os, ["~", ".cline", "data", "settings", SETTINGS_FILE]),
   };
 }
 
@@ -139,7 +120,7 @@ function clineSites(base: PathBase): SiteSpec[] {
       label: host.label,
       resolved: {
         absolute: join(storage, "settings", SETTINGS_FILE),
-        display: displayPath(base, [
+        display: displayJoin(base.os, [
           ...root.display,
           "User",
           "globalStorage",
