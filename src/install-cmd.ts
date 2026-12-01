@@ -3078,6 +3078,19 @@ export function parseInstallArgs(argv: string[]):
         error: `yaw-mcp install: --list reports every scope, so it cannot honor --scope. Drop --scope, or install a client at that scope.\n${USAGE}`,
       };
     }
+    // And for a cross-OS --list: listCrossOsPreview reads nothing and names
+    // each project row `<project folder>/...`, so a --project-dir would change
+    // no line of its output. Refuse it like --scope above rather than print a
+    // table that looks as if it used the folder.
+    if (opts.crossOsPreview && opts.projectDir !== undefined) {
+      return {
+        ok: false,
+        error:
+          `yaw-mcp install: --list --os ${opts.os} only names ${opts.os}'s config paths (project rows read ` +
+          `\`<project folder>/...\`) and inspects nothing, so it cannot honor --project-dir. Drop --project-dir, ` +
+          `or run \`yaw-mcp install --list --project-dir <path>\` on the ${opts.os} machine itself.\n${USAGE}`,
+      };
+    }
     // --all plans its own scope per client (user where available), so an
     // explicit --scope would be silently discarded for every client but
     // the project-only ones. Refuse instead of ignoring: a flag that is

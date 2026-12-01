@@ -8348,6 +8348,21 @@ describe("install --list --os <another OS>", () => {
     expect(dry.ok && dry.options.crossOsPreview).toBeUndefined();
   });
 
+  it("refuses --project-dir, which the preview cannot use, and keeps it for a same-OS --list", () => {
+    // The preview names every project row `<project folder>/...` and reads
+    // nothing, so the folder changed no output line: accepted and dropped.
+    const foreign = parseInstallArgs(["--list", "--os", other, "--project-dir", "/repo"]);
+    expect(foreign.ok).toBe(false);
+    if (!foreign.ok) {
+      expect(foreign.error).toContain("cannot honor --project-dir");
+      expect(foreign.error).toContain(`on the ${other} machine itself`);
+    }
+    const native = parseInstallArgs(["--list", "--os", CURRENT_OS, "--project-dir", "/repo"]);
+    expect(native.ok && native.options.projectDir).toBe("/repo");
+    const plain = parseInstallArgs(["--list", "--project-dir", "/repo"]);
+    expect(plain.ok && plain.options.projectDir).toBe("/repo");
+  });
+
   it("names each file in the listed OS's spelling and reports no status for it", async () => {
     // An entry at the host-shaped path the old table probed for that OS: the
     // ordinary --list (the test seam, no crossOsPreview) calls it installed.
