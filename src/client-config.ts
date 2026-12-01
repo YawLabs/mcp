@@ -127,10 +127,24 @@ export function containerNounFor(syntax: SyntaxName): string {
  *  it can be any size). One function for install-cmd.ts and doctor-cmd.ts,
  *  which used to hold a hand-twinned copy each. */
 export function spellRootValue(value: unknown, syntax: SyntaxName): string {
+  if (!isRootScalar(value)) return Array.isArray(value) ? describeValueShape(value) : containerNounFor(syntax);
   if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") return String(value);
   if (value instanceof Date) return value.toISOString();
-  return Array.isArray(value) ? describeValueShape(value) : containerNounFor(syntax);
+  return String(value);
+}
+
+/** Whether spellRootValue SPELLS `value` rather than naming its shape: the
+ *  one scalar test, so install's by-hand step (keptRootStep) cannot drift from
+ *  the spelling it follows -- a kind spelled as a scalar but handed the
+ *  shape's delete-and-rewrite step, or the other way round. */
+export function isRootScalar(value: unknown): value is string | number | bigint | boolean | Date {
+  return (
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "bigint" ||
+    typeof value === "boolean" ||
+    value instanceof Date
+  );
 }
 
 /** Where a top-level line goes when the user adds it by hand. In TOML a

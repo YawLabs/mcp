@@ -27,8 +27,10 @@ import {
   parseInstallArgs,
   parseUninstallArgs,
   removePermissionsAllow,
+  resolveInstallSite,
   runInstall,
   runUninstall,
+  samePathKey,
   summarizeBundles,
   TOKEN_FLAG_DEPRECATION,
 } from "../install-cmd.js";
@@ -39,6 +41,7 @@ import {
   CURRENT_OS,
   ENTRY_NAME,
   INSTALL_TARGETS,
+  type InstallClientId,
   type InstallOS,
   LEGACY_ENTRY_NAMES,
   resolveInstallPath,
@@ -8341,5 +8344,151 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
     ]);
     // Read-only: the listing never touches the file it describes.
     expect(readFileSync(mcpJson(), "utf8")).toBe(commented);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Full-pass follow-ups for the install command (#235).
+// ---------------------------------------------------------------------------
+
+describe("samePathKey -- case folds where the default filesystem folds it", () => {
+  it("folds on win32 and darwin, and stays byte-exact on linux", () => {
+    // RED with the win32-only fold: on macOS `--project-dir /users/me` and a
+    // home of `/Users/me` name one settings.json, and uninstall compared them
+    // as two -- the grant-revoked bug a lowercase drive letter caused on win32.
+    for (const platform of ["win32", "darwin"] as const) {
+      expect(samePathKey("/Users/me/.claude/settings.json", platform), platform).toBe(
+        samePathKey("/users/ME/.claude/settings.json", platform),
+      );
+    }
+    expect(samePathKey("/Users/me/.claude/settings.json", "linux")).not.toBe(
+      samePathKey("/users/me/.claude/settings.json", "linux"),
+    );
+  });
+});
+
+describe("install --list --os <another OS>", () => {
+  const other: InstallOS = CURRENT_OS === "linux" ? "macos" : "linux";
+
+  it("is marked by the parser, and only for --list with a foreign --os", () => {
+    const foreign = parseInstallArgs(["--list", "--os", other]);
+    expect(foreign.ok && foreign.options.crossOsPreview).toBe(true);
+    const native = parseInstallArgs(["--list", "--os", CURRENT_OS]);
+    expect(native.ok && native.options.crossOsPreview).toBeUndefined();
+    const plain = parseInstallArgs(["--list"]);
+    expect(plain.ok && plain.options.crossOsPreview).toBeUndefined();
+    // A cross-OS --dry-run preview of one client is not a --list.
+    const dry = parseInstallArgs(["claude-code", "--os", other, "--dry-run"]);
+    expect(dry.ok && dry.options.crossOsPreview).toBeUndefined();
+  });
+
+  it("names each file in the listed OS's spelling and reports no status for it", async () => {
+    // An entry at the host-shaped path the old table probed for that OS: the
+    // ordinary --list (the test seam, no crossOsPreview) calls it installed.
+    const seeded = await runInstall({
+      clientId: "claude-code",
+      scope: "user",
+      os: other,
+      home: synthHome,
+      io: captureIo().io,
+      oamProbe: OAM_ABSENT,
+    });
+    expect(seeded.exitCode).toBe(0);
+    const parsed = parseInstallArgs(["--list", "--os", other]);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const cap = captureIo();
+    const r = await runInstall({ ...parsed.options, home: synthHome, cwd: synthCwd, io: cap.io });
+    expect(r.exitCode).toBe(0);
+    expect(r.written).toEqual([]);
+    const out = cap.stdout();
+    // RED without the crossOsPreview branch: the headline counted this
+    // machine's files as the other OS's, and the row read "installed".
+    expect(out.split("\n")[0]).toBe(
+      `Not inspected: these are the ${other} config paths, and this machine is ${CURRENT_OS} -- --list reads ` +
+        "only the machine it runs on, so it cannot say which of them have yaw-mcp configured. Run " +
+        `\`yaw-mcp install --list\` on the ${other} machine itself.`,
+    );
+    expect(out).not.toContain("client scopes have yaw-mcp configured");
+    expect(listRow(out, "Claude Code", "user")).toEqual(["Claude Code", "user", "~/.claude.json", "not inspected"]);
+    expect(out).not.toMatch(/\binstalled\b/);
+    expect(cap.stderr()).toBe("");
+  });
+});
+
+describe("install over an identical entry when the permissions grant cannot be written", () => {
+  it("does not close on `Nothing to do`, and still exits 0", async () => {
+    const settingsPath = join(synthHome, ".claude", "settings.json");
+    const opts = {
+      clientId: "claude-code" as const,
+      scope: "user" as const,
+      os: "linux" as const,
+      home: synthHome,
+      oamProbe: OAM_ABSENT,
+    };
+    expect((await runInstall({ ...opts, io: captureIo().io })).exitCode).toBe(0);
+    // The entry stays; only the grant is gone -- the state doctor sends users
+    // to install to fix.
+    writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: [] } }, null, 2));
+    atomicWriteSeam.beforeWrite = (path) => {
+      if (path === settingsPath) throw new Error("EPERM: operation not permitted");
+    };
+    const cap = captureIo();
+    const r = await runInstall({ ...opts, io: cap.io });
+    expect(r.exitCode).toBe(0);
+    expect(r.written).toEqual([]);
+    expect(cap.stderr()).toContain(`warning -- failed to patch ${settingsPath}: EPERM: operation not permitted`);
+    // RED with the old close: the run warned, then said the client was
+    // already configured.
+    expect(cap.stdout()).not.toContain("Nothing to do");
+    expect(cap.stdout()).toContain(
+      "\nNothing written: the Claude Code (user) entry is already in place, but the " +
+        `${CLAUDE_CODE_ALLOW_PATTERN} grant was not added to permissions.allow (see the warning above).\n`,
+    );
+  });
+});
+
+describe("install --all --dry-run", () => {
+  it("opens in the conditional, like every other line of the preview", async () => {
+    const cap = captureIo();
+    const r = await runInstall({
+      all: true,
+      dryRun: true,
+      os: "linux",
+      home: synthHome,
+      cwd: synthCwd,
+      io: cap.io,
+      oamProbe: OAM_ABSENT,
+    });
+    expect(r.exitCode).toBe(0);
+    expect(r.written).toEqual([]);
+    expect(cap.stdout().split("\n")[0]).toMatch(/^Dry run: previewing install into \d+ clients?\.\.\.$/);
+    expect(cap.stdout()).not.toContain("Installing into");
+  });
+});
+
+describe("resolveInstallSite -- an unknown client", () => {
+  it("names the verb it ran under and prints no other verb's usage", () => {
+    // RED with install's synopsis appended whatever `cmd` was: a direct
+    // uninstall caller got `Usage: yaw-mcp install ...` under its own name.
+    for (const cmd of ["install", "uninstall", "import"] as const) {
+      const lines: string[] = [];
+      const plan = resolveInstallSite(cmd, { clientId: "no-such-client" as unknown as InstallClientId }, (s) =>
+        lines.push(s),
+      );
+      expect(plan, cmd).toBeNull();
+      expect(lines, cmd).toEqual([`yaw-mcp ${cmd}: unknown client no-such-client`]);
+    }
+  });
+});
+
+describe("uninstall --help", () => {
+  it("explains the confirmation flags and the exit codes a script branches on", () => {
+    const r = parseUninstallArgs(["--help"]);
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.error).toContain("declining is\n  exit 1, Ctrl+C exit 130. Without a TTY it refuses (exit 2)");
+    expect(r.error).toContain("--force, --yes, -y  Remove without asking.");
+    expect(r.error).toContain("--dry-run           Print what WOULD be removed");
   });
 });

@@ -96,6 +96,7 @@ import {
   decodeClientConfigBytes,
   type EntryTransform,
   effectiveConfigFormat,
+  isRootScalar,
   normalizeEntry,
   planRootDefaults,
   type RootDefaultValue,
@@ -4968,13 +4969,8 @@ function probeRootDefaults(
       continue;
     }
     // spellRootValue's own scalar test, so every value it names by its shape
-    // gets the shape step (install's loop makes the same split).
-    const scalar =
-      typeof value === "string" ||
-      typeof value === "number" ||
-      typeof value === "bigint" ||
-      typeof value === "boolean" ||
-      value instanceof Date;
+    // gets the shape step (install's keptRootStep makes the same split).
+    const scalar = isRootScalar(value);
     out.push({
       ...base,
       state: "refused",

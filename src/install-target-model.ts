@@ -14,7 +14,12 @@
 // "./install-target-model.js"`), so every pre-existing
 // `from "./install-targets.js"` import path keeps resolving to the same names.
 // Nothing here reads the environment or the filesystem except
-// `resolveAppDataDir`, which exists to be the ONE reader of %APPDATA%.
+// `resolveAppDataDir`, which exists to be the ONE place that CHOOSES the
+// %APPDATA% directory a run resolves against. It is not the only code that
+// sees the variable: `readClientEnv` (client-config.ts) also reports it raw as
+// `ClientEnvValues.appData`, which locationEnvHint reads only to NAME
+// %APPDATA% when it is what put a file where a write failed -- never to pick
+// a path.
 
 import { homedir } from "node:os";
 import { join } from "node:path";

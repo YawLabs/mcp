@@ -99,6 +99,7 @@ import {
   containerNounFor,
   describeValueShape,
   type EntryTransform,
+  isRootScalar,
   planRootDefaults,
   previewRootDefaults,
   type RootDefaultPlan,
@@ -214,6 +215,14 @@ export interface InstallCommandOptions {
   skipYawMcpConfig?: boolean;
   /** Read-only: enumerate clients and show which scopes already host a yaw-mcp entry. */
   listOnly?: boolean;
+  /** Set by parseInstallArgs alone, for `--list --os <another OS>`: the table
+   *  names each row's file and says it was not inspected, reporting no status.
+   *  This machine's host-shaped path for another OS is not the file that OS's
+   *  client reads, so "not installed" over it would be a wrong answer -- the
+   *  same reason as UninstallCommandOptions.crossOsPreview. A direct caller
+   *  that passes a foreign `os` with its own `home` (the test seam) leaves
+   *  this unset and gets the ordinary table. */
+  crossOsPreview?: boolean;
   /** Install into every client yaw-mcp supports on this OS in one shot. */
   all?: boolean;
   /** Override for tests; defaults to homedir(). */
@@ -385,17 +394,11 @@ function keptRootShapeStep(syntax: SyntaxName): string {
 
 /** The step a message about a kept top-level value ends with:
  *  KEPT_ROOT_VALUE_STEP for a scalar, keptRootShapeStep for an array or a
- *  table. The scalar test is spellRootValue's own, so every value it names by
- *  its shape gets the shape step. Shared by install's note and warning and by
- *  --list's note, so the two surfaces end the same way. */
+ *  table. The scalar test is spellRootValue's own (isRootScalar), so every
+ *  value it names by its shape gets the shape step. Shared by install's note
+ *  and warning and by --list's note, so the two surfaces end the same way. */
 function keptRootStep(value: unknown, syntax: SyntaxName): string {
-  const scalar =
-    typeof value === "string" ||
-    typeof value === "number" ||
-    typeof value === "bigint" ||
-    typeof value === "boolean" ||
-    value instanceof Date;
-  return scalar ? KEPT_ROOT_VALUE_STEP : keptRootShapeStep(syntax);
+  return isRootScalar(value) ? KEPT_ROOT_VALUE_STEP : keptRootShapeStep(syntax);
 }
 
 /** The by-hand step for our entry in a spelling the file's adapter will not
@@ -455,26 +458,6 @@ function logInstallTail(
     "  Add one with `yaw-mcp add <slug>` (browse the catalog at https://yaw.sh/mcp/catalog/); it lands in " +
       `${bundles.path}, and a running yaw-mcp picks it up on its next mcp_connect_* call -- no client restart.`,
   );
-}
-
-/** %APPDATA% for this run, resolved in ONE place and threaded to
- *  resolveInstallPath (which reads no environment of its own).
- *
- *  Precedence: the explicit override; else a `home` override owns it, so a
- *  synthetic home cannot escape into the real process.env.APPDATA (see
- *  InstallCommandOptions.appData); else the machine's, which means the ambient
- *  %APPDATA% ahead of `<homedir()>/AppData/Roaming`. That last step is the
- *  load-bearing one: Windows lets %APPDATA% be redirected (roaming profiles,
- *  folder redirection) away from `<home>\AppData\Roaming`, and Claude Desktop
- *  reads the redirected location. Deriving it from HOME instead named a file
- *  the app never reads.
- *
- *  Shared by the write path and `--list` deliberately: spelled out separately,
- *  the two surfaces drifted into disagreeing about where claude-desktop's
- *  config lives on Windows -- install wrote the real one while --list reported
- *  the HOME-derived one. */
-function resolveAppData(opts: { appData?: string; home?: string }): string | undefined {
-  return resolveAppDataDir({ appData: opts.appData, home: opts.home });
 }
 
 export interface InstallResult {
@@ -785,7 +768,10 @@ export function resolveInstallSite(
 } | null {
   const target = INSTALL_TARGETS.find((t) => t.clientId === opts.clientId);
   if (!target) {
-    err(`yaw-mcp ${cmd}: unknown client ${opts.clientId}\n${USAGE}`);
+    // No usage text: `cmd` may be uninstall or import, and install's synopsis
+    // under their name would be the wrong one. The CLI never gets here -- each
+    // verb's parser validates through resolveClientArg and prints its own.
+    err(`yaw-mcp ${cmd}: unknown client ${opts.clientId}`);
     return null;
   }
 
@@ -886,7 +872,9 @@ export function resolveInstallSite(
       scope,
       os,
       home: opts.home,
-      appData: resolveAppData(opts),
+      // The one place that chooses %APPDATA% (a redirected one included), as
+      // --list and rowResolveArgs ask it, so the three name the same file.
+      appData: resolveAppDataDir({ appData: opts.appData, home: opts.home }),
       projectDir,
       claudeConfigDir: opts.claudeConfigDir,
       // A MODULAR row resolves its own path from these (Zed's
@@ -2169,6 +2157,10 @@ export async function runInstall(opts: InstallCommandOptions): Promise<InstallRe
   // Claude Code: merge permissions.allow into settings.json so tool
   // calls don't prompt. Best-effort: any failure here is logged but does
   // NOT fail the overall install — the launch entry is already written.
+  // `grantNotAdded` records a patch that was due and did not land, for the
+  // no-op close below: without it, a run whose only pending change was the
+  // grant warned and then called the client "already configured".
+  let grantNotAdded = false;
   for (const settingsPatch of settingsPatches) {
     if (!settingsPatch.changed) continue;
     // The same read-modify-write race the client config is guarded against
@@ -2185,6 +2177,7 @@ export async function runInstall(opts: InstallCommandOptions): Promise<InstallRe
       err(
         `yaw-mcp install: warning -- ${settingsPatch.path} changed while install was running (another process wrote it); left unchanged. Add "${CLAUDE_CODE_ALLOW_PATTERN}" to permissions.allow by hand, or you may be re-prompted for each yaw-mcp tool call.`,
       );
+      grantNotAdded = true;
     } else {
       try {
         await atomicWriteFile(settingsPatch.path, settingsPatch.nextJson);
@@ -2196,6 +2189,7 @@ export async function runInstall(opts: InstallCommandOptions): Promise<InstallRe
         err(
           `yaw-mcp install: warning -- failed to patch ${settingsPatch.path}: ${(e as Error).message}. You may be re-prompted for each yaw-mcp tool call; add "${CLAUDE_CODE_ALLOW_PATTERN}" to permissions.allow to silence.`,
         );
+        grantNotAdded = true;
       }
     }
   }
@@ -2212,17 +2206,29 @@ export async function runInstall(opts: InstallCommandOptions): Promise<InstallRe
   });
   if (freshNote !== null) log(freshNote);
 
-  // Nothing changed on disk: the entry already matched and no legacy trim or
-  // permissions patch was pending. "Restart it to pick up the new MCP server"
-  // would be advice for a write that did not happen -- and the whole point of
-  // this path is that a setup script can re-run install without doing (or
-  // being told to do) anything.
+  // Nothing changed on disk: the entry already matched, and nothing else was
+  // pending or the one thing that was -- the permissions.allow grant -- did not
+  // land. "Restart it to pick up the new MCP server" would be advice for a
+  // write that did not happen -- and the whole point of this path is that a
+  // setup script can re-run install without doing (or being told to do)
+  // anything.
   //
   // Returned ABOVE `target.notes`, not below it: every one of those notes ends
   // in "Restart the app after editing", which on a no-op run is an instruction
   // to react to an edit that did not happen -- the same class of untrue claim
   // the buffered Runtime lines avoid.
   if (written.length === 0) {
+    // A grant that was due and not written is not "already configured": doctor
+    // sends users here precisely to add it. Still exit 0 -- the patch is
+    // best-effort and the entry is in place -- but the close says what is
+    // missing, under the warning that said why.
+    if (grantNotAdded) {
+      log(
+        `\nNothing written: the ${target.label} (${scope}) entry is already in place, but the ` +
+          `${CLAUDE_CODE_ALLOW_PATTERN} grant was not added to permissions.allow (see the warning above).`,
+      );
+      return { written, wouldWrite: [], messages, exitCode: 0 };
+    }
     // The dry-run preview's spelling, scope included: one line for a script to
     // match whichever path a no-op took.
     log(`\nNothing to do: ${target.label} (${scope}) is already configured.`);
@@ -2406,9 +2412,7 @@ function yawFreshPaneNote(args: {
   const { label, clientId } = args.target;
   // The command that writes the same thing from a normal shell: the default
   // scope needs no flag, any other names itself and the project it resolved.
-  const projectFlag =
-    args.projectDir === undefined ? "" : ` --project-dir ${quoteArgForDisplay(args.projectDir) ?? args.projectDir}`;
-  const scopeFlags = args.scope === "user" ? "" : ` --scope ${args.scope}${projectFlag}`;
+  const scopeFlags = reinstallScopeFlags(args.target, args.scope, args.projectDir);
   const again = `Run \`yaw-mcp install ${clientId}${scopeFlags}\` from a normal shell to keep`;
   if (!entryInOverlay && overlayPatch !== undefined) {
     return (
@@ -3022,6 +3026,12 @@ export function parseInstallArgs(argv: string[]):
         `junk tree. Add --dry-run to preview, or run install on the ${opts.os} machine itself.`,
     };
   }
+  // `--list` stays accepted for another OS, but every probe it makes reads
+  // THIS machine's disk at a host-shaped path, so a STATUS column over it would
+  // report on files that OS's clients never read. Marked here, as uninstall's
+  // --dry-run is, so runInstallList prints the paths and says they were not
+  // inspected; runInstall keeps its any-os/home test seam.
+  if (opts.os && opts.os !== CURRENT_OS && opts.listOnly) opts.crossOsPreview = true;
 
   // --list and --all skip the positional-client requirement. They apply
   // across every configured client on the current OS. Passing both +
@@ -3146,8 +3156,12 @@ async function runInstallList(
     // reports on a file install never writes: an env-redirected client would
     // show "not installed" beside an entry sitting at the redirected path.
     clientEnv: opts.clientEnv,
-    appData: resolveAppData(opts),
+    // Through the one resolver the write path uses (resolveInstallSite): the
+    // two surfaces once disagreed about where claude-desktop's config lives on
+    // a Windows box with %APPDATA% redirected.
+    appData: resolveAppDataDir({ appData: opts.appData, home: opts.home }),
   };
+  if (opts.crossOsPreview) return listCrossOsPreview(where, log, messages);
   // Every copy of each slot's config that this machine has, one row per copy
   // (`allSites`): install and uninstall act on all of Cline's per-editor
   // copies, so a list of the shared file alone hid the ones they also write.
@@ -3191,27 +3205,7 @@ async function runInstallList(
   const available = [...slots.values()].filter((s) => s.available).length;
   log(`${installed}/${available} client scopes have yaw-mcp configured on ${os}.`);
   log("");
-
-  const widths = {
-    client: Math.max("CLIENT".length, ...rows.map((r) => r.client.length)),
-    scope: Math.max("SCOPE".length, ...rows.map((r) => r.scope.length)),
-    path: Math.max("PATH".length, ...rows.map((r) => r.path.length)),
-    status: Math.max("STATUS".length, ...rows.map((r) => r.status.length)),
-  };
-  const header =
-    `  ${"CLIENT".padEnd(widths.client)}  ` +
-    `${"SCOPE".padEnd(widths.scope)}  ` +
-    `${"PATH".padEnd(widths.path)}  ` +
-    `${"STATUS".padEnd(widths.status)}`;
-  log(header);
-  for (const r of rows) {
-    log(
-      `  ${r.client.padEnd(widths.client)}  ` +
-        `${r.scope.padEnd(widths.scope)}  ` +
-        `${r.path.padEnd(widths.path)}  ` +
-        `${r.status.padEnd(widths.status)}`,
-    );
-  }
+  logListTable(rows, log);
   log("");
   // An entry found under the OTHER drive-letter spelling of this directory's
   // projects[] key. The STATUS column can only carry a marker, so the key
@@ -3244,6 +3238,91 @@ async function runInstallList(
   return { written: [], wouldWrite: [], messages, exitCode: 0 };
 }
 
+/** One `--list` table row, as printed. */
+interface ListRow {
+  client: string;
+  scope: string;
+  path: string;
+  status: string;
+}
+
+/** The `--list` table: a header and one padded line per row. */
+function logListTable(rows: readonly ListRow[], log: (s: string) => void): void {
+  const widths = {
+    client: Math.max("CLIENT".length, ...rows.map((r) => r.client.length)),
+    scope: Math.max("SCOPE".length, ...rows.map((r) => r.scope.length)),
+    path: Math.max("PATH".length, ...rows.map((r) => r.path.length)),
+    status: Math.max("STATUS".length, ...rows.map((r) => r.status.length)),
+  };
+  const header =
+    `  ${"CLIENT".padEnd(widths.client)}  ` +
+    `${"SCOPE".padEnd(widths.scope)}  ` +
+    `${"PATH".padEnd(widths.path)}  ` +
+    `${"STATUS".padEnd(widths.status)}`;
+  log(header);
+  for (const r of rows) {
+    log(
+      `  ${r.client.padEnd(widths.client)}  ` +
+        `${r.scope.padEnd(widths.scope)}  ` +
+        `${r.path.padEnd(widths.path)}  ` +
+        `${r.status.padEnd(widths.status)}`,
+    );
+  }
+}
+
+/** `--list --os <another OS>`, as the parser marked it (crossOsPreview). The
+ *  ordinary table cannot answer for that OS: every probe reads THIS machine's
+ *  disk, at a path built from this machine's home, and its "not installed"
+ *  rows were statements about files the listed OS's clients never read --
+ *  the wrong answer uninstall's cross-OS preview was built to avoid. So each
+ *  row names its file in the listed OS's own spelling (`display`, as that
+ *  preview's File: line does), reads nothing, and says it was not inspected.
+ *  A client yaw-mcp cannot configure on that OS keeps its row's own status:
+ *  that is a fact about the table, not about a file. Always exit 0, like
+ *  --list. */
+function listCrossOsPreview(where: ListRootWhere, log: (s: string) => void, messages: string[]): InstallResult {
+  const rows: ListRow[] = [];
+  for (const target of INSTALL_TARGETS) {
+    if (!target.availableOn.includes(where.os)) {
+      rows.push({
+        client: target.label,
+        scope: target.scopes[0].scope,
+        path: "(n/a)",
+        status: target.notConfigurableOn?.[where.os] !== undefined ? "not supported yet" : "unavailable",
+      });
+      continue;
+    }
+    for (const spec of target.scopes) {
+      let path: string;
+      try {
+        path = resolveInstallPath({
+          clientId: target.clientId,
+          scope: spec.scope,
+          os: where.os,
+          home: where.home,
+          appData: where.appData,
+          projectDir: spec.requiresProjectDir ? where.cwd : undefined,
+          claudeConfigDir: where.claudeConfigDir,
+          clientEnv: where.clientEnv,
+        }).display;
+      } catch {
+        // Unreachable: the row is available on this OS and a project scope is
+        // handed the cwd. The probe skips such a slot the same way.
+        continue;
+      }
+      rows.push({ client: target.label, scope: spec.scope, path, status: "not inspected" });
+    }
+  }
+  log(
+    `Not inspected: these are the ${where.os} config paths, and this machine is ${CURRENT_OS} -- --list reads ` +
+      "only the machine it runs on, so it cannot say which of them have yaw-mcp configured. Run " +
+      `\`yaw-mcp install --list\` on the ${where.os} machine itself.`,
+  );
+  log("");
+  logListTable(rows, log);
+  return { written: [], wouldWrite: [], messages, exitCode: 0 };
+}
+
 /** The resolve inputs `--list` probes every row with, and resolves a row's
  *  site with again for listRootPlan: the same ones, so the plan is made for
  *  the file the row reports. */
@@ -3253,7 +3332,7 @@ interface ListRootWhere {
   cwd: string;
   claudeConfigDir: string | undefined;
   clientEnv: ClientEnvValues | undefined;
-  appData: string | undefined;
+  appData: string;
 }
 
 /** What install would do about one `--list` row's top-level defaults
@@ -3340,16 +3419,14 @@ function listRootNotes(
         `recommended. ${keptRootStep(value, p.syntax)}`,
     );
   }
-  if (plan.set.length > 0) {
+  if (plan.set.length > 0 && target !== undefined) {
     // The run that writes this row's file: the default scope needs no flag,
     // and a project directory is named only when --list was given one -- the
-    // same cwd install would otherwise resolve it against.
-    const scopeSpec = target?.scopes.find((s) => s.scope === p.scope);
-    const projectFlag =
-      at.projectDirGiven && scopeSpec?.requiresProjectDir === true
-        ? ` --project-dir ${quoteArgForDisplay(at.cwd) ?? at.cwd}`
-        : "";
-    const run = `yaw-mcp install ${p.clientId}${p.scope === "user" ? "" : ` --scope ${p.scope}`}${projectFlag}`;
+    // same cwd install would otherwise resolve it against. (`target` is always
+    // found: listRootPlan made no plan for a row without one.)
+    const scopeSpec = target.scopes.find((s) => s.scope === p.scope);
+    const projectDir = at.projectDirGiven && scopeSpec?.requiresProjectDir === true ? at.cwd : undefined;
+    const run = `yaw-mcp install ${p.clientId}${reinstallScopeFlags(target, p.scope, projectDir)}`;
     for (const rootDefault of plan.set) {
       lines.push(
         `Note: ${file} has the ${label} (${p.scope}) entry but does not set ${spellRootDefault(rootDefault)}: ` +
@@ -3422,18 +3499,17 @@ function statusFor(p: ClientProbeResult, rootPlan: RootDefaultPlan | null = null
   return p.containerEntries > 0 ? "other-entries" : "no-entries";
 }
 
-// `os` is the os being LISTED, not process.platform: --list is the one install
-// surface that reports another machine's layout (the cross-OS refusal in
-// parseInstallArgs exempts it), and keying the separator on the host made
-// `--list --os linux` on Windows print a backslash-joined `~` path -- a shape
-// the listed os never uses.
+// `os` is the os being LISTED, not process.platform: keying the separator on
+// the host made `--list --os linux` on Windows print a backslash-joined `~`
+// path -- a shape the listed os never uses. From the CLI a foreign `--os` no
+// longer reaches here (listCrossOsPreview prints each row's `display`
+// instead); runInstall's any-os/home test seam still does.
 //
 // EVERY separator is rewritten, not just the leading one. resolveInstallPath
 // builds `absolute` with node:path on the HOST (only its sibling `display`
 // string is target-shaped), so fixing the head alone printed `~/.cursor\mcp.json`
 // -- mixed, and still a shape neither OS uses. Presentation only: the row is
-// rooted in THIS machine's home dir either way, which is why a cross-OS write
-// is refused and only --list / --dry-run ever reach here.
+// rooted in THIS machine's home dir either way.
 function displayPath(abs: string, home: string, os: InstallOS): string {
   // The match itself -- separator-agnostic, case-folded where the filesystem
   // is, anchored on a separator so a sibling like `C:\Users\jeff-old` never
@@ -3532,7 +3608,10 @@ async function runInstallAll(
     });
   }
 
-  log(`Installing into ${plans.length} client${plans.length === 1 ? "" : "s"}...`);
+  // Conditional under --dry-run, like the closing line and every per-client
+  // line: a preview transcript must not open by saying it is installing.
+  const planned = `${plans.length} client${plans.length === 1 ? "" : "s"}`;
+  log(opts.dryRun ? `Dry run: previewing install into ${planned}...` : `Installing into ${planned}...`);
   if (skipped.length > 0) {
     for (const s of skipped) log(`  skip ${s.clientId}: ${s.reason}`);
   }
@@ -3620,12 +3699,12 @@ async function runInstallAll(
   // all-refused / all-failed run it printed advice for entries that do not
   // exist -- immediately above the collision hint and the failure summary.
   //
-  // `succeeded > 0` is part of the test, not just the written/would-write
-  // lists. Under `--all --skip` a client that ALREADY has an entry is a
-  // success that writes nothing, so a fully-successful all-skip run has both
-  // lists empty -- and gating on those alone made the tip vanish from exactly
-  // the run where every entry it describes is present and about to be used.
-  const runLeftAnEntry = aggregateWritten.length > 0 || aggregateWouldWrite.length > 0 || succeeded > 0;
+  // `succeeded > 0` is the whole test. Every sub-install that exits non-zero
+  // returns empty written/would-write lists, so a non-empty list already
+  // implies a success; and the lists alone missed `--all --skip`, where a
+  // client that ALREADY has an entry is a success that writes nothing -- the
+  // run where every entry the tip describes is present and about to be used.
+  const runLeftAnEntry = succeeded > 0;
   if (runLeftAnEntry) {
     if (oamIsAbsent(await (opts.oamProbe ?? probeOam)())) log(oamAbsentNote(os, opts.oamPublishesBinary));
     // The single copy the per-client suppression defers to. Same gate as the
@@ -3768,6 +3847,17 @@ const UNINSTALL_USAGE =
   `  ${CLAUDE_CODE_ALLOW_PATTERN} from permissions.allow -- unless another of them still has its entry and\n` +
   "  reads the same settings.json, which keeps the grant and says so.\n" +
   `  A pre-rename entry (${LEGACY_ENTRY_NAMES.join(", ")}) goes with it unless --keep-legacy is passed.\n` +
+  "\n" +
+  // The flags that answer the confirmation, and the exit codes a cleanup
+  // script branches on -- named in the synopsis and explained nowhere until
+  // this paragraph, the gap install's own usage text closed for its flags.
+  "  With something to remove, uninstall shows it and asks on a TTY: declining is\n" +
+  "  exit 1, Ctrl+C exit 130. Without a TTY it refuses (exit 2) unless answered up\n" +
+  "  front with:\n" +
+  "  --force, --yes, -y  Remove without asking.\n" +
+  "  --dry-run           Print what WOULD be removed -- the entry, a legacy entry,\n" +
+  "                      the permissions.allow grant -- and exit 0 without\n" +
+  "                      touching a file.\n" +
   "\n" +
   "  Nothing to remove is exit 0, not an error. Comments and every unrelated key in the\n" +
   "  file are preserved. Local servers in ~/.yaw-mcp/bundles.json are untouched --\n" +
@@ -3970,21 +4060,30 @@ interface RemovalSite {
 }
 
 /** A path as a same-file comparison key: `resolve`d, and lowercased when the
- *  HOST is win32, whose filesystem reads `C:\Users\me` and `c:\users\ME` as one
- *  directory. Keyed on the PLATFORM and never on `--os`: the question is
- *  whether two strings name one file on the machine this run reads, and a
- *  cross-OS preview reads this machine's files too. A plain `!==` let a
- *  `--project-dir` spelled with a lowercase drive letter (what process.cwd()
- *  returns after `cd c:\...`) name the home's settings.json under another key,
- *  and uninstall then revoked a grant a user-scope entry still used.
+ *  HOST is win32 or darwin, whose default filesystems (NTFS; APFS/HFS+ unless
+ *  formatted case-sensitive) read `C:\Users\me` and `c:\users\ME`, or
+ *  `/Users/me` and `/users/me`, as one directory. Keyed on the PLATFORM and
+ *  never on `--os`: the question is whether two strings name one file on the
+ *  machine this run reads, and a cross-OS preview reads this machine's files
+ *  too. A plain `!==` let a `--project-dir` spelled with a lowercase drive
+ *  letter (what process.cwd() returns after `cd c:\...`), or a macOS one typed
+ *  as `/users/me`, name the home's settings.json under another key, and
+ *  uninstall then revoked a grant a user-scope entry still used.
  *
- *  The same policy as heal's `norm` and `isProjectLocalEntry`: case is folded
- *  only where the filesystem folds it. `platform` defaults to this process's
- *  and is a parameter (never read from `--os`) so a test can ask about the
- *  other one; every caller in this file takes the default. */
-function samePathKey(p: string, platform: NodeJS.Platform = process.platform): string {
+ *  The fold is paths.ts's normalizeForCompare and trust.ts's normalizeTrustKey
+ *  (win32 AND darwin), NOT heal's `norm` / `isProjectLocalEntry` (win32 only).
+ *  Those two dedupe or attribute entries, where calling two files one skips a
+ *  repair; here the costly miss is the other way round. On a case-sensitive
+ *  APFS volume a fold can only call two case-variant files one, which keeps a
+ *  grant or names an overlay or a variable in a note; on the default volume
+ *  NOT folding revokes a grant that is still in use, every tool call then
+ *  re-prompting (the trade sharedGrantHolder states for an unreadable peer).
+ *  `platform` defaults to this process's and is a parameter (never read from
+ *  `--os`) so a test can ask about the other ones; every caller in this file
+ *  takes the default. Exported for that test alone. */
+export function samePathKey(p: string, platform: NodeJS.Platform = process.platform): string {
   const abs = resolve(p);
-  return platform === "win32" ? abs.toLowerCase() : abs;
+  return platform === "win32" || platform === "darwin" ? abs.toLowerCase() : abs;
 }
 
 /** Whether the client that owns `view` loads yaw-mcp's "mcp" entry from it: the
@@ -5020,12 +5119,15 @@ function uninstallDoneLine(
   );
 }
 
-/** The flags that make `yaw-mcp install <client>` write the scope uninstall
- *  just emptied. A bare install resolves the row's default (user when the row
- *  has one, resolveInstallSite), so any other scope names itself, and a scope
- *  that reads a project directory names the one it resolved -- without them a
- *  `--scope project` uninstall would advertise a command that wires the user
- *  scope into a different file. Same shape as yawFreshPaneNote's scopeFlags.
+/** The flags that make `yaw-mcp install <client>` write a given scope: the one
+ *  uninstall just emptied, the one a fresh Yaw Mode pane's write goes with
+ *  (yawFreshPaneNote), or the one a `--list` note says a re-run fixes
+ *  (listRootNotes). One builder for the three, which had drifted into three
+ *  hand-made spellings. A bare install resolves the row's default (user when
+ *  the row has one, resolveInstallSite), so any other scope names itself, and
+ *  a scope that reads a project directory names the one given -- without them
+ *  a `--scope project` uninstall would advertise a command that wires the user
+ *  scope into a different file.
  *
  *  `shell` is the platform whose shell the command will be pasted into: this
  *  machine's by default, the target OS's for a cross-OS preview, so a path
