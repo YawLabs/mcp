@@ -303,6 +303,39 @@ describe("denies follow the server, not its label", () => {
     expect(isToolDenied("ssh2_ssh_exec", tools)).toBe(true);
   });
 
+  // #232: a tool whose own name carries its namespace (`ssh_exec` on `ssh`) is
+  // now served as `ssh_exec`, not `ssh_ssh_exec`. The deny has to follow the
+  // tool to that name, whichever of the two the user wrote.
+  it("a deny on the doubled name an earlier release served covers the tool's name today", () => {
+    const tools = effectiveProfile(profile({ blockedTools: ["ssh_ssh_exec"] }), all)?.blockedTools;
+    expect(isToolDenied("ssh_exec", tools)).toBe(true);
+    expect(isToolDenied("ssh_list", tools)).toBe(false);
+    const wild = effectiveProfile(profile({ blockedTools: ["ssh_ssh_*"] }), all)?.blockedTools;
+    expect(isToolDenied("ssh_exec", wild)).toBe(true);
+  });
+
+  it("a deny on a tool's collapsed name covers it under another namespace", () => {
+    // On `ssh2` the same upstream tool does not start with `ssh2_`, so it is
+    // served as `ssh2_ssh_exec`.
+    const tools = effectiveProfile(profile({ blockedTools: ["ssh_exec"] }), all)?.blockedTools;
+    expect(isToolDenied("ssh_exec", tools)).toBe(true);
+    expect(isToolDenied("ssh2_ssh_exec", tools)).toBe(true);
+    expect(isToolDenied("other_ssh_exec", tools)).toBe(false);
+  });
+
+  it("an identity tool entry covers a tool served under its collapsed name", () => {
+    const tools = effectiveProfile(profile({ blockedTools: ["package:@example/ssh-mcp#ssh_exec"] }), all)?.blockedTools;
+    expect(isToolDenied("ssh_exec", tools)).toBe(true);
+    expect(isToolDenied("ssh2_ssh_exec", tools)).toBe(true);
+  });
+
+  it("collapses a doubled deny for a server that shares no identity with itself", () => {
+    const bare = local("bare", "npx", []);
+    expect(serverIdentity(bare).strong).toEqual([]);
+    const tools = effectiveProfile(profile({ blockedTools: ["bare_bare_run"] }), [bare])?.blockedTools;
+    expect(isToolDenied("bare_run", tools)).toBe(true);
+  });
+
   it("a namespace deny on a server covers the same server under another namespace", () => {
     const p = profile({ blocked: ["ssh"] });
     const refusal = spawnGateVerdict(SSH2, p, null, all);

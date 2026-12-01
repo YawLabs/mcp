@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseCallArgs, runCall } from "../call-cmd.js";
 import { CONFIG_DIRNAME } from "../paths.js";
+import { namespaceToolName } from "../read-tool.js";
 import { TransientConnectError } from "../transient-upstream.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "../types.js";
 import { ActivationError } from "../upstream.js";
@@ -116,9 +117,14 @@ function fakeConnect(opts: { tools?: string[]; result?: unknown; throwOnCall?: E
           return opts.result ?? { content: [{ type: "text", text: "ok" }] };
         },
       },
-      tools: (opts.tools ?? ["search"]).map((name) => ({
+      tools: (opts.tools ?? ["search"]).map((name, _i, names) => ({
         name,
-        namespacedName: `${config.namespace}_${name}`,
+        // Named the way fetchToolsFromUpstream names them.
+        namespacedName: namespaceToolName(
+          config.namespace,
+          name,
+          names.map((n) => ({ name: n })),
+        ),
         inputSchema: { type: "object" },
       })),
       resources: [],
@@ -258,23 +264,32 @@ describe("runCall -- the policy gates", () => {
     expect(fake.connected).toEqual([]);
   });
 
-  it("denies a tool whose OWN name embeds the namespace, which needs the live list", async () => {
-    // The case the pre-spawn check cannot answer. The server's tool is really
-    // called `gh_status`, so its wire name is `gh_gh_status` -- but with no
-    // tool list yet, normalizeToolName strips the `gh_` prefix and computes
-    // `gh_status`, which this deny does not match. Only the check made AFTER
-    // the inventory arrives sees the real name. It costs a spawn, which is why
-    // it is the SECOND check and not the only one.
-    const home = makeHome([GH], { blockedTools: ["gh_gh_status"] });
+  it.each([
+    "gh_status",
+    "gh_gh_status",
+  ])("denies a tool whose OWN name embeds the namespace before the spawn, deny %s", async (deny) => {
+    // The server's tool is really called `gh_status`, and it is served under
+    // that one name (#232). `gh_gh_status` is the doubled name an earlier
+    // release served it under; effectiveProfile carries a deny written that
+    // way to the name it has now, so neither spelling costs a spawn.
+    const home = makeHome([GH], { blockedTools: [deny] });
     const fake = fakeConnect({ tools: ["gh_status"] });
     const cap = capture();
     const r = await runCall({ namespace: "gh", tool: "gh_status", home, cwd: home, connect: fake.connect, ...cap });
     expect(r.exitCode).toBe(2);
-    expect(cap.errText()).toContain("gh_gh_status");
-    // It DID have to spawn to find out -- and it still never called the tool.
-    expect(fake.connected).toHaveLength(1);
-    expect(fake.calls).toEqual([]);
-    expect(fake.tornDown).toBe(1);
+    expect(cap.errText()).toContain('tool "gh_status" is blocked');
+    expect(fake.connected).toEqual([]);
+  });
+
+  it("calls a tool whose OWN name embeds the namespace by that name", async () => {
+    // The tool arg strips once to `status`, which the server does not have;
+    // re-normalizing against the live list must land on `gh_status` itself.
+    const home = makeHome([GH]);
+    const fake = fakeConnect({ tools: ["gh_status"] });
+    const cap = capture();
+    const r = await runCall({ namespace: "gh", tool: "gh_status", home, cwd: home, connect: fake.connect, ...cap });
+    expect(r.exitCode).toBe(0);
+    expect(fake.calls.map((c) => c.name)).toEqual(["gh_status"]);
   });
 
   it("denies the NAMESPACED spelling of a denied tool too", async () => {
@@ -888,8 +903,10 @@ describe("runCall --json failures print one {ok:false} document [J-json]", () =>
   });
 
   it("a post-connect blockedTools deny", async () => {
-    const home = makeHome([GH], { blockedTools: ["gh_gh_status"] });
-    const r = await callJson({ tool: "gh_status", home, cwd: home }, fakeConnect({ tools: ["gh_status"] }));
+    // Only the live list shows that `gh_status` sits beside a `status` and so
+    // keeps its doubled wire name, which is all this wildcard matches.
+    const home = makeHome([GH], { blockedTools: ["gh_gh*"] });
+    const r = await callJson({ tool: "gh_status", home, cwd: home }, fakeConnect({ tools: ["status", "gh_status"] }));
     expect(r.exitCode).toBe(2);
     expect(r.doc.error).toContain("gh_gh_status");
   });

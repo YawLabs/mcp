@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { findTool, formatReadToolOutput, formatToolNotFound, normalizeToolName } from "../read-tool.js";
+import {
+  findTool,
+  formatReadToolOutput,
+  formatToolNotFound,
+  namespaceToolName,
+  normalizeToolName,
+} from "../read-tool.js";
 import type { UpstreamServerConfig, UpstreamToolDef } from "../types.js";
 
 function makeServer(overrides: Partial<UpstreamServerConfig> = {}): UpstreamServerConfig {
@@ -59,6 +65,61 @@ describe("normalizeToolName", () => {
 
   it("strips prefix when tools list is empty", () => {
     expect(normalizeToolName("gh", "gh_foo", [])).toBe("foo");
+  });
+
+  it("resolves a tool whose own name carries the namespace from its wire name, or the old doubled one", () => {
+    // #232: puppeteer's tools are named `puppeteer_<tool>` and are served
+    // under that name. The doubled `puppeteer_puppeteer_navigate` an earlier
+    // release served must still find the tool, not a `navigate` that does
+    // not exist.
+    const tools = [{ name: "puppeteer_navigate" }, { name: "puppeteer_click" }];
+    expect(normalizeToolName("puppeteer", "puppeteer_navigate", tools)).toBe("puppeteer_navigate");
+    expect(normalizeToolName("puppeteer", "puppeteer_puppeteer_navigate", tools)).toBe("puppeteer_navigate");
+  });
+
+  it("resolves the doubled wire name a prefixed tool keeps beside its bare sibling", () => {
+    // `gh_status` keeps the second prefix because `status` is served as
+    // `gh_status`; the wire name has to lead back to the right tool.
+    const tools = [{ name: "status" }, { name: "gh_status" }];
+    expect(normalizeToolName("gh", "gh_gh_status", tools)).toBe("gh_status");
+    expect(normalizeToolName("gh", "status", tools)).toBe("status");
+  });
+});
+
+describe("namespaceToolName", () => {
+  it("prefixes a bare tool name with its namespace", () => {
+    expect(namespaceToolName("gh", "create_issue")).toBe("gh_create_issue");
+  });
+
+  it("does not prefix a tool whose name already starts with the namespace", () => {
+    // #232: prefixing again served `puppeteer_puppeteer_navigate`, a name that
+    // matched neither the tool cache nor discover's known-tools line.
+    expect(namespaceToolName("puppeteer", "puppeteer_navigate")).toBe("puppeteer_navigate");
+    expect(namespaceToolName("puppeteer", "puppeteer_navigate", [{ name: "puppeteer_navigate" }])).toBe(
+      "puppeteer_navigate",
+    );
+  });
+
+  it("matches the whole namespace, not a prefix of it", () => {
+    // `pup` is a prefix of `puppeteer_navigate` but is not followed by `_`,
+    // and a bare `<namespace>_` carries no tool name to keep.
+    expect(namespaceToolName("pup", "puppeteer_navigate")).toBe("pup_puppeteer_navigate");
+    expect(namespaceToolName("puppeteer", "puppeteernavigate")).toBe("puppeteer_puppeteernavigate");
+    expect(namespaceToolName("gh", "gh_")).toBe("gh_gh_");
+    expect(namespaceToolName("gh", "gh")).toBe("gh_gh");
+  });
+
+  it("keeps the second prefix when the bare remainder is a sibling tool", () => {
+    // Collapsing both would serve `status` and `gh_status` under one name.
+    const tools = [{ name: "status" }, { name: "gh_status" }, { name: "gh_list" }];
+    const wire = tools.map((t) => namespaceToolName("gh", t.name, tools));
+    expect(wire).toEqual(["gh_status", "gh_gh_status", "gh_list"]);
+    expect(new Set(wire).size).toBe(tools.length);
+  });
+
+  it("keeps an underscore-containing namespace whole", () => {
+    expect(namespaceToolName("google_maps", "google_maps_search")).toBe("google_maps_search");
+    expect(namespaceToolName("google_maps", "google_search")).toBe("google_maps_google_search");
   });
 });
 

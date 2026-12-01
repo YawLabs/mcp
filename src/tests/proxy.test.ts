@@ -552,6 +552,30 @@ describe("buildToolRoutes — deferred routes", () => {
     );
     expect(writes.some((w) => w.includes("collision"))).toBe(false);
   });
+
+  it("routes and lists a cached tool that already carries its namespace under that one name", () => {
+    // #232: puppeteer names its tools `puppeteer_<tool>`. The route used to be
+    // `puppeteer_puppeteer_navigate`, so the `puppeteer_navigate` that discover
+    // showed and exec was handed answered `Unknown tool`.
+    const inactive = [makeInactiveServer("puppeteer", [{ name: "puppeteer_navigate" }, { name: "puppeteer_click" }])];
+    const routes = buildToolRoutes(new Map(), inactive);
+    expect([...routes.keys()]).toEqual(["puppeteer_navigate", "puppeteer_click"]);
+    expect(routes.get("puppeteer_navigate")).toEqual({
+      namespace: "puppeteer",
+      originalName: "puppeteer_navigate",
+      deferred: true,
+    });
+    expect(buildToolList(new Map(), inactive).map((t) => t.name)).toContain("puppeteer_navigate");
+    expect(buildToolList(new Map(), inactive).map((t) => t.name)).not.toContain("puppeteer_puppeteer_navigate");
+  });
+
+  it("keeps a cached prefixed tool apart from its bare sibling", () => {
+    // Both `status` and `gh_status` collapsing onto `gh_status` would leave one
+    // of them unroutable, silently: a same-namespace overwrite does not warn.
+    const routes = buildToolRoutes(new Map(), [makeInactiveServer("gh", [{ name: "status" }, { name: "gh_status" }])]);
+    expect(routes.get("gh_status")?.originalName).toBe("status");
+    expect(routes.get("gh_gh_status")?.originalName).toBe("gh_status");
+  });
 });
 
 describe("buildToolRoutes — active-vs-active collisions", () => {

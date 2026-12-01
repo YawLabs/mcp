@@ -22,6 +22,7 @@
 
 import { type ComplianceGrade, classifyGrade, parseMinCompliance, passesMinCompliance } from "./compliance.js";
 import { loadYawMcpConfig, type PolicyError, type Profile, profileAllows, toProfile } from "./config-loader.js";
+import { namespaceToolName } from "./read-tool.js";
 import {
   displayIdentity,
   normalizeIdentityEntry,
@@ -216,8 +217,13 @@ export function identityBlocksOf(
  *
  * Everything is expanded to plain namespaces and wire names, so the existing
  * predicates (isAllowed, isToolDenied) enforce it unchanged. Flattened names
- * are ambiguous when a namespace contains `_`; every reading is applied, which
- * denies more rather than less. Recompute whenever the server list changes.
+ * are ambiguous when a namespace contains `_`, and so is a tool whose own name
+ * already carries its namespace, which is served without a second prefix
+ * (namespaceToolName) unless a sibling tool needs that name; every reading is
+ * applied, which denies more rather than less. That reading is also what keeps
+ * a deny written against a double-prefixed name an earlier release served
+ * (`puppeteer_puppeteer_navigate`) covering the tool under its name today.
+ * Recompute whenever the server list changes.
  */
 export function effectiveProfile(profile: Profile | null, servers: readonly UpstreamServerConfig[]): Profile | null {
   if (!profile || (!profile.blocked?.length && !profile.blockedTools?.length)) return profile;
@@ -230,7 +236,7 @@ export function effectiveProfile(profile: Profile | null, servers: readonly Upst
     const explicit = hash > 0 ? normalizeIdentityEntry(entry.slice(0, hash)) : null;
     if (explicit) {
       for (const s of identified) {
-        if (s.all.includes(explicit)) blockedTools.add(`${s.namespace}_${entry.slice(hash + 1)}`);
+        if (s.all.includes(explicit)) addWireReadings(blockedTools, s.namespace, entry.slice(hash + 1));
       }
       continue;
     }
@@ -241,7 +247,13 @@ export function effectiveProfile(profile: Profile | null, servers: readonly Upst
       const tool = entry.startsWith(head) ? entry.slice(head.length) : prefix && head.startsWith(prefix) ? "*" : "";
       if (tool === "") continue;
       for (const s of identified) {
-        if (sharedIdentity(source, s)) blockedTools.add(`${s.namespace}_${tool}`);
+        // The source itself always qualifies: a server with no strong identity
+        // shares none with itself, and its own collapsed reading is still owed.
+        if (s !== source && !sharedIdentity(source, s)) continue;
+        addWireReadings(blockedTools, s.namespace, tool);
+        // The entry may name an upstream tool that is itself called
+        // `<namespace>_<tool>`, served under that name on the source.
+        if (tool !== "*") addWireReadings(blockedTools, s.namespace, entry);
       }
     }
   }
@@ -303,6 +315,16 @@ export function isToolDenied(wireName: string, blockedTools: readonly string[] |
     }
   }
   return false;
+}
+
+/** Both wire names an upstream tool called `tool` can have on `namespace`:
+ *  the plain `<namespace>_<tool>`, and the collapsed one namespaceToolName
+ *  serves a tool under when its name already starts with `<namespace>_`.
+ *  Which one applies depends on the server's tool list, which is not known
+ *  here, so both are denied. */
+function addWireReadings(out: Set<string>, namespace: string, tool: string): void {
+  out.add(`${namespace}_${tool}`);
+  out.add(namespaceToolName(namespace, tool));
 }
 
 /**

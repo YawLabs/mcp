@@ -30,6 +30,7 @@ import { stripInternalSecretsFromEnv } from "./internal-secret-env.js";
 import { log } from "./logger.js";
 import { npxUnderNode, oamHeapOomHint, probeOam, resolveManagedSpawn, resolveOamSpawn } from "./oam-spawn.js";
 import { gitFailedPath } from "./paths.js";
+import { namespaceToolName } from "./read-tool.js";
 import { appendAuditEvent } from "./secrets-audit.js";
 import {
   checkVaultPassphrase,
@@ -3342,9 +3343,10 @@ export async function fetchToolsFromUpstream(
     });
   }
 
-  return raw.slice(0, MAX_TOOLS_PER_SERVER).map((tool) => ({
+  const kept = raw.slice(0, MAX_TOOLS_PER_SERVER);
+  return kept.map((tool) => ({
     name: tool.name,
-    namespacedName: `${namespace}_${tool.name}`,
+    namespacedName: namespaceToolName(namespace, tool.name, kept),
     title: tool.title,
     description: tool.description,
     inputSchema: tool.inputSchema as Record<string, unknown>,

@@ -139,7 +139,13 @@ import {
   type ToolRoute,
 } from "./proxy.js";
 import { type Content, pruneContent } from "./prune.js";
-import { findTool, formatReadToolOutput, formatToolNotFound, normalizeToolName } from "./read-tool.js";
+import {
+  findTool,
+  formatReadToolOutput,
+  formatToolNotFound,
+  namespaceToolName,
+  normalizeToolName,
+} from "./read-tool.js";
 import { RedispatchTracker } from "./redispatch.js";
 import {
   QUERY_FUNCTION_WORDS,
@@ -4781,6 +4787,15 @@ export class ConnectServer {
     return isToolDenied(wireName, this.policy()?.blockedTools);
   }
 
+  /** The wire name a namespace's tool is served under, for a surface that
+   *  holds only the bare name (a cache entry, a find_tool hit). The live list
+   *  when the server is loaded, else its cached one, supplies the siblings
+   *  namespaceToolName needs, so this agrees with buildToolRoutes. */
+  private wireToolName(namespace: string, name: string): string {
+    const live = this.connections.get(namespace)?.tools;
+    return namespaceToolName(namespace, name, live?.length ? live : this.toolCache.get(namespace));
+  }
+
   /** The profile as enforced against the servers configured right now (see
    *  effectiveProfile). Memoized on its inputs: tool lists ask once per tool,
    *  and a bundles.json reload installs a new server array. */
@@ -5588,7 +5603,7 @@ export class ConnectServer {
             // offers, and a tool quietly missing from it reads as a yaw-mcp
             // bug rather than as the policy the user themselves wrote.
             const label = (t: { name: string }): string =>
-              this.isToolDenied(`${server.namespace}_${t.name}`) ? `${t.name} [blocked]` : t.name;
+              this.isToolDenied(this.wireToolName(server.namespace, t.name)) ? `${t.name} [blocked]` : t.name;
             const hidden = names.length - shown.length;
             if (hidden > 0) omittedToolNames = true;
             const more = hidden > 0 ? ` (+${hidden} more)` : "";
@@ -6080,7 +6095,7 @@ export class ConnectServer {
    *  filter BEFORE the connect loop runs. One predicate, one place. */
   private visibleTools<T extends { name: string }>(namespace: string, tools: T[]): T[] {
     const f = this.toolFilters.get(namespace);
-    return tools.filter((t) => (!f || f.has(t.name)) && !this.isToolDenied(`${namespace}_${t.name}`));
+    return tools.filter((t) => (!f || f.has(t.name)) && !this.isToolDenied(this.wireToolName(namespace, t.name)));
   }
 
   /** Which of a namespace's VISIBLE tools it actually SERVES, and which ones
@@ -8938,10 +8953,10 @@ export class ConnectServer {
         // blocked tool hidden by the cap is still counted in the tail so the
         // deny never goes unreported.
         const label = (t: { name: string }): string =>
-          this.isToolDenied(`${namespace}_${t.name}`) ? `${t.name} [blocked]` : t.name;
+          this.isToolDenied(this.wireToolName(namespace, t.name)) ? `${t.name} [blocked]` : t.name;
         const shownTools = conn.tools.slice(0, ConnectServer.DISCOVER_TOOL_NAME_CAP);
         const hiddenTools = conn.tools.slice(shownTools.length);
-        const hiddenBlocked = hiddenTools.filter((t) => this.isToolDenied(`${namespace}_${t.name}`)).length;
+        const hiddenBlocked = hiddenTools.filter((t) => this.isToolDenied(this.wireToolName(namespace, t.name))).length;
         const moreTools =
           hiddenTools.length > 0
             ? ` (+${hiddenTools.length} more${hiddenBlocked > 0 ? `, ${hiddenBlocked} [blocked]` : ""})`
@@ -9146,8 +9161,8 @@ export class ConnectServer {
     // left: slicing the raw ranking let high-ranked blocked tools crowd every
     // usable match past the cutoff, dropping the activate pointer -- and at
     // the limit ceiling no `limit` could reach them.
-    const usableRanked = ranked.filter((h) => !this.isToolDenied(`${h.namespace}_${h.name}`));
-    const blockedRanked = ranked.filter((h) => this.isToolDenied(`${h.namespace}_${h.name}`));
+    const usableRanked = ranked.filter((h) => !this.isToolDenied(this.wireToolName(h.namespace, h.name)));
+    const blockedRanked = ranked.filter((h) => this.isToolDenied(this.wireToolName(h.namespace, h.name)));
     const usable = usableRanked.slice(0, cap);
     const blockedShown = blockedRanked.slice(0, cap - usable.length);
     const shownCount = usable.length + blockedShown.length;
@@ -9156,7 +9171,9 @@ export class ConnectServer {
       const connection = this.connections.get(hit.namespace);
       const live = connection?.status === "connected" ? connection.tools.find((t) => t.name === hit.name) : undefined;
       const bundled = unseen.bundled.includes(hit.namespace);
-      lines.push(`  ${hit.namespace}_${hit.name}${live ? " [loaded]" : bundled ? " [bundled list]" : ""}`);
+      lines.push(
+        `  ${this.wireToolName(hit.namespace, hit.name)}${live ? " [loaded]" : bundled ? " [bundled list]" : ""}`,
+      );
       if (hit.description) lines.push(`    ${hit.description}`);
       if (live) {
         lines.push(`    input schema: ${JSON.stringify(live.inputSchema)}`);
@@ -9165,7 +9182,7 @@ export class ConnectServer {
       }
     }
     for (const hit of blockedShown) {
-      lines.push(`  ${hit.namespace}_${hit.name} [blocked]`);
+      lines.push(`  ${this.wireToolName(hit.namespace, hit.name)} [blocked]`);
       if (hit.description) lines.push(`    ${hit.description}`);
     }
     const hidden = ranked.length - shownCount;

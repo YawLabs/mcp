@@ -27,11 +27,42 @@ export interface ReadToolResult {
 // Only strip the namespace prefix when no tool in the list has the
 // exact raw name — this prevents false-positive stripping for tools
 // whose bare name happens to start with the namespace prefix string.
+// Next comes the wire name each listed tool is served under, which is how
+// `gh_gh_status` reaches a `gh_status` that sits beside a plain `status`
+// (see namespaceToolName). Stripping last still accepts the double-prefixed
+// `puppeteer_puppeteer_navigate` an earlier release served.
 export function normalizeToolName(namespace: string, raw: string, tools?: Array<{ name: string }>): string {
   if (tools?.some((t) => t.name === raw)) return raw;
+  const served = tools?.find((t) => namespaceToolName(namespace, t.name, tools) === raw);
+  if (served) return served.name;
   const prefix = `${namespace}_`;
   if (raw.startsWith(prefix) && raw.length > prefix.length) return raw.slice(prefix.length);
   return raw;
+}
+
+// The wire name of an upstream tool: `<namespace>_<tool>`, except that a
+// tool whose own name already starts with `<namespace>_` keeps it as is.
+// The puppeteer server names its tools `puppeteer_navigate` and so on, and
+// prefixing those again served `puppeteer_puppeteer_navigate` -- a name
+// that appeared only after activation, while discover and the tool cache
+// both showed the single-prefixed one, so a name taken from either never
+// routed. Every surface that turns a bare name into a wire name (the tool
+// list, the route table, the deny checks, find_tool) goes through here so
+// they agree on one name per tool.
+//
+// `siblings` is the server's own tool list. A server that has both
+// `status` and `gh_status` would see both collapse onto `gh_status`, so the
+// prefixed one keeps the second prefix when its bare remainder is a sibling.
+// Without a list there is nothing to collide with, so the name collapses; a
+// caller that uses this for a deny check should pass the list when it has
+// one, since the collision case is the only place the two answers differ.
+export function namespaceToolName(namespace: string, name: string, siblings?: readonly { name: string }[]): string {
+  const prefix = `${namespace}_`;
+  if (name.startsWith(prefix) && name.length > prefix.length) {
+    const bare = name.slice(prefix.length);
+    if (!siblings?.some((t) => t.name === bare)) return name;
+  }
+  return `${prefix}${name}`;
 }
 
 export function findTool(tools: UpstreamToolDef[], toolName: string): UpstreamToolDef | undefined {

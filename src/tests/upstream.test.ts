@@ -676,6 +676,36 @@ describe("list pagination (nextCursor)", () => {
     expect(listTools.mock.calls[0][1]).toEqual({ timeout: expect.any(Number) });
   });
 
+  it("fetchToolsFromUpstream does not prefix a tool name that already carries the namespace", async () => {
+    // #232: activate reported `puppeteer_puppeteer_navigate` while the cache,
+    // discover and exec all used `puppeteer_navigate`. The second page's
+    // `gh_status` keeps its doubled name only because a sibling `status` is
+    // served as `gh_status` -- the decision sees the whole list, not one page.
+    const schema = { type: "object" };
+    const puppeteer = makeClient({
+      listTools: vi.fn().mockResolvedValue({
+        tools: [
+          { name: "puppeteer_navigate", inputSchema: schema },
+          { name: "screenshot", inputSchema: schema },
+        ],
+      }),
+    });
+    expect((await fetchToolsFromUpstream(puppeteer, "puppeteer")).map((t) => t.namespacedName)).toEqual([
+      "puppeteer_navigate",
+      "puppeteer_screenshot",
+    ]);
+    const gh = makeClient({
+      listTools: vi
+        .fn()
+        .mockResolvedValueOnce({ tools: [{ name: "gh_status", inputSchema: schema }], nextCursor: "c1" })
+        .mockResolvedValueOnce({ tools: [{ name: "status", inputSchema: schema }] }),
+    });
+    expect((await fetchToolsFromUpstream(gh, "gh")).map((t) => t.namespacedName)).toEqual([
+      "gh_gh_status",
+      "gh_status",
+    ]);
+  });
+
   it("a failure on a later page still surfaces as ActivationError (tools)", async () => {
     const listTools = vi
       .fn()

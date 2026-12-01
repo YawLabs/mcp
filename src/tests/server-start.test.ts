@@ -126,6 +126,7 @@ import { localBundlesPath } from "../local-bundles.js";
 import { LITE_META_TOOL_NAMES, META_TOOL_NAMES, META_TOOLS, SERVER_INSTRUCTIONS } from "../meta-tools.js";
 import { CONFIG_DIRNAME } from "../paths.js";
 import { STATE_FILENAME } from "../persistence.js";
+import { namespaceToolName } from "../read-tool.js";
 import { ConnectServer } from "../server.js";
 import { grantTrust, revokeTrust } from "../trust.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "../types.js";
@@ -217,9 +218,16 @@ function fakeConnection(config: UpstreamServerConfig, toolNames: string[]): Upst
     config,
     client: { callTool: vi.fn(), close: vi.fn() } as any,
     transport: {} as any,
+    // Named the way fetchToolsFromUpstream names them: most fixtures here
+    // call their tool `<namespace>_live`, which is served under that one name
+    // (#232), the same name the learned cache routes before the load.
     tools: toolNames.map((name) => ({
       name,
-      namespacedName: `${config.namespace}_${name}`,
+      namespacedName: namespaceToolName(
+        config.namespace,
+        name,
+        toolNames.map((n) => ({ name: n })),
+      ),
       inputSchema: { type: "object" },
     })),
     resources: [],
@@ -495,12 +503,12 @@ describe("ConnectServer.start() — transport + config load", () => {
     // is surfaced as deferred, so the client sees tools without a live child.
     expect(spawnedNamespaces()).toEqual(["gh"]);
     expect(priv.connections.size).toBe(0);
-    expect(await atFullExposure(() => listedUpstreamTools(priv))).toEqual(["gh_gh_live"]);
+    expect(await atFullExposure(() => listedUpstreamTools(priv))).toEqual(["gh_live"]);
     // And the same handler withholds it under the default gateway exposure --
     // the deferred placeholder is the token cost that mode exists to remove.
     // buildToolRoutes ignores exposure, so a first tools/call still reaches it.
     expect(await listedUpstreamTools(priv)).toEqual([]);
-    expect(priv.toolRoutes.has("gh_gh_live")).toBe(true);
+    expect(priv.toolRoutes.has("gh_live")).toBe(true);
   });
 
   it("carries a loader warning through to what discover shows the model", async () => {
@@ -727,10 +735,7 @@ describe("ConnectServer.start() — persisted state hydration", () => {
     expect(priv.toolCacheLearnedAt.get("known")).toBe(learnedAt);
     // And the cached tools are visible to the client without a spawn (at the
     // exposure where deferred placeholders are advertised at all).
-    expect((await atFullExposure(() => listedUpstreamTools(priv))).sort()).toEqual([
-      "fresh_fresh_live",
-      "known_cached_tool",
-    ]);
+    expect((await atFullExposure(() => listedUpstreamTools(priv))).sort()).toEqual(["fresh_live", "known_cached_tool"]);
   });
 
   it("routes a cached tool from the first call, so exec lazy-loads it with no activation first", async () => {
@@ -1183,7 +1188,7 @@ describe("ConnectServer.start() — what the initialize handshake decides", () =
     await prewarmed;
     await priv.handleToolCall("mcp_connect_activate", { server: "gh" });
     const names = await listedToolNames(priv);
-    expect(names).toContain("gh_gh_live");
+    expect(names).toContain("gh_live");
     expect(names.filter((n) => n.startsWith("mcp_connect_")).sort()).toEqual([...LITE_META_TOOL_NAMES].sort());
   });
 
@@ -1191,7 +1196,7 @@ describe("ConnectServer.start() — what the initialize handshake decides", () =
   // mid-session is never in the model's list and a direct call fails inside
   // Codex ("unsupported call"). The load replies are the only place to say
   // so, and they must name a call that really works.
-  const CODEX_EXEC_HINT = '{"steps":[{"tool":"gh_gh_live","args":{}}]}';
+  const CODEX_EXEC_HINT = '{"steps":[{"tool":"gh_live","args":{}}]}';
 
   it("tells Codex to reach an activated server's tools through exec, with a runnable call", async () => {
     writeBundles(synthHome, [serverEntry("gh")]);
@@ -1279,7 +1284,7 @@ describe("ConnectServer.start() — opt-in auto-load of the recurring pack", () 
     // exposure, so the sessionActivated bookkeeping above is checked where it
     // actually pays off. `solo` is neither connected nor advertised, and
     // gateway mode withholds deferred placeholders, so it contributes nothing.
-    expect((await listedUpstreamTools(priv)).sort()).toEqual(["gh_gh_live", "linear_linear_live"]);
+    expect((await listedUpstreamTools(priv)).sort()).toEqual(["gh_live", "linear_live"]);
   });
 
   it("says why auto-load is skipped when persistence is disabled", async () => {
@@ -1385,7 +1390,7 @@ describe("ConnectServer.start() — profile", () => {
     expect(spawnedNamespaces()).toEqual(["allowed"]);
     // Full exposure so the assertion is about the PROFILE, not about gateway
     // mode withholding the deferred placeholders of both namespaces alike.
-    expect(await atFullExposure(() => listedUpstreamTools(priv))).toEqual(["allowed_allowed_live"]);
+    expect(await atFullExposure(() => listedUpstreamTools(priv))).toEqual(["allowed_live"]);
   });
 });
 
@@ -1520,7 +1525,7 @@ describe("ConnectServer -- live bundles.json reload", () => {
 
     rewriteBundles(synthHome, [serverEntry("gh"), serverEntry("linear")]);
     // A real proxied name, routed like any upstream tool call.
-    await priv.handleToolCall("gh_gh_live", {});
+    await priv.handleToolCall("gh_live", {});
 
     expect(applied).not.toHaveBeenCalled();
     expect(namespacesOf(priv).sort()).toEqual(["gh"]);
@@ -1540,7 +1545,7 @@ describe("ConnectServer -- live bundles.json reload", () => {
     // advertising have left the surface. Dropping the entry without the
     // teardown would leave a live child nothing can route to.
     expect(priv.connections.has("gh")).toBe(false);
-    expect(await atFullExposure(() => listedUpstreamTools(priv))).not.toContain("gh_gh_live");
+    expect(await atFullExposure(() => listedUpstreamTools(priv))).not.toContain("gh_live");
   });
 
   it("unloads a connected server whose launch config changed", async () => {

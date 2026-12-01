@@ -127,7 +127,9 @@ describe("find_tool and servers it cannot search", () => {
     p.config = { configVersion: "v1", servers: servers() };
     p.toolCache.set("tailscale", [{ name: "tailscale_create_key", description: "Create an auth key" }]);
     const text: string = (await p.handleFindTool("create a github issue")).content[0].text;
-    expect(text).toContain("tailscale_tailscale_create_key");
+    // The tool already carries its namespace, so it is named once (#232).
+    expect(text).toContain("  tailscale_create_key");
+    expect(text).not.toContain("tailscale_tailscale_create_key");
     expect(text).toContain(
       'Not searched: github matches this request by name or description, but its tool list is unknown until it has loaded once. mcp_connect_dispatch {"intent":"create a github issue"} loads the best match',
     );

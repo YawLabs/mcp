@@ -1,6 +1,7 @@
 import { scrubForWarning } from "./health-score.js";
 import { log } from "./logger.js";
 import { LITE_META_TOOL_NAMES, META_TOOLS } from "./meta-tools.js";
+import { namespaceToolName } from "./read-tool.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "./types.js";
 import { resolveTimeoutEnv } from "./upstream.js";
 
@@ -257,7 +258,7 @@ export function buildToolList(
     const filter = toolFilters?.get(server.namespace);
     for (const cached of server.toolCache) {
       if (filter && !filter.has(cached.name)) continue;
-      const namespacedName = `${server.namespace}_${cached.name}`;
+      const namespacedName = namespaceToolName(server.namespace, cached.name, server.toolCache);
       if (isDenied?.(namespacedName)) continue;
       if (seen.has(namespacedName)) continue;
       // Same ownership rule as the active branch: a filter can hide the
@@ -333,7 +334,7 @@ export function buildToolRoutes(
     if (activeConnections.has(server.namespace)) continue;
     if (!server.toolCache || server.toolCache.length === 0) continue;
     for (const cached of server.toolCache) {
-      const namespacedName = `${server.namespace}_${cached.name}`;
+      const namespacedName = namespaceToolName(server.namespace, cached.name, server.toolCache);
       const existing = routes.get(namespacedName);
       if (existing) {
         if (!quiet && existing.deferred && existing.namespace !== server.namespace) {

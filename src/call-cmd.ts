@@ -67,7 +67,7 @@ import { closestNames } from "./fuzzy.js";
 import { type GradesCache, readGradesCache } from "./grades-cache.js";
 import { loadLocalBundles } from "./local-bundles.js";
 import { createStreamWriter } from "./logger.js";
-import { findTool, formatToolNotFound, normalizeToolName } from "./read-tool.js";
+import { findTool, formatToolNotFound, namespaceToolName, normalizeToolName } from "./read-tool.js";
 import {
   blockedToolsSource,
   complianceRefusalReason,
@@ -469,10 +469,13 @@ async function callOnce(
   // connect has not fetched yet: with no list to exact-match against,
   // normalizeToolName strips a leading `<namespace>_`, so `gh_search` and
   // `search` both resolve to the same wire name and a deny cannot be stepped
-  // around by retyping the argument. The post-connect check below is the one
-  // that runs against the REAL list, and covers the case this one gets wrong
-  // (a server whose own tool is genuinely called `gh_search`).
-  const preSpawnWire = `${namespace}_${normalizeToolName(namespace, toolArg)}`;
+  // around by retyping the argument. namespaceToolName then serves a name that
+  // still carries the namespace (`puppeteer` + `puppeteer_puppeteer_navigate`
+  // strips once to `puppeteer_navigate`) without a second prefix, as the real
+  // wire name is. The post-connect check below is the one that runs against
+  // the REAL list, and covers the case this one gets wrong (a server whose own
+  // tool is genuinely called `gh_search`).
+  const preSpawnWire = namespaceToolName(namespace, normalizeToolName(namespace, toolArg));
   if (isToolDenied(preSpawnWire, toolPolicy?.blockedTools)) {
     return fail(
       2,

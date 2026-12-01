@@ -83,6 +83,7 @@ import { META_TOOLS } from "../meta-tools.js";
 import { CONFIG_DIRNAME } from "../paths.js";
 import { STATE_SCHEMA_VERSION, StateSync } from "../persistence.js";
 import { brandCancelled, brandRoutingFault, isRoutingFaultResult, routeToolCall } from "../proxy.js";
+import { namespaceToolName } from "../read-tool.js";
 import { capContent } from "../result-cap.js";
 import { resetNoSamplingNotice as resetGraderNotice } from "../reward-grader.js";
 import { resetNoSamplingNotice } from "../sampling-rank.js";
@@ -156,9 +157,15 @@ function makeConnection(
     config: makeServerConfig({ namespace, name: namespace }),
     client: { callTool: vi.fn(), close: vi.fn() } as any,
     transport: {} as any,
+    // Named the way fetchToolsFromUpstream names them, so a tool that already
+    // carries its namespace is not prefixed twice here either.
     tools: tools.map((name) => ({
       name,
-      namespacedName: `${namespace}_${name}`,
+      namespacedName: namespaceToolName(
+        namespace,
+        name,
+        tools.map((n) => ({ name: n })),
+      ),
       inputSchema: { type: "object" },
     })),
     resources: [],
@@ -3818,6 +3825,66 @@ describe("ConnectServer", () => {
       expect(priv.toolRoutes.get("gh_create_issue")?.deferred).toBeUndefined();
     });
 
+    describe("a server whose tool names already carry its namespace (#232)", () => {
+      // puppeteer names its tools `puppeteer_<tool>`. discover and the cache
+      // showed `puppeteer_navigate`, exec answered `Unknown tool` for it, and
+      // activate then served `puppeteer_puppeteer_navigate`. All four must
+      // agree on one name per tool.
+      const PUPPETEER_TOOLS = ["puppeteer_navigate", "puppeteer_click"];
+
+      function cachePuppeteer(priv: any): void {
+        priv.config = makeConfig([makeServerConfig({ namespace: "puppeteer", name: "Puppeteer" })]);
+        priv.toolCache.set(
+          "puppeteer",
+          PUPPETEER_TOOLS.map((name) => ({ name })),
+        );
+        priv.rebuildRoutes();
+      }
+
+      it("discover, exec and the loaded route all use the cached name", async () => {
+        const priv = getPrivate(server);
+        cachePuppeteer(priv);
+        expect(priv.handleDiscover().content[0].text).toContain("known tools: puppeteer_navigate, puppeteer_click");
+        expect(priv.toolRoutes.get("puppeteer_navigate")).toMatchObject({ namespace: "puppeteer", deferred: true });
+
+        const conn = makeConnection("puppeteer", PUPPETEER_TOOLS);
+        conn.client.callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "navigated" }] });
+        vi.mocked(connectToUpstream).mockResolvedValueOnce(conn);
+
+        const result = await priv.handleToolCall("mcp_connect_exec", {
+          steps: [{ id: "a", tool: "puppeteer_navigate", args: { url: "about:blank" } }],
+        });
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).toContain("navigated");
+        // The upstream is called by its own name, not a stripped `navigate`.
+        expect(vi.mocked(conn.client.callTool).mock.calls[0][0]).toMatchObject({ name: "puppeteer_navigate" });
+        expect(priv.toolRoutes.get("puppeteer_navigate")?.deferred).toBeUndefined();
+        expect(priv.toolRoutes.has("puppeteer_puppeteer_navigate")).toBe(false);
+      });
+
+      it("activate names the tools as discover and the cache do", async () => {
+        const priv = getPrivate(server);
+        cachePuppeteer(priv);
+        vi.mocked(connectToUpstream).mockResolvedValueOnce(makeConnection("puppeteer", PUPPETEER_TOOLS));
+
+        const text = (await priv.handleActivate(["puppeteer"])).content[0].text;
+        expect(text).toContain("puppeteer_navigate");
+        expect(text).not.toContain("puppeteer_puppeteer_");
+        expect((await listTools(priv)).map((t) => t.name)).toEqual(
+          expect.arrayContaining(["puppeteer_navigate", "puppeteer_click"]),
+        );
+      });
+
+      it("find_tool names a hit by the name exec routes", async () => {
+        const priv = getPrivate(server);
+        cachePuppeteer(priv);
+        priv.toolCache.set("puppeteer", [{ name: "puppeteer_navigate", description: "Navigate to a URL" }]);
+        const text = (await priv.handleToolCall("mcp_connect_find_tool", { query: "navigate url" })).content[0].text;
+        expect(text).toContain("  puppeteer_navigate");
+        expect(text).not.toContain("puppeteer_puppeteer_");
+      });
+    });
+
     it("surfaces activation failure when a deferred tool can't connect", async () => {
       const priv = getPrivate(server);
       priv.config = makeConfig([makeServerConfig({ namespace: "gh" })]);
@@ -5747,8 +5814,8 @@ describe("activation always refreshes the routing table", () => {
 
     // Without the rebuild the routing table keeps whatever start() left
     // behind and the first call on an auto-loaded tool misses entirely.
-    expect(priv.toolRoutes.has("gh_gh_tool")).toBe(true);
-    expect(priv.toolRoutes.has("linear_linear_tool")).toBe(true);
+    expect(priv.toolRoutes.has("gh_tool")).toBe(true);
+    expect(priv.toolRoutes.has("linear_tool")).toBe(true);
   });
 });
 
