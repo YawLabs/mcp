@@ -19,9 +19,8 @@
 // user-global file (suppressing it would be a denial-of-service variant of
 // the same bug -- a hostile repo blanking out your real servers). That
 // covers a project file yaw-mcp cannot READ, too: unreadability is
-// attacker-controlled from inside a repo (commit `.yaw-mcp` as a regular
-// file -> ENOTDIR; commit `bundles.json` as a symlink loop -> ELOOP), so an
-// unreadable file counts as authoritative only when its path was approved
+// attacker-controlled from inside a repo (commit `bundles.json` as a symlink
+// loop -> ELOOP, or as a directory -> EISDIR), so an unreadable file counts as authoritative only when its path was approved
 // before -- see projectFileIsHonoured. The user-global
 // ~/.yaw-mcp/bundles.json is the user's own file and is NEVER gated.
 // YAW_MCP_TRUST_PROJECT=1 opts out of the check for CI/automation.
@@ -1049,10 +1048,13 @@ export function untrustedProjectWarning(probe: ProjectTrustProbe, opts: { detail
  *  one yields zero servers AND suppresses the user-global file. That is
  *  exactly the denial-of-service variant the module header warns about, and
  *  unreadability is attacker-controlled from inside a repo: committing
- *  `.yaw-mcp` as a regular FILE makes the read fail with ENOTDIR, and
- *  committing `bundles.json` as a symlink loop makes it fail with ELOOP.
- *  Both survive `git clone` byte-for-byte on Linux/macOS, so any client
- *  opened in that checkout would silently lose every server.
+ *  `bundles.json` as a symlink loop makes the read fail with ELOOP, and
+ *  committing it as a directory makes it fail with EISDIR. Both survive
+ *  `git clone` on Linux/macOS, so any client opened in that checkout would
+ *  silently lose every server. (Committing `.yaw-mcp` itself as a regular
+ *  FILE no longer gets this far: findProjectConfigDir in paths.ts stats the
+ *  candidate and skips anything that is not a directory, so no probe path is
+ *  ever built under it.)
  *
  *  So an unreadable file is honoured ONLY when its PATH is already in the
  *  trust store -- the user approved that exact file before, and "an approved
@@ -1067,10 +1069,10 @@ export function untrustedProjectWarning(probe: ProjectTrustProbe, opts: { detail
  *  "treat this checkout as approved", which is a strictly larger grant than
  *  the one being made here.
  *
- *  Exported for tests: the unreadable shapes that reach this branch (ENOTDIR,
- *  ELOOP, EACCES) cannot all be produced on every platform -- Windows maps
- *  the ENOTDIR shape to ENOENT and needs a privileged account for symlinks --
- *  so the decision itself is unit-tested over synthesized probes. */
+ *  Exported for tests: the unreadable shapes that reach this branch (ELOOP,
+ *  EISDIR, EACCES) cannot all be produced on every platform -- Windows needs
+ *  a privileged account for symlinks and has no chmod 000 -- so the decision
+ *  itself is unit-tested over synthesized probes. */
 export function projectFileIsHonoured(probe: ProjectTrustProbe): boolean {
   if (probe.status === "none") return false;
   if (probe.status === "unreadable") return probe.bypassed || probe.pathTrusted === true;
@@ -1345,9 +1347,9 @@ export async function loadLocalBundles(
 // atomicWriteFile only ever prevented TORN files, never lost updates.
 //
 //   1. In-process promise chain (bundleWriteChain, entered through
-//      serializeBundleWrite): concurrent upsert/remove/set calls inside ONE
-//      process run one at a time. Same pattern as saveState in
-//      persistence.ts.
+//      serializeBundleWrite): concurrent upsert/remove/updateGitPin/set
+//      calls inside ONE process run one at a time. Same pattern as
+//      saveState in persistence.ts.
 //
 //   2. Cross-process lockfile (withBundlesLock): two yaw-mcp PROCESSES -- two
 //      terminals running `yaw-mcp add`, or the CLI racing the Yaw Terminal
@@ -1376,8 +1378,8 @@ export async function loadLocalBundles(
 let bundleWriteChain: Promise<void> = Promise.resolve();
 
 /** Run `fn` as the next link of the in-process write chain (serializer 1
- *  above). The ONE way onto the chain: upsert, remove and `set` all enter
- *  through here so no writer can skip it. A rejected `fn` still advances the
+ *  above). The ONE way onto the chain: upsert, remove, updateGitPin and `set`
+ *  all enter through here so no writer can skip it. A rejected `fn` still advances the
  *  chain -- the failure is the caller's to report, and must never wedge every
  *  later write behind it. */
 export function serializeBundleWrite<T>(fn: () => Promise<T>): Promise<T> {
@@ -1601,7 +1603,7 @@ function envStrings(raw: unknown): Record<string, string> | undefined {
  * outside the writer's vocabulary. All of it silently, under an "Updated ..."
  * success line.
  *
- * Four rules, in order:
+ * Five rules, in order:
  *   1. A field the incoming entry leaves UNDEFINED keeps its on-disk value.
  *      (Defined fields win: command/args/description are exactly what a
  *      re-add is FOR.)

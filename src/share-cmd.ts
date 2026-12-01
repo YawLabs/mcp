@@ -269,7 +269,7 @@ export async function runShare(opts: ShareCommandOptions): Promise<{ exitCode: n
 
   const buildDir = e.git.commit ? gitBuildDir(e.namespace, e.git.commit, home) : null;
   const built = buildDir !== null && readBuildMarker(buildDir, e.git.commit) !== null;
-  const pkgDir = built ? join(buildDir, ...(e.git.subdir ?? "").split(/[\\/]/).filter(Boolean)) : null;
+  const pkgDir = built ? join(buildDir, ...relativeSegments(e.git.subdir ?? "")) : null;
   // An absent yaw-mcp.json reads as an empty manifest: every flag is spelled
   // out, and that is the ordinary case, so it earns no note.
   const manifest = built ? readGitManifest(buildDir, e.git.subdir).manifest : null;

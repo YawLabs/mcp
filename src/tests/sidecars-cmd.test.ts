@@ -720,13 +720,16 @@ describe("runSidecarsInstall", () => {
     );
     // The loader gates a project file on `yaw-mcp trust`; the documented CI
     // escape hatch is what makes this reachable without a trust store fixture.
-    // runSidecarsInstall does not take an `env`, so it has to be the real one.
+    // It goes in through the INJECTED env with the real one cleared, which also
+    // pins that the bundles.json load reads opts.env (as the git build does)
+    // rather than process.env -- otherwise the project file is ignored here.
     const priorBypass = process.env.YAW_MCP_TRUST_PROJECT;
-    process.env.YAW_MCP_TRUST_PROJECT = "1";
+    delete process.env.YAW_MCP_TRUST_PROJECT;
     try {
       const res = await runSidecarsInstall({
         home,
         cwd: project,
+        env: { ...process.env, YAW_MCP_TRUST_PROJECT: "1" },
         runNpm: async () => 0,
         out: () => {},
         err: () => {},

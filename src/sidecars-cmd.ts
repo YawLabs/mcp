@@ -117,7 +117,7 @@ export interface SidecarSpec {
  * The servers this command means by "an npx server": a LOCAL server whose
  * command classifies as an npx launch.
  *
- * ONE predicate, not one per caller. Three sites have to answer this
+ * ONE predicate, not one per caller. Four sites have to answer this
  * identically -- collectSidecarSpecs and the two skip collectors, which
  * PARTITION the same server set into "installed" and "passed over", and
  * unhostedReasons, which decides whether there is any server to ask "will oam
@@ -823,7 +823,7 @@ async function unhostedReasons(
   const npx = servers.filter(isLocalNpxServer);
   if (npx.length === 0) return [];
   const probe = await (opts.oamProbe ?? probeOam)();
-  const { runtime: configDefault } = await describeDefaultRuntime({ cwd: opts.cwd, home, bundles });
+  const { runtime: configDefault } = await describeDefaultRuntime({ cwd: opts.cwd, home, bundles, env: opts.env });
   const verdicts = npx.map((s) =>
     // `args` rides along because describeServerRuntime now mirrors
     // rewriteForOam's launch-shape gates too: a spec it refuses (a git/path
@@ -895,7 +895,10 @@ export async function runSidecarsInstall(opts: SidecarsInstallOptions = {}): Pro
   const printErrStream = createStreamWriter(process.stderr);
   const printErr = opts.err ?? ((s: string) => printErrStream(`${s}\n`));
 
-  const bundles = await loadLocalBundles({ cwd: opts.cwd, home });
+  // `env` rides along so the loader's project-trust gate (YAW_MCP_TRUST_PROJECT,
+  // the unowned-project-dir opt-in) reads the SAME env buildGitEntriesFor hands
+  // the git build -- the mismatch bundles-cmd.ts documents for `bundles match`.
+  const bundles = await loadLocalBundles({ cwd: opts.cwd, home, env: opts.env });
   // Surface the loader's diagnostics, the way bundles-cmd and local-add-cmd
   // already do. Without this an invalid JSON / non-array `servers` / EACCES
   // read reached the user as "you have no servers" with the one line that names
