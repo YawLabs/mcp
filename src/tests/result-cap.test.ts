@@ -208,18 +208,25 @@ describe("capContent", () => {
   });
 
   it("does not split a multi-byte character", () => {
-    // The budget has to make the cut land MID-SEQUENCE or this proves
-    // nothing: with two-byte characters and an even text budget the slice
-    // lands on a boundary by luck. 2001 is odd, and capContent subtracts an
-    // even envelope allowance from it, so the byte cut falls between the two
-    // halves of an "é" -- which a naive Buffer.subarray decodes to U+FFFD and
-    // hands the model as a corrupted final token.
-    const r = capContent([text("é".repeat(5_000))], 2_001);
-    expect(r.capped).toBe(true);
-    const cut = r.content[0]?.text ?? "";
-    expect(cut).not.toContain("�");
-    // Every kept character survived whole.
-    expect([...cut].every((ch) => ch === "é")).toBe(true);
+    // fitTextBlock binary-searches the largest cut whose serialized block
+    // fits, so the naive cut (a bare Buffer.subarray decode, keeping the
+    // U+FFFD a severed sequence turns into) only shows up when the U+FFFD
+    // costs no more than the bytes it replaces. For a two-byte "é" it costs
+    // MORE (3 bytes for 1), so the search always settles on a whole-char cut
+    // and a two-byte fixture cannot fail. A four-byte emoji severed after 3
+    // bytes decodes to ONE U+FFFD of exactly 3 bytes: that cut fits wherever
+    // the whole-char one does and is longer, so the search keeps it. Four
+    // consecutive budgets put that 3-byte remainder under one of them
+    // whatever the envelope overhead is.
+    for (const budget of [2_001, 2_002, 2_003, 2_004]) {
+      const r = capContent([text("\u{1F600}".repeat(1_000))], budget);
+      expect(r.capped).toBe(true);
+      const cut = r.content[0]?.text ?? "";
+      expect(cut.length, `budget ${budget}`).toBeGreaterThan(0);
+      expect(cut, `budget ${budget}`).not.toContain("�");
+      // Every kept character survived whole.
+      expect([...cut].every((ch) => ch === "\u{1F600}")).toBe(true);
+    }
   });
 
   it("drops a non-text block whole rather than cutting it in half", () => {
@@ -241,13 +248,6 @@ describe("capContent", () => {
     expect(r.content.some((c) => c.type === "resource")).toBe(false);
   });
 
-  it("still emits the notice when the budget is too small to keep any text", () => {
-    const r = capContent([text("z".repeat(10_000))], 10);
-    expect(r.capped).toBe(true);
-    expect(r.content).toHaveLength(1);
-    expect(r.content[0]?.text).toContain("has been CUT");
-  });
-
   it("exceeds a sub-notice ceiling rather than cutting silently -- the one exception", () => {
     // A ceiling smaller than the notice cannot be honoured AND still say the
     // result was cut. Reporting the cut wins: a silently truncated log reads
@@ -255,10 +255,12 @@ describe("capContent", () => {
     // exists to prevent. Pinned so the exception stays deliberate and known
     // rather than turning up later as a surprise.
     const r = capContent([text("z".repeat(10_000))], 10);
+    expect(r.capped).toBe(true);
     const actual = Buffer.byteLength(JSON.stringify(r.content), "utf8");
     expect(actual).toBeGreaterThan(10);
     // And it is ONLY the notice -- no content rode along past the budget.
     expect(r.content).toHaveLength(1);
+    expect(r.content[0]?.text).toContain("has been CUT");
     expect(r.bytesKept).toBe(0);
   });
 

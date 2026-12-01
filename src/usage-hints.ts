@@ -1,4 +1,5 @@
 import { LEARNING_MIN_OBSERVATIONS, type NamespaceUsage, PENALTY_RATE_THRESHOLD } from "./learning.js";
+import { compareNamespaces } from "./namespace-order.js";
 import type { DetectedPack } from "./pack-detect.js";
 
 // Inline usage hints for discover() output. Two signals:
@@ -138,8 +139,8 @@ export interface FlakyNamespaceEntry {
 // Shared selector for the flaky-namespace lists shown by handleHealth
 // and `yaw-mcp doctor`'s RELIABILITY section. Filter rules are the same as
 // formatReliabilityWarning; sort is worst-rate first, tie-break by most
-// calls (more evidence = more credible), then alphabetical so output is
-// deterministic. Caller passes any pre-filter (e.g., handleHealth
+// calls (more evidence = more credible), then by namespace in code-unit
+// order (compareNamespaces) so output is deterministic. Caller passes any pre-filter (e.g., handleHealth
 // excludes currently-connected namespaces).
 export function selectFlakyNamespaces(entries: Iterable<FlakyNamespaceEntry>, limit: number): FlakyNamespaceEntry[] {
   if (limit <= 0) return [];
@@ -153,7 +154,7 @@ export function selectFlakyNamespaces(entries: Iterable<FlakyNamespaceEntry>, li
       const bRate = b.usage.succeeded / b.usage.dispatched;
       if (aRate !== bRate) return aRate - bRate;
       if (a.usage.dispatched !== b.usage.dispatched) return b.usage.dispatched - a.usage.dispatched;
-      return a.namespace.localeCompare(b.namespace);
+      return compareNamespaces(a.namespace, b.namespace);
     })
     .slice(0, limit);
 }

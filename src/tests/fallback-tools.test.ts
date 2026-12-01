@@ -22,23 +22,41 @@ describe("fallbackToolsFor", () => {
 
     const vault = fallbackToolsFor({ command: "podman", args: ["run", "-i", "hashicorp/vault-mcp-server"] });
     expect(vault?.map((t) => t.name)).toContain("read_secret");
+    // The image spelled with the default registry's other host name.
+    expect(fallbackToolsFor(docker("index.docker.io/hashicorp/vault-mcp-server"))).toBe(vault);
   });
 
-  it("matches the server's own binary, by basename and without .exe", () => {
-    expect(fallbackToolsFor({ command: "C:\\tools\\vault-mcp-server.exe", args: ["stdio"] })).toBe(
-      fallbackToolsFor(docker("hashicorp/vault-mcp-server")),
-    );
+  it("matches the server's own binary, by basename and without a Windows extension", () => {
+    const vault = fallbackToolsFor(docker("hashicorp/vault-mcp-server"));
+    expect(vault).toBeDefined();
+    expect(fallbackToolsFor({ command: "C:\\tools\\vault-mcp-server.exe", args: ["stdio"] })).toBe(vault);
+    expect(fallbackToolsFor({ command: "vault-mcp-server.cmd" })).toBe(vault);
     expect(fallbackToolsFor({ command: "/usr/local/bin/github-mcp-server", args: ["stdio"] })).toBe(
       fallbackToolsFor(docker("ghcr.io/github/github-mcp-server")),
     );
   });
 
+  it("looks through a `cmd /c` wrapper, as the deny lists do", () => {
+    const gh = fallbackToolsFor(docker("ghcr.io/github/github-mcp-server"));
+    expect(gh).toBeDefined();
+    expect(
+      fallbackToolsFor({ command: "cmd", args: ["/c", "docker", "run", "-i", "ghcr.io/github/github-mcp-server"] }),
+    ).toBe(gh);
+    expect(fallbackToolsFor({ command: "cmd", args: ["/c", "github-mcp-server stdio"] })).toBe(gh);
+  });
+
   it("never matches on a name the user chose, an env var, another image or a remote entry", () => {
-    // A fork's image, the old npm server (a different tool set), and the
-    // image name passed to something that is not a container runtime.
+    // A fork's image, the old npm server (a different tool set), and an image
+    // or binary name given to something that does not run it: an interpreter
+    // (whose script a `command:` deny would still match by basename, but a
+    // script is not the Go binary), or a container runtime with no `run`.
     expect(fallbackToolsFor(docker("-e", "GITHUB_TOKEN", "someone/github-mcp-fork"))).toBeUndefined();
     expect(fallbackToolsFor({ command: "npx", args: ["-y", "@modelcontextprotocol/server-github"] })).toBeUndefined();
     expect(fallbackToolsFor({ command: "node", args: ["ghcr.io/github/github-mcp-server"] })).toBeUndefined();
+    expect(fallbackToolsFor({ command: "node", args: ["/home/me/github-mcp-server"] })).toBeUndefined();
+    expect(fallbackToolsFor({ command: "python", args: ["vault-mcp-server"] })).toBeUndefined();
+    expect(fallbackToolsFor({ command: "cmd", args: ["/c", "node", "github-mcp-server"] })).toBeUndefined();
+    expect(fallbackToolsFor({ command: "docker", args: ["pull", "ghcr.io/github/github-mcp-server"] })).toBeUndefined();
     expect(fallbackToolsFor({})).toBeUndefined();
   });
 

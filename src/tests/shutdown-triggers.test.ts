@@ -42,11 +42,13 @@ describe("registerShutdownTriggers", () => {
     expect([...proc.listeners.keys()].sort()).toEqual(["SIGINT", "SIGTERM"]);
   });
 
-  it("registers stdin end AND close -- the events the SDK transport never binds", () => {
-    // The regression this whole module exists for. StdioServerTransport.start()
-    // attaches only 'data' and 'error', so nothing in the SDK notices EOF and
-    // transport.onclose never fires. If these two ever stop being registered,
-    // shutdown() stops running on Windows and upstream children leak again.
+  it("registers stdin end AND close -- the events that end the process, not just the MCP connection", () => {
+    // The regression this whole module exists for. The v2 StdioServerTransport
+    // does close itself on stdin 'end'/'close', but that only closes the MCP
+    // connection: yaw-mcp never ties an instance's onclose to shutdown (see
+    // shutdown-triggers.ts's header), so these listeners are still what runs
+    // the upstream teardown. If they ever stop being registered, shutdown()
+    // stops running on Windows and upstream children leak again.
     const proc = makeTarget();
     const stdin = makeTarget();
     registerShutdownTriggers(() => {}, { proc, stdin });

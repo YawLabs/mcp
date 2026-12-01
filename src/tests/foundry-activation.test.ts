@@ -91,7 +91,7 @@ const SERVERS: RankableServer[] = [
 ];
 
 // Invented dispatch intents. These are RAW strings, the shape server.ts hands
-// to redactIntent at the dispatch call site (server.ts:3735), and they go
+// to redactIntent at the dispatch call site (handleDispatch), and they go
 // through the real redactor below rather than being hand-written as token
 // bags -- so the traces on disk carry whatever redactIntent actually emits
 // today (sorted, lowercased, bare alphanumeric runs, structured PII scrubbed)
@@ -317,7 +317,7 @@ describe("foundry activation path (mechanism only -- synthetic traces, temp home
     // computation being dropped entirely -- a production `belowFloor` pinned
     // to a constant false leaves this file green.
     //
-    // The below-floor side is covered next door, in foundry-cmd.test.ts:103
+    // The below-floor side is covered next door, in foundry-cmd.test.ts
     // ("warns at export time when the corpus scores below the routing-gate
     // floor"), which feeds traces whose tokens name neither server's
     // vocabulary and asserts both the stderr warning and `belowFloor === true`

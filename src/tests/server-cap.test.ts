@@ -162,6 +162,23 @@ describe("evaluateServerCap", () => {
     expect(msg.indexOf("apple")).toBeLessThan(msg.indexOf("zebra"));
   });
 
+  it("breaks idle ties in code-unit order, not the host locale's", () => {
+    // localeCompare puts "apple" before "Zebra" (and its answer varies by
+    // locale); compareNamespaces, the order proxy.ts lists namespaces in,
+    // puts the uppercase code unit first on every machine.
+    const msg = expectRefusal(
+      evaluateServerCap(
+        "new",
+        [
+          { namespace: "apple", idleCount: 2 },
+          { namespace: "Zebra", idleCount: 2 },
+        ],
+        2,
+      ),
+    );
+    expect(msg.indexOf('"Zebra"')).toBeLessThan(msg.indexOf('"apple"'));
+  });
+
   it("counts exactly the slots it is given — the caller decides what an error-state connection is", () => {
     // Contract test: the helper has no notion of connection status, so the
     // filtering server.ts's evaluateCapFor does is what a dead slot costs.
@@ -256,6 +273,23 @@ describe("token ceiling", () => {
     const loaded = [slot("small", 500, 9), slot("big", 30_000, 0)];
     const msg = expectRefusal(evaluateServerCap("c", loaded, 6, { tokenCap: 20_000, candidateTokens: 100 }));
     expect(msg.indexOf('"big"')).toBeLessThan(msg.indexOf('"small"'));
+  });
+
+  it("breaks token ties in code-unit order, not the host locale's", () => {
+    const loaded = [slot("apple", 15_000), slot("Zebra", 15_000)];
+    const msg = expectRefusal(evaluateServerCap("c", loaded, 6, { tokenCap: 20_000, candidateTokens: 100 }));
+    expect(msg.indexOf('"Zebra"')).toBeLessThan(msg.indexOf('"apple"'));
+  });
+
+  it("does not advise unloading when the candidate alone is over the ceiling", () => {
+    // Deactivating other servers cannot make room for a candidate that does
+    // not fit on its own; the refusal has its own branch so the model is not
+    // sent round that loop.
+    const msg = expectRefusal(evaluateServerCap("c", [], 6, { tokenCap: 1_000, candidateTokens: 5_000 }));
+    expect(msg).toContain("~5000 tokens");
+    expect(msg).toContain("on their own");
+    expect(msg).toContain("mcp_connect_read_tool");
+    expect(msg).not.toContain("mcp_connect_deactivate");
   });
 
   it("omits the token figure for a slot that was never estimated", () => {

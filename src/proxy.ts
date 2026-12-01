@@ -1,6 +1,7 @@
 import { scrubForWarning } from "./health-score.js";
 import { log } from "./logger.js";
 import { LITE_META_TOOL_NAMES, META_TOOLS } from "./meta-tools.js";
+import { compareNamespaces } from "./namespace-order.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "./types.js";
 import { resolveTimeoutEnv } from "./upstream.js";
 
@@ -99,9 +100,9 @@ export interface BuiltinResource {
  * this stayed invisible -- but that is a client-side compensation, and yaw-mcp
  * is used by clients with no such mechanism. Withholding the catalog at the
  * SERVER makes the gateway pattern work everywhere: discovery moves to
- * mcp_connect_discover / _suggest / _bundles, activation is explicit, and
- * mcp_connect_dispatch still reaches any tool by name without it ever having
- * been advertised.
+ * mcp_connect_discover / _suggest / _bundles, activation is explicit, and a
+ * tools/call by name or an mcp_connect_exec step still reaches any tool
+ * without it ever having been advertised.
  */
 export type ToolExposure = "gateway" | "lite" | "full";
 
@@ -116,10 +117,9 @@ export type ToolExposure = "gateway" | "lite" | "full";
  *  (gateway/lite exposure) and tools (a per-namespace filter) that the routes
  *  still carry, so each list asks its route table who owns a name and
  *  advertises only the owner's entry. Within a namespace the upstream's own
- *  order is kept: re-sorting would reorder tools against their own server. */
-export function compareNamespaces(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
+ *  order is kept: re-sorting would reorder tools against their own server.
+ *  Defined in namespace-order.ts so the pure helpers can share it. */
+export { compareNamespaces };
 
 function connectionsInOrder(activeConnections: Map<string, UpstreamConnection>): UpstreamConnection[] {
   return [...activeConnections.values()].sort((a, b) => compareNamespaces(a.config.namespace, b.config.namespace));
@@ -135,8 +135,8 @@ export function buildToolList(
   // Optional per-namespace filter: when a namespace has an entry, only
   // tools whose BARE name is in the set are advertised via tools/list.
   // Routes (buildToolRoutes) stay complete regardless, so the filter
-  // only affects surfacing — mcp_connect_dispatch can still reach
-  // hidden tools by name.
+  // only affects surfacing — a tools/call by name or an mcp_connect_exec
+  // step still reaches a hidden tool.
   toolFilters?: Map<string, Set<string>>,
   // Defaults to "full" so this function's contract is unchanged for any
   // caller that does not pass it. The POLICY default (gateway) lives in
@@ -149,7 +149,7 @@ export function buildToolList(
   exposedNamespaces?: ReadonlySet<string>,
   // Per-TOOL deny predicate, taking the flattened wire name. Distinct from
   // toolFilters above in both key and intent: filters are the model's own
-  // per-session narrowing and keep hidden tools reachable by dispatch, while
+  // per-session narrowing and keep hidden tools reachable by name, while
   // a deny is the user's policy and is refused at the call gate too. Absent
   // by default, so a caller that does not pass it sees no behaviour change.
   isDenied?: (wireName: string) => boolean,
@@ -250,9 +250,10 @@ export function buildToolList(
     if (!server.toolCache || server.toolCache.length === 0) continue;
     // These placeholders ARE the ~27,000 tokens gateway mode exists to
     // remove. Withholding them costs nothing in reach: buildToolRoutes
-    // ignores exposure, so mcp_connect_dispatch and a first tools/call
-    // still activate the server and re-dispatch. Lite withholds them for
-    // the same reason.
+    // ignores exposure, so a first tools/call by name (or an
+    // mcp_connect_exec step) still activates the server and re-dispatches,
+    // and mcp_connect_dispatch still loads it from an intent. Lite
+    // withholds them for the same reason.
     if (exposure !== "full") continue;
     const filter = toolFilters?.get(server.namespace);
     for (const cached of server.toolCache) {
@@ -741,6 +742,14 @@ let callTimeoutMs: number | undefined;
 function callTimeout(): number {
   callTimeoutMs ??= resolveTimeoutEnv("MCP_CALL_TIMEOUT", 60_000);
   return callTimeoutMs;
+}
+
+/** Tests only: forget the memoized ceiling, so the next proxied call reads
+ *  MCP_CALL_TIMEOUT again. Without it a test asserting the 60s default
+ *  inherits whatever an earlier call in the same module memoized -- the
+ *  developer's own exported MCP_CALL_TIMEOUT included. */
+export function __resetCallTimeout(): void {
+  callTimeoutMs = undefined;
 }
 
 /** One upstream progress notification, as the SDK hands it to `onprogress`. */

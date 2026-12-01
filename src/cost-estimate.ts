@@ -9,7 +9,7 @@
 // prints with a leading tilde.
 //
 // Connected servers: measure the actual tool definitions the LLM would
-// see — name + description + inputSchema, serialized as JSON.
+// see — the whole tools/list entry the proxy advertises, serialized as JSON.
 //
 // Not-yet-connected servers (toolCache only): we don't have inputSchema
 // yet, so we pad each tool with a conservative schema-overhead constant.
@@ -64,19 +64,39 @@ export function estimateFromToolCache(
 }
 
 // Server is connected — measure the tool defs the LLM actually sees.
-// This is the authoritative estimate; no cached=true on the result.
+// This is the authoritative estimate; no cached=true on the result. "What
+// the LLM sees" is the entry buildToolList (proxy.ts) emits for the tool:
+// the namespaced wire name plus title, outputSchema, annotations and _meta,
+// not only name/description/inputSchema. Leaving those out under-counted
+// structured-output servers, and this number also feeds the
+// YAW_MCP_TOOL_TOKEN_CAP decision, so the ceiling admitted more than it said.
 export function estimateFromConnectedTools(
-  tools: Array<{ name: string; description?: string; inputSchema: Record<string, unknown> }>,
+  tools: Array<{
+    name: string;
+    /** The wire name buildToolList advertises; `name` is used when absent. */
+    namespacedName?: string;
+    title?: string;
+    description?: string;
+    inputSchema: Record<string, unknown>;
+    outputSchema?: Record<string, unknown>;
+    annotations?: Record<string, unknown>;
+    _meta?: Record<string, unknown>;
+  }>,
 ): CostSample {
   if (tools.length === 0) return { tools: 0, bytes: 0, tokens: 0, cached: false };
   let bytes = 0;
   for (const t of tools) {
     try {
+      // Same fields, same order as buildToolList's active-tool entry.
       bytes += Buffer.byteLength(
         JSON.stringify({
-          name: t.name,
+          name: t.namespacedName ?? t.name,
+          title: t.title,
           description: t.description,
           inputSchema: t.inputSchema,
+          outputSchema: t.outputSchema,
+          annotations: t.annotations,
+          _meta: t._meta,
         }),
         "utf8",
       );

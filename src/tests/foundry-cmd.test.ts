@@ -384,7 +384,7 @@ describe("defaultLoadServers", () => {
       const servers = await defaultLoadServers(cwd, home);
       expect(servers).toHaveLength(1);
       expect(servers[0].tools).toEqual(
-        fallbackToolsFor({ command: "docker", args: ["ghcr.io/github/github-mcp-server"] }),
+        fallbackToolsFor({ command: "docker", args: ["run", "ghcr.io/github/github-mcp-server"] }),
       );
       expect(servers[0].tools.length).toBeGreaterThan(0);
     });
