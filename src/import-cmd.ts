@@ -72,7 +72,8 @@
 //     names the span (never the string around it), because this command does
 //     not know whether that client would have filled it in.
 //   * Nothing is dropped in silence: an `env` / `headers` shape the loader
-//     would refuse is named (key names only), and one un-removable key never
+//     would refuse is named (key names only), so is an `args` element that is
+//     not a string, a `url` a command overrides, and one un-removable key never
 //     aborts the removal of the others.
 
 import { homedir } from "node:os";
@@ -572,20 +573,25 @@ function toEntry(key: string, value: unknown, vars: ClientVars | null): BuiltEnt
     m === undefined ? undefined : Object.fromEntries(Object.entries(m).map(([k, val]) => [k, expand(val)]));
 
   const command = typeof v.command === "string" && v.command.trim() !== "" ? expand(v.command) : undefined;
-  const url = typeof v.url === "string" && v.url.trim() !== "" ? expand(v.url) : undefined;
-  if (!command && !url) return null;
+  // The url is NOT expanded here: whether it is carried over at all depends on
+  // the command, and a url that is left behind must not have its `${...}`
+  // spans judged -- recorded as unresolved they refused a local server over a
+  // string it never carries, and recorded as verbatim they were warned about
+  // as "carried across" when they were not. The remote branch expands it.
+  const rawUrl = typeof v.url === "string" && v.url.trim() !== "" ? v.url : undefined;
+  if (!command && !rawUrl) return null;
   // Both at once is the loader's "genuinely ambiguous" shape (validateEntry
   // defaults it to local and lets command win). The import makes the same
   // call -- but SAYS so, naming the url it leaves behind, because the header
   // promises nothing is dropped in silence and the url can be the half the
   // user actually meant. Through `discarded`, so it prints beside the
-  // env/headers notes as a warning naming the client file. The url goes
-  // through scrubForWarning first: a `user:key@` or `?key=` in it is a
-  // credential, and this line is printed.
+  // env/headers notes as a warning naming the client file. The url is named
+  // as the client file spells it, through scrubForWarning first: a
+  // `user:key@` or `?key=` in it is a credential, and this line is printed.
   const dropped: string[] = [];
-  if (command && url) {
+  if (command && rawUrl) {
     dropped.push(
-      `ignoring 'url' on "${displaySafe(key)}" (the entry also has a command, so it is imported as a local stdio server) -- ${displaySafe(scrubForWarning(url))} was not carried over`,
+      `ignoring 'url' on "${displaySafe(key)}" (the entry also has a command, so it is imported as a local stdio server) -- ${displaySafe(scrubForWarning(rawUrl))} was not carried over`,
     );
   }
 
@@ -600,9 +606,10 @@ function toEntry(key: string, value: unknown, vars: ClientVars | null): BuiltEnt
     ...(typeof v.description === "string" ? { description: v.description } : {}),
   };
 
-  if (!command && url) {
-    // The url was the only thing expanded so far, so every span recorded by
-    // now sits in it.
+  if (!command && rawUrl) {
+    // The url is the first thing expanded (there is no command), so every
+    // span recorded by now sits in it.
+    const url = expand(rawUrl);
     const inUrl = unresolved.size > 0;
     const rawHeaders = readStringMap(v.headers);
     const headers = expandMap(rawHeaders.map);
@@ -636,6 +643,20 @@ function toEntry(key: string, value: unknown, vars: ClientVars | null): BuiltEnt
   const args = Array.isArray(v.args)
     ? v.args.filter((a): a is string => typeof a === "string").map((a) => expand(a))
     : undefined;
+  // What `args` lost is named like a malformed env/headers: a non-string
+  // element (`"args": ["--port", 8080]`) silently left the server launching
+  // with a different argv than the client gave it, and a non-array `args`
+  // silently took every argument with it.
+  if (v.args !== undefined && !Array.isArray(v.args)) {
+    dropped.push(
+      `ignoring 'args' on "${displaySafe(key)}" (expected an array of strings) -- the server will start with none of its arguments`,
+    );
+  }
+  if (Array.isArray(v.args)) {
+    v.args.forEach((a, i) => {
+      if (typeof a !== "string") dropped.push(`ignoring args[${i}] on "${displaySafe(key)}" (expected a string value)`);
+    });
+  }
   const rawEnv = readStringMap(v.env);
   const env = expandMap(rawEnv.map);
   return {
@@ -1141,8 +1162,10 @@ interface ImportedEntry {
 type ImportSite = NonNullable<ReturnType<typeof resolveInstallSite>>;
 
 /** Where the search for yaw-mcp's own entry looked, and what it found. The
- *  real run decides from it whether the originals may go, and a dry run with
- *  --remove-originals previews that same decision from it. */
+ *  real run decides from it whether the originals may go -- and searches again
+ *  from the file re-read just before the removal, which is the answer that
+ *  lets them -- and a dry run with --remove-originals previews that same
+ *  decision from it. */
 interface BrokerSearch {
   /** Every container searched, the imported one FIRST. */
   searched: ContainerRef[];
@@ -1229,24 +1252,8 @@ async function searchForBroker(
   for (let i = 0; i < searched.length; i++) {
     // The imported container is FIRST and is the VIEW already in hand, so the
     // single-scope clients read no extra files at all.
-    // Its wiring question folds across the drive-letter-case siblings exactly
-    // as readContainer's does for every other container: `source` is the ONE
-    // sibling the servers were read from, and a broker entry an older version
-    // wrote under the other case of that same project wires the client just
-    // as much.
     const read: ContainerRead =
-      i === 0
-        ? {
-            state: "container",
-            wired:
-              isWiredIn(source) ||
-              isWiredIn(
-                classifyClientConfig(source.raw, searched[0], {
-                  containerPaths: driveCaseVariants(searched[0], source.raw),
-                }),
-              ),
-          }
-        : await readContainer(searched[i]);
+      i === 0 ? { state: "container", wired: isSourceWired(source, searched[0]) } : await readContainer(searched[i]);
     if (read.state === "container" && read.wired) {
       wiredIn = searched[i];
       break;
@@ -1254,6 +1261,20 @@ async function searchForBroker(
     if (read.state === "refused") refused.set(searched[i], read);
   }
   return { searched, wiredIn, refused, installRef };
+}
+
+/** Does the imported container -- `view`, read at `ref` -- hold a yaw-mcp
+ *  entry? The question folds across the drive-letter-case siblings exactly as
+ *  readContainer's does for every other container: `view` is the ONE sibling
+ *  the servers were read from, and a broker entry an older version wrote under
+ *  the other case of that same project wires the client just as much. Asked
+ *  of the plan's view by searchForBroker, and again of the file as it is NOW
+ *  just before the originals come out of it. */
+function isSourceWired(view: ClientConfigView, ref: ContainerRef): boolean {
+  return (
+    isWiredIn(view) ||
+    isWiredIn(classifyClientConfig(view.raw, ref, { containerPaths: driveCaseVariants(ref, view.raw) }))
+  );
 }
 
 /**
@@ -1995,6 +2016,18 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
   if (fresh.read.kind !== "ok" || fresh.raw === null) {
     printErr(
       `yaw-mcp import: ${displaySafe(resolved.absolute)} changed while this was running and no longer reads as a config with those entries; nothing was removed from it. The servers are imported either way -- check the file and remove the entries by hand.`,
+    );
+    return { exitCode: 0, written };
+  }
+  // The wiring was judged from the plan's view too, and the window that let
+  // the client rewrite the entries let it drop the yaw-mcp entry as well --
+  // after which removing the originals leaves it reaching none of them. So
+  // the search runs again, from the file as it is NOW; it reads the other
+  // scopes' files afresh as well.
+  const recheck = await searchForBroker(site, removalSite, fresh, opts, home, appData);
+  if (!recheck.wiredIn) {
+    printErr(
+      `Not removing the originals: the yaw-mcp entry in ${describeContainer(wiredIn)} is no longer there -- ${removalRefusal(recheck, target)}`,
     );
     return { exitCode: 0, written };
   }

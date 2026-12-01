@@ -14,9 +14,10 @@
 // the `jsonc-parser` package) so the user's `// note` and `/* block */` text,
 // and every member the edit is not about, survive a write-back. Use the
 // read-only path when you only need to inspect; use the editing path when you
-// have to write the file BACK to disk (install-cmd.ts, import-cmd.ts,
-// try-cmd.ts and local-set-cmd.ts all rewrite a config the user may have
-// commented by hand).
+// have to write the file BACK to disk (the client-config JSON adapter,
+// config-loader.ts, local-bundles.ts, local-set-cmd.ts and
+// claude-code-settings.ts all rewrite a config the user may have commented by
+// hand).
 //
 // Trailing commas (e.g. `[1, 2,]` or `{"a": 1,}`) are stripped before
 // passing to JSON.parse. Hand-edited configs commonly have them; stripping
@@ -41,6 +42,7 @@ import {
   type ParseError,
   parseTree,
 } from "jsonc-parser";
+import { detectLineEnding } from "./line-ending.js";
 
 export function stripJsoncComments(src: string): string {
   let out = "";
@@ -227,7 +229,12 @@ export function parseJsonc(src: string): unknown {
 // (atomicWriteFile etc.). Offsets are computed against the text each call is
 // handed, so apply edits one at a time, each against the result of the last.
 
-// Formatting for the shapes still delegated to jsonc-parser's `modify`.
+// Formatting for the shapes still delegated to jsonc-parser's `modify`. The
+// `eol` here is only a FALLBACK: jsonc-parser's formatter takes the line
+// ending from the first line break of the document it formats (format.js
+// getEOL, jsonc-parser 3.3.1) and reads this one only for a text with none --
+// where the file's own reading (detectLineEnding) is LF too. So a fallback
+// edit to a CRLF file writes CRLF; src/tests/jsonc-splice.test.ts pins it.
 const FORMATTING_OPTIONS: FormattingOptions = {
   insertSpaces: true,
   tabSize: 2,
@@ -282,12 +289,6 @@ function isOneLine(text: string, node: Node): boolean {
     if (isLineBreak(text[i])) return false;
   }
   return true;
-}
-
-/** The file's own line ending, read from its first line break. */
-function detectEol(text: string): string {
-  const match = /\r\n|\n|\r/.exec(text);
-  return match ? match[0] : "\n";
 }
 
 /** The indent step to render new members of `container` with: what its
@@ -370,7 +371,7 @@ function commaAfter(text: string, from: number): number | undefined {
  *  case -- is the same question for both containers, which is why this is one
  *  function rather than two that could drift. */
 function insertMember(text: string, container: Node, key: string | null, value: unknown): Edit[] | null {
-  const eol = detectEol(text);
+  const eol = detectLineEnding(text);
   const step = detectIndentStep(text, container);
   // An ARRAY element is the value alone: no label, no colon. `pretty` is the
   // label a pretty-printed member carries, `compact` the one a member on a
@@ -525,7 +526,7 @@ function replaceValue(text: string, container: Node, node: Node, value: unknown)
   const content = render(
     value,
     detectIndentStep(text, container),
-    detectEol(text),
+    detectLineEnding(text),
     indentOfLine(text, node.offset),
     isOneLine(text, container),
   );

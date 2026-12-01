@@ -653,6 +653,21 @@ describe("addJsoncArrayElement / removeJsoncArrayElements over non-scalar elemen
     expect(parseJsonc(removed)).toEqual({ permissions: { allow: ["y", "z"] } });
   });
 
+  it("the parse-error fallback writes the file's own CRLF, not LF", () => {
+    // jsonc-parser's `modify` renders the whole array across lines. jsonc.ts
+    // hands it `eol: "\n"`, which is safe only because the formatter takes the
+    // line ending from the document's own first line break and falls back to
+    // the option just for a text with none: this pins that.
+    const src = `${crlf("{", '  "permissions": {', '    "allow": [', '      "x"', "    ]", "  }", "}")} /* unterminated`;
+    const added = addJsoncArrayElement(src, ["permissions", "allow"], "y");
+    expect(parseJsonc(added)).toEqual({ permissions: { allow: ["x", "y"] } });
+    expect(added).toContain('"y"\r\n');
+    expect(added.replace(/\r\n/g, "")).not.toContain("\n");
+    const removed = removeJsoncArrayElements(added, ["permissions", "allow"], (v) => v === "x");
+    expect(parseJsonc(removed)).toEqual({ permissions: { allow: ["y"] } });
+    expect(removed.replace(/\r\n/g, "")).not.toContain("\n");
+  });
+
   it("returns the input when a removal's path names no array", () => {
     const src = lf("{", '  "rules": 1', "}", "");
     expect(removeJsoncArrayElements(src, ["rules"], () => true)).toBe(src);

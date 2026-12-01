@@ -1099,6 +1099,29 @@ describe("refusals -- the spellings a span splice will not edit", () => {
     });
   }
 
+  it("names a top-level `mcp_servers.mcp = { ... }` as the inline table it is, not as dotted keys", () => {
+    // Its key path starts with the entry's, so the dotted-key test used to take
+    // it and describe a `mcp_servers.mcp.command = ...` spelling the file does
+    // not hold -- telling the user to "move those lines" when there is one.
+    const input = 'model = "o3"\nmcp_servers.mcp = { command = "npx", args = ["-y", "@yawlabs/mcp"] }\n';
+    const read = readTomlConfig(input, CONTAINER, [ENTRY]);
+    expect(read.kind).toBe("unspliceable");
+    if (read.kind !== "unspliceable") return;
+    expect(read.shape).toBe("an inline table at the top level (mcp_servers.mcp = { ... })");
+    expect(read.shape).not.toMatch(/dotted/);
+    expect(read.remedy).toContain("move that line by hand into a [mcp_servers.mcp] table");
+    expect(() => upsertTomlEntry(input, CONTAINER, ENTRY, BROKER)).toThrow(TomlSpliceRefusal);
+    expect(() => removeTomlEntry(input, CONTAINER, ENTRY)).toThrow(TomlSpliceRefusal);
+  });
+
+  it("spells the top-level dotted-key example with TOML keys, as every other label is", () => {
+    const input = 'mcp_servers."my.server".command = "npx"\n';
+    const read = readTomlConfig(input, CONTAINER, ["my.server"]);
+    expect(read.kind).toBe("unspliceable");
+    if (read.kind !== "unspliceable") return;
+    expect(read.shape).toBe('written as dotted keys at the top level (mcp_servers."my.server".command = ...)');
+  });
+
   it("refuses to REMOVE only the spellings with no table span to take", () => {
     for (const [id, name] of [
       ["f09-inline", ENTRY],
