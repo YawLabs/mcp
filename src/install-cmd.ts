@@ -122,6 +122,7 @@ import {
   CURRENT_OS,
   claudeCodeContainerPathVariants,
   ENTRY_NAME,
+  envPathOverride,
   INSTALL_TARGETS,
   type InstallClientId,
   type InstallOS,
@@ -2395,7 +2396,7 @@ function yawFreshPaneNote(args: {
   entryFile: string;
   wrote: readonly string[];
 }): string | null {
-  const cfg = args.claudeConfigDir;
+  const cfg = envPathOverride(args.claudeConfigDir);
   if (cfg === undefined || yawModeOverlay({ yawMode: args.yawMode, claudeConfigDir: cfg }) !== "fresh") return null;
   const inOverlay = (file: string): boolean => samePathKey(file).startsWith(`${samePathKey(cfg)}${sep}`);
   const overlayPatch = args.grantPatches.find((p) => !p.yawHome && inOverlay(p.path));
@@ -4183,8 +4184,8 @@ function configDirScopedGrantNote(args: {
   entryFile: string;
   settingsPath: string;
 }): string | null {
-  const cfg = args.where.claudeConfigDir;
-  if (cfg === undefined || cfg.length === 0) return null;
+  const cfg = envPathOverride(args.where.claudeConfigDir);
+  if (cfg === undefined) return null;
   if (samePathKey(dirname(args.settingsPath)) !== samePathKey(cfg)) return null;
   const homeSettings = resolveClaudeCodeSettingsPath("user", { home: args.where.home });
   if (homeSettings === null || samePathKey(homeSettings) === samePathKey(args.settingsPath)) return null;
@@ -4565,11 +4566,14 @@ export async function runUninstall(opts: UninstallCommandOptions): Promise<Insta
           clientEnv: { ...opts.clientEnv, claudeConfigDir: undefined },
           carriedHome: null,
         });
-        if (primaryPatch !== null && opts.claudeConfigDir !== undefined) {
+        // Through envPathOverride, as the resolver takes it, so this names
+        // the same `.claude.json` the overlay's sites resolve to.
+        const overlayDir = envPathOverride(opts.claudeConfigDir);
+        if (primaryPatch !== null && overlayDir !== undefined) {
           askUnder.push({
             ...rowArgs,
             settingsPath: primaryPatch.path,
-            carriedHome: join(opts.claudeConfigDir, ".claude.json"),
+            carriedHome: join(overlayDir, ".claude.json"),
           });
         }
       } else {
