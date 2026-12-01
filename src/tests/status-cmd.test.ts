@@ -445,13 +445,17 @@ describe("status", () => {
   });
 });
 
-/** Every file under `root` as `relative path -> "size:mtimeMs"`. Compared
- *  before and after a run to prove the command touched nothing: a rewritten
- *  file changes mtime even when its length is unchanged, and a created or
- *  deleted one changes the key set. */
+/** Every file under `root` as `relative path -> "size:mtimeMs"`, and every
+ *  directory (root included) as `relative path + "/" -> "dir:mtimeMs"`.
+ *  Compared before and after a run to prove the command touched nothing: a
+ *  rewritten file changes mtime even when its length is unchanged, a created
+ *  or deleted one changes the key set, and one created AND deleted during the
+ *  run -- a lock sidecar taken and released -- still bumps its directory's
+ *  mtime, as does a new empty directory. */
 function snapshot(root: string): Record<string, string> {
   const out: Record<string, string> = {};
   const walk = (dir: string): void => {
+    out[`${relative(root, dir)}/`] = `dir:${statSync(dir).mtimeMs}`;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {

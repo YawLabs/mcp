@@ -3793,7 +3793,7 @@ function renderStateSection(opts: {
     return;
   }
   if (peek.kind === "stale-version") {
-    print(`  status: schema mismatch (file is v${peek.version ?? "?"}, this yaw-mcp reads v${peek.expected})`);
+    print(`  status: schema mismatch (${statePeekDetail(peek)})`);
     // A version ABOVE this build's is not an old file to drop: persistence.ts
     // flags it loadFailed so this process never saves over it, and the remedy
     // is upgrading this install. Advising reset-learning there would delete
@@ -3860,9 +3860,21 @@ function statePeekOf(classified: ClassifiedState): StatePeek {
 function statePeekDetail(peek: StatePeek): string | null {
   if (peek.kind === "malformed" || peek.kind === "unreadable") return peek.message;
   if (peek.kind === "stale-version") {
-    return `file is v${String(peek.version ?? "?")}, this yaw-mcp reads v${peek.expected}`;
+    return `file is ${stateFileVersion(peek.version)}, this yaw-mcp reads v${peek.expected}`;
   }
   return null;
+}
+
+/** A stale-version file's own `version`, as the status line names it. A
+ *  number prints bare; anything else prints quoted with its type. Printed raw,
+ *  the string "2" against a v2 build read "file is v2, this yaw-mcp reads v2"
+ *  -- a mismatch line naming two equal versions. */
+function stateFileVersion(version: unknown): string {
+  if (typeof version === "number") return `v${version}`;
+  if (version === undefined || version === null) return "v?";
+  const type = Array.isArray(version) ? "an array" : typeof version === "object" ? "an object" : `a ${typeof version}`;
+  const shown = JSON.stringify(version);
+  return `v${shown.length > 40 ? `${shown.slice(0, 37)}...` : shown} (${type})`;
 }
 
 // Roll up the flaky-dormant list from persisted state.json. Mirrors the
