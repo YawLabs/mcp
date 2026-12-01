@@ -2,7 +2,13 @@ import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { OAM_VERDICT_FILENAME, oamBinaryIdentity, readOamVerdict, writeOamVerdict } from "../oam-verdict-cache.js";
+import {
+  OAM_VERDICT_FILENAME,
+  OAM_VERDICT_MAX_AGE_MS,
+  oamBinaryIdentity,
+  readOamVerdict,
+  writeOamVerdict,
+} from "../oam-verdict-cache.js";
 
 // The cross-process `oam --version` cache. Every case runs against a scratch
 // HOME so nothing reaches the developer's real ~/.yaw-mcp.
@@ -54,6 +60,26 @@ describe("oam verdict cache", () => {
     const after = oamBinaryIdentity(bin);
     if (!after) throw new Error("no identity");
     expect(readOamVerdict(after)).toBeUndefined();
+  });
+
+  it("lapses after OAM_VERDICT_MAX_AGE_MS even while the identity still matches", async () => {
+    // PATH can resolve to a shim or wrapper whose own bytes never change when
+    // the runtime behind it is updated; the age bound is what stops such an
+    // answer standing forever.
+    const id = oamBinaryIdentity(bin);
+    if (!id) throw new Error("no identity");
+    await writeOamVerdict(id, "0.18.0");
+    const raw = JSON.parse(readFileSync(file(), "utf8")) as { entries: Record<string, { probedAt: string }> };
+    const [entry] = Object.values(raw.entries);
+    const at = Date.parse(entry.probedAt);
+    expect(readOamVerdict(id, at + OAM_VERDICT_MAX_AGE_MS)).toBe("0.18.0");
+    expect(readOamVerdict(id, at + OAM_VERDICT_MAX_AGE_MS + 1)).toBeUndefined();
+    // A probedAt in the future (clock moved back) or one that does not parse
+    // proves nothing about freshness either.
+    expect(readOamVerdict(id, at - 1)).toBeUndefined();
+    entry.probedAt = "not a date";
+    writeFileSync(file(), JSON.stringify(raw));
+    expect(readOamVerdict(id)).toBeUndefined();
   });
 
   it("has no identity for a path that is not a file", () => {
