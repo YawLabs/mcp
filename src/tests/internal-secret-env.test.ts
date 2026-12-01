@@ -40,12 +40,17 @@ describe("stripInternalSecretsFromEnv / scrubInternalSecretsFromProcessEnv", () 
     expect(out).toEqual({ Path: "/usr/bin", OTHER: "kept" });
   });
 
-  it("scrub deletes the internal keys from process.env in place", () => {
+  it("scrub deletes the internal keys from process.env in place, in any case", () => {
     vi.stubEnv("YAW_MCP_VAULT_PASSPHRASE", "hunter2");
     vi.stubEnv("YAW_MCP_TOKEN", "stale");
+    // The spellings a byte-exact `INTERNAL_SECRET_ENV_KEYS.has(key)` would
+    // miss -- and on Windows the lowercase one still unlocks the vault.
+    vi.stubEnv("yaw_mcp_vault_passphrase_new", "hunter3");
+    vi.stubEnv("Yaw_Mcp_Token", "stale-too");
     scrubInternalSecretsFromProcessEnv();
     expect(process.env.YAW_MCP_VAULT_PASSPHRASE).toBeUndefined();
     expect(process.env.YAW_MCP_TOKEN).toBeUndefined();
+    expect(Object.keys(process.env).filter(isInternalSecretEnvKey)).toEqual([]);
     expect(process.env.PATH ?? process.env.Path).toBeDefined();
   });
 });

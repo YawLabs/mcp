@@ -3432,6 +3432,10 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
     '        echo "[verify:oam-floor] oam 0.16.3 at oam; the floor is 0.16.3"',
     '        echo "[verify:oam-floor] OK -- oam 0.16.3 hosts a stdio @modelcontextprotocol/sdk server (initialize + tools/list + tools/call); the floor 0.16.3 stands" ;;',
     "      test)",
+    // What the suite was told about oam: the oam floor gate exports
+    // YAW_MCP_TEST_REQUIRE_OAM=1 once it passes, so the oam rows fail rather
+    // than skip.
+    '        echo "${YAW_MCP_TEST_REQUIRE_OAM:-unset}" >> "$FAKE_STATE/test-require-oam"',
     // tests-colored / tests-colored-failed: the summary as vitest 4.1.10
     // prints it outside an AI-agent environment (tinyrainbow colours into a
     // pipe on every platform unless NO_COLOR is set or TERM is dumb; vitest
@@ -3659,6 +3663,7 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
         ALLOW_UNVERIFIED_VERSION: "",
         SKIP_OAM_FLOOR_VERIFY: "",
         SKIP_CLIENT_MATRIX: "",
+        YAW_MCP_TEST_REQUIRE_OAM: "",
         ...env,
       },
     });
@@ -4048,6 +4053,8 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
     expect(skipped.status).toBe(0);
     expect(npmLog(f)).toContain("npm run verify:oam-floor\n"); // the run that failed under 0
     expect(npmLog(f).split("npm run verify:oam-floor").length - 1).toBe(1); // ...and only that one
+    // Nothing proved oam present, so the suite's oam rows may still skip.
+    expect(stateLines(f, "test-require-oam")).toEqual(["unset"]);
   });
 
   it("runs the client matrix after the build, and passes over an indented FAIL check line", () => {
@@ -4055,6 +4062,9 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
     const r = release(f);
     expect(r.status).toBe(0);
     expect(r.out).toContain("[verify:clients] OK");
+    // The oam floor gate passed, so the suite was told oam is required: its
+    // oam rows fail rather than skip when their own probe finds none.
+    expect(stateLines(f, "test-require-oam")).toEqual(["1"]);
     const log = npmLog(f);
     expect(log.indexOf("npm run build")).toBeGreaterThan(-1);
     expect(log.indexOf("npm run verify:clients")).toBeGreaterThan(log.indexOf("npm run build"));
