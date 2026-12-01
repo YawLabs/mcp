@@ -14,7 +14,7 @@ import {
   readFileSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -879,6 +879,26 @@ describe("update --project", () => {
     expect(shown).not.toContain("The pin did not move.");
     expect(shown).not.toContain("was trusted before this edit, so the new contents are trusted too");
     expect(out.join("")).not.toContain("Updated");
+  }, 180_000);
+
+  it("a --to whose re-grant then fails records the file as pinning the build it now names", async () => {
+    // The splice landed, so the file pins `old` now; a kept build is never
+    // recorded by the rollback itself, so the record is made on this failure.
+    const repo = makeRepo(NPM_FILES);
+    const old = git(repo.work, ["rev-parse", "HEAD"]);
+    await buildAt(repo, old);
+    const next = repo.commit({ "README.md": "v2\n" });
+    await buildAt(repo, next);
+    await recordRepoConsent(repo.url, home);
+    const { cwd, path } = projectFile("regrant-to");
+    writeFileSync(path, bundlesText(repo.url, next));
+    await grantTrust(path, readFileSync(path), { home });
+
+    const r = await withRegrantRefused(() => update(["fx", "--to", old.slice(0, 7), "--project"], { cwd }));
+    expect(r.exitCode).toBe(1);
+    expect(pinned(path).commit).toBe(old);
+    expect(err.join("")).toContain(`The pin DID move, to ${old.slice(0, 7)}.`);
+    expect(JSON.parse(readFileSync(gitRefsPath("fx", home), "utf8"))[resolve(path)]).toBe(old);
   }, 180_000);
 
   it("a same-commit ref change whose re-grant then fails is reported as written, not as 'Nothing was changed'", async () => {

@@ -560,8 +560,12 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
       }
       const moved = r.commit !== e.git.commit;
       if ((moved || tokenChanged) && !(await writePin({ commit: r.commit, ...tokenPatch }))) {
-        // A rebuild recorded the target for this file; the file did not move.
-        if (r.rebuilt && !failedWriteLanded) await restorePinRecord(r.commit);
+        // The write landed before its re-grant failed: the file pins r.commit
+        // now, and a kept build was never recorded for it, so record it here.
+        // Otherwise the file did not move, and a rebuild's record of the
+        // target for it goes back.
+        if (failedWriteLanded) await recordGitPin(e.namespace, file.path, r.commit, home, warn);
+        else if (r.rebuilt) await restorePinRecord(r.commit);
         continue;
       }
       if (moved) {
