@@ -126,7 +126,7 @@
 //      it names is the 0-based byte offset of the first bad sequence (checked
 //      at offsets 11, 22 and 5).
 
-import { isAbsolute, join, resolve } from "node:path";
+import { join } from "node:path";
 import {
   type ConfigAdapter,
   type ConfigPosition,
@@ -157,7 +157,9 @@ import {
 } from "./client-config-toml.js";
 import {
   defineTarget,
+  displayJoin,
   ENTRY_NAME,
+  envPathOverride,
   LEGACY_ENTRY_NAMES,
   type PathBase,
   type ResolvedPath,
@@ -358,7 +360,7 @@ function insertTomlRoot(raw: string | null, key: string, value: RootDefaultValue
  *
  *  Registered below at module scope: importing this row is what makes the
  *  format usable, which is the contract `registerConfigAdapter` documents. */
-export const TOML_ADAPTER: ConfigAdapter = {
+const TOML_ADAPTER: ConfigAdapter = {
   syntax: TOML_SYNTAX,
   classify: classifyToml,
   upsert: upsertToml,
@@ -408,25 +410,24 @@ registerConfigAdapter("toml", TOML_ADAPTER);
 function resolveCodexPath(base: PathBase): ResolvedPath {
   const containerPath = [CONTAINER_KEY];
   if (base.scope === "project") {
-    const sep = base.os === "windows" ? "\\" : "/";
     return {
       absolute: join(base.projectDir, ".codex", "config.toml"),
-      display: ["<project folder>", ".codex", "config.toml"].join(sep),
+      display: displayJoin(base.os, ["<project folder>", ".codex", "config.toml"]),
       containerPath,
     };
   }
-  // Trimmed, and a whitespace-only value counts as unset -- the Cline row's
-  // rule for its own path variables: a directory made of spaces is not one
-  // the user can have meant, and `resolve(" ")` would quietly put config.toml
-  // under a space-named directory in the process cwd.
-  const codexHome = base.env.codexHome?.trim();
-  if (codexHome !== undefined && codexHome.length > 0) {
-    const absolute = join(isAbsolute(codexHome) ? codexHome : resolve(codexHome), "config.toml");
+  // Trimmed, and a whitespace-only value counts as unset (`envPathOverride`):
+  // a directory made of spaces is not one the user can have meant, and
+  // `resolve(" ")` would quietly put config.toml under a space-named directory
+  // in the process cwd.
+  const codexHome = envPathOverride(base.env.codexHome);
+  if (codexHome !== undefined) {
+    const absolute = join(codexHome, "config.toml");
     return { absolute, display: absolute, containerPath };
   }
   return {
     absolute: join(base.home, ".codex", "config.toml"),
-    display: base.os === "windows" ? "%USERPROFILE%\\.codex\\config.toml" : "~/.codex/config.toml",
+    display: displayJoin(base.os, ["~", ".codex", "config.toml"]),
     containerPath,
   };
 }
@@ -486,10 +487,13 @@ function carryCodexFields(stored: Record<string, unknown>): Record<string, unkno
  *  where it shows up in the drift diff as the stale key it is.
  *
  *  What this hook does NOT have to do, because the reader already does it:
- *  make `60` and `60.0` compare equal. Measured on smol-toml 1.8.0 with the
- *  adapter's own parse options -- `60`, `60.0` and `6e1` all come back as the
- *  JS number 60 -- so a Codex round-trip of our block (it re-serialises every
- *  entry, and writes an integral f64 as `60.0`) is not drift. */
+ *  make `60` and `60.0` compare equal. Measured on smol-toml 1.8.0, and again
+ *  on the pinned 1.9.0, with the adapter's own parse options -- `60`, `60.0`
+ *  and `6e1` all come back as the JS number 60 -- so a Codex round-trip of our
+ *  block (it re-serialises every entry, and writes an integral f64 as `60.0`)
+ *  is not drift. A parser bump that broke this would fail "reads a
+ *  Codex-re-serialised timeout as identical, not as drift" in
+ *  target-codex-cli.test.ts, which installs over all three spellings. */
 function normalizeCodexEntry(stored: unknown): unknown {
   if (typeof stored !== "object" || stored === null || Array.isArray(stored)) return stored;
   const record = stored as Record<string, unknown>;

@@ -1,5 +1,5 @@
-// The TYPES a client-install target is made of, plus the two constants and the
-// one resolver that every target row and every consumer needs.
+// The TYPES a client-install target is made of, plus the constants and the
+// small resolvers that every target row and every consumer needs.
 //
 // A LEAF on purpose. Its only runtime imports are `node:os` and `node:path`;
 // everything it borrows from client-config.ts is `import type`, which
@@ -15,9 +15,11 @@
 // `from "./install-targets.js"` import path keeps resolving to the same names.
 // Nothing here reads the environment or the filesystem except
 // `resolveAppDataDir`, which exists to be the ONE reader of %APPDATA%.
+// (`envPathOverride` consults the process cwd for a relative value, as
+// `path.resolve` does; the value itself is always handed in.)
 
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { ConfigShape, EntryTransform, ImportView, ReloadKind } from "./client-config.js";
 
 // Re-exported so a target row module has ONE import specifier to reach for.
@@ -100,7 +102,12 @@ export interface PathBase {
   os: InstallOS;
   scope: InstallScope;
   /** Every client env var, as `readClientEnv` reported it -- verbatim, so each
-   *  row applies its own resolution policy (they differ per client). */
+   *  row applies its own resolution policy (they differ per client) -- with
+   *  two exceptions the resolver reconciles before a row sees them:
+   *  `claudeConfigDir` is the one install was told to use (the named option
+   *  wins), already through `envPathOverride`; and `appData` is `appData`
+   *  above, never the ambient %APPDATA%, so a row that reaches for either
+   *  spelling gets the same directory. */
   env: ClientEnvValues;
 }
 
@@ -108,6 +115,7 @@ export interface PathBase {
  *  `ClientEnv` so this module stays a leaf. Field names mirror `ClientEnv` in
  *  client-config.ts exactly; a test pins that the two agree. */
 export interface ClientEnvValues {
+  /** Inside a `PathBase`, always the resolved `PathBase.appData`. */
   appData?: string;
   claudeConfigDir?: string;
   clineDataDir?: string;
@@ -303,4 +311,49 @@ export function resolveAppDataDir(opts: { appData?: string; home?: string; env?:
   const env = opts.env ?? process.env;
   const fromEnv = env.APPDATA;
   return fromEnv && fromEnv.length > 0 ? fromEnv : join(homedir(), "AppData", "Roaming");
+}
+
+/** An env variable that RELOCATES a client file or directory, as the absolute
+ *  path it names -- or undefined when it names none.
+ *
+ *  ONE rule for every such variable that is resolved rather than ignored when
+ *  relative (CLAUDE_CONFIG_DIR, CLINE_MCP_SETTINGS_PATH, CLINE_DATA_DIR,
+ *  CLINE_DIR, CODEX_HOME, CONTINUE_GLOBAL_DIR, TYPED_CLI_BUNDLE):
+ *    * Surrounding whitespace is stripped, and a value that is ALL whitespace
+ *      counts as unset: a path made of spaces is not one the user can have
+ *      meant, and `resolve(" ")` would quietly name a space-named entry in the
+ *      process cwd. Empty already counts as unset in `readClientEnv`.
+ *    * A RELATIVE value is resolved against the process cwd -- what each of
+ *      those clients does from its own cwd. Used verbatim, a relative value
+ *      made every consumer's `absolute` relative too, so install, doctor and
+ *      heal each stat-ed it against their OWN cwd and could name three files.
+ *  XDG_CONFIG_HOME is deliberately NOT read through this: its rows honour it
+ *  only when absolute (see the Zed row), the dirs-rs and VS Code rule.
+ *
+ *  Idempotent, so a value that already went through it can go through again. */
+export function envPathOverride(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (trimmed === undefined || trimmed.length === 0) return undefined;
+  return isAbsolute(trimmed) ? trimmed : resolve(trimmed);
+}
+
+/** A single backslash, from its code point -- the separator a Windows display
+ *  path is spelled with. An escape typed into a source file is one shell layer
+ *  away from collapsing into something else, so every row spells its Windows
+ *  display strings through `displayJoin` rather than with a `\\` literal. */
+export const WINDOWS_SEP = String.fromCharCode(92);
+
+/** Join display SEGMENTS with the target OS's separator, spelling a leading
+ *  `~` as `%USERPROFILE%` on Windows -- the form every row's display strings
+ *  take.
+ *
+ *  Display is BUILT from the same segments the absolute path is built from,
+ *  never derived by comparing the absolute path against the home prefix: that
+ *  comparison is defeated by a forward-slash USERPROFILE, by a case-variant
+ *  home, and by a sibling directory sharing the prefix -- which is why
+ *  paths.ts owns the one helper that does it and no row re-rolls it. */
+export function displayJoin(os: InstallOS, segments: readonly string[]): string {
+  if (os !== "windows") return segments.join("/");
+  const head = segments[0] === "~" ? "%USERPROFILE%" : segments[0];
+  return [head, ...segments.slice(1)].join(WINDOWS_SEP);
 }
