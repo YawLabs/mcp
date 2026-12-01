@@ -267,12 +267,33 @@ function emptyStore(
  *
  * `platform` is forwarded verbatim to that fold; see normalizeTrustKey for
  * why the platform is threaded instead of read off the global.
+ *
+ * `quiet` suppresses the warn logged for an unusable STORE, and nothing else
+ * -- the same contract as persistence.ts's loadStateClassified. It is for a
+ * caller that reports the failure in its own words from malformedKind /
+ * malformedReason: on the CLI surface a warn goes straight to stderr, and
+ * `yaw-mcp trust` reads the store up to four times, so without it one bad
+ * file printed the same sentence four times around the review. The per-entry
+ * "Dropping ..." warns are NOT suppressed by it: no caller reports a dropped
+ * record, so that line is the only signal there is.
+ *
+ * `quietEntries` suppresses those per-entry warns too, and is only for a
+ * caller that knows an earlier read in the same command already logged them
+ * (`yaw-mcp trust` after probeProjectTrust's read). Anything else leaves it
+ * off, so each dropped record is still reported at least once.
  */
 export async function readTrustStore(
   home: string = homedir(),
   platform: NodeJS.Platform = process.platform,
+  options: { quiet?: boolean; quietEntries?: boolean } = {},
 ): Promise<TrustStore> {
   const path = trustStorePath(home);
+  const storeWarn = (msg: string, data: Record<string, unknown>): void => {
+    if (options.quiet !== true) log("warn", msg, data);
+  };
+  const entryWarn = (msg: string, data: Record<string, unknown>): void => {
+    if (options.quietEntries !== true) log("warn", msg, data);
+  };
   let raw: string;
   try {
     raw = await readFile(path, "utf8");
@@ -280,7 +301,7 @@ export async function readTrustStore(
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return emptyStore();
     const msg = err instanceof Error ? err.message : String(err);
-    log("warn", "Trust store unreadable; nothing is trusted", { path, error: msg, code });
+    storeWarn("Trust store unreadable; nothing is trusted", { path, error: msg, code });
     return emptyStore("io", `could not read ${path} (${msg})`, code ?? null);
   }
   let parsed: unknown;
@@ -288,7 +309,7 @@ export async function readTrustStore(
     parsed = JSON.parse(raw);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    log("warn", "Trust store is not valid JSON; nothing is trusted", { path, error: msg });
+    storeWarn("Trust store is not valid JSON; nothing is trusted", { path, error: msg });
     return emptyStore("parse", `${path} is not valid JSON (${msg})`);
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -306,7 +327,7 @@ export async function readTrustStore(
   // guard exists to prevent. Absent stays "assume current" (v1 stores were
   // written without the field).
   if (obj.version !== undefined && typeof obj.version !== "number") {
-    log("warn", "Trust store has a non-numeric version; nothing is trusted", { path });
+    storeWarn("Trust store has a non-numeric version; nothing is trusted", { path });
     return emptyStore("parse", `${path} has a non-numeric "version" field; the store is corrupt`);
   }
   const version = typeof obj.version === "number" ? obj.version : TRUST_SCHEMA_VERSION;
@@ -318,11 +339,11 @@ export async function readTrustStore(
   // with v1 semantics on the strength of a field that says it is not v1.
   // "parse", like every other corrupt shape, so a later grant may rebuild it.
   if (!Number.isInteger(version) || version < 1) {
-    log("warn", "Trust store has an out-of-range version; nothing is trusted", { path, version });
+    storeWarn("Trust store has an out-of-range version; nothing is trusted", { path, version });
     return emptyStore("parse", `${path} has an invalid "version" (${version}); the store is corrupt`);
   }
   if (version > TRUST_SCHEMA_VERSION) {
-    log("warn", "Trust store was written by a newer yaw-mcp; nothing is trusted", { path, version });
+    storeWarn("Trust store was written by a newer yaw-mcp; nothing is trusted", { path, version });
     return emptyStore(
       "schema",
       `${path} was written by a newer yaw-mcp (schema version ${version}; this build understands ${TRUST_SCHEMA_VERSION})`,
@@ -337,14 +358,14 @@ export async function readTrustStore(
   const entries: Record<string, TrustRecord> = {};
   for (const [key, value] of Object.entries(rawEntries as Record<string, unknown>)) {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
-      log("warn", "Dropping malformed trust entry", { path, key });
+      entryWarn("Dropping malformed trust entry", { path, key });
       continue;
     }
     const v = value as Record<string, unknown>;
     // A record without a usable hash can never match anything, and treating
     // it as a wildcard would be exactly the bug this module exists to stop.
     if (typeof v.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(v.sha256)) {
-      log("warn", "Dropping trust entry with a missing or malformed sha256", { path, key });
+      entryWarn("Dropping trust entry with a missing or malformed sha256", { path, key });
       continue;
     }
     // normalizeTrustKey on the STORED key: legacy stores hold keys written
@@ -440,6 +461,10 @@ async function writeTrustStore(home: string, entries: Record<string, TrustRecord
  * refusing: the file is already unusable (every lookup was denying), so the
  * alternative is a user who can never grant anything again. Callers should
  * surface `storeWasMalformed` so the user knows other grants were dropped.
+ * A caller that does (and renders the TrustStoreUnreadableError below in its
+ * own words) passes `quiet`, so both store reads skip readTrustStore's
+ * unusable-store warn; one that does not keeps the warn as its only signal.
+ * `quietEntries` is forwarded the same way (see readTrustStore).
  *
  * If the store is UNREADABLE, or was written by a NEWER schema, this throws
  * TrustStoreUnreadableError and writes nothing. An EACCES/EPERM/EIO/EBUSY at
@@ -464,11 +489,18 @@ async function writeTrustStore(home: string, entries: Record<string, TrustRecord
 export async function grantTrust(
   path: string,
   contents: Buffer | string,
-  opts: { home?: string; now?: () => number; platform?: NodeJS.Platform } = {},
+  opts: {
+    home?: string;
+    now?: () => number;
+    platform?: NodeJS.Platform;
+    quiet?: boolean;
+    quietEntries?: boolean;
+  } = {},
 ): Promise<{ storePath: string; record: TrustRecord; storeWasMalformed: boolean }> {
   const home = opts.home ?? homedir();
   const platform = opts.platform ?? process.platform;
-  const store = await readTrustStore(home, platform);
+  const readOpts = { quiet: opts.quiet, quietEntries: opts.quietEntries };
+  const store = await readTrustStore(home, platform, readOpts);
   refuseUnusableStore(home, store);
   const record: TrustRecord = {
     path: resolve(path),
@@ -478,7 +510,7 @@ export async function grantTrust(
   // Re-read and merge. The refusal is repeated on the fresh read: a store that
   // became unreadable (or was replaced by a newer-schema one) while we were
   // deciding must not be stamped over either.
-  const fresh = await readTrustStore(home, platform);
+  const fresh = await readTrustStore(home, platform, readOpts);
   refuseUnusableStore(home, fresh);
   // Only the "parse" case reaches here, where there is nothing to preserve.
   const entries = fresh.malformed ? {} : { ...fresh.entries };
@@ -540,6 +572,20 @@ async function revokeKeyCandidates(p: string, platform: NodeJS.Platform): Promis
   return physical === lexical ? [lexical] : [lexical, physical];
 }
 
+/** What revokeTrust did -- see there. */
+export interface RevokeTrustResult {
+  storePath: string;
+  /** True when a row was removed; false for a no-op revoke AND for a refused
+   *  one -- `storeWasMalformed` tells the two apart. */
+  removed: boolean;
+  /** True when the store was unusable, so nothing could be (or was) revoked. */
+  storeWasMalformed: boolean;
+  /** Why the store was unusable -- see TrustStore.malformedKind. Null when it
+   *  was fine. */
+  malformedKind: TrustStore["malformedKind"];
+  malformedReason: string | null;
+}
+
 /**
  * Drop consent for `path` -- EVERY row that names it, in one write, not just
  * the first candidate key that matches (see revokeKeyCandidates). Returns
@@ -564,28 +610,18 @@ async function revokeKeyCandidates(p: string, platform: NodeJS.Platform): Promis
  * classifies), not just that it was one: the three kinds carry three
  * different remedies (fix permissions / upgrade / delete), and collapsing them
  * to a boolean forced trust-cmd to read the store a second time just to
- * recover the distinction this function had already made.
+ * recover the distinction this function had already made. A caller that
+ * renders that kind itself passes `quiet` (see readTrustStore), so the same
+ * failure is not also logged once per store read.
  */
-export interface RevokeTrustResult {
-  storePath: string;
-  /** True when a row was removed; false for a no-op revoke AND for a refused
-   *  one -- `storeWasMalformed` tells the two apart. */
-  removed: boolean;
-  /** True when the store was unusable, so nothing could be (or was) revoked. */
-  storeWasMalformed: boolean;
-  /** Why the store was unusable -- see TrustStore.malformedKind. Null when it
-   *  was fine. */
-  malformedKind: TrustStore["malformedKind"];
-  malformedReason: string | null;
-}
-
 export async function revokeTrust(
   path: string,
-  opts: { home?: string; platform?: NodeJS.Platform } = {},
+  opts: { home?: string; platform?: NodeJS.Platform; quiet?: boolean } = {},
 ): Promise<RevokeTrustResult> {
   const home = opts.home ?? homedir();
   const platform = opts.platform ?? process.platform;
-  const store = await readTrustStore(home, platform);
+  const readOpts = { quiet: opts.quiet };
+  const store = await readTrustStore(home, platform, readOpts);
   const storePath = trustStorePath(home);
   const refused = (s: TrustStore): RevokeTrustResult => ({
     storePath,
@@ -619,7 +655,7 @@ export async function revokeTrust(
   // was added to fix.
   const keys = candidates.filter((c) => Object.hasOwn(store.entries, c));
   if (keys.length === 0) return done(false);
-  const fresh = await readTrustStore(home, platform);
+  const fresh = await readTrustStore(home, platform, readOpts);
   if (fresh.malformed) return refused(fresh);
   const present = keys.filter((k) => Object.hasOwn(fresh.entries, k));
   if (present.length === 0) return done(false);

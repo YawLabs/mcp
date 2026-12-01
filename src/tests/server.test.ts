@@ -6732,6 +6732,58 @@ describe("shutdown drains and refuses activations", () => {
       mkdirSync(asDir);
       expect(await flushAgainst(asDir)).not.toBeNull();
     });
+
+    it("backs the unreadable retry off instead of re-reading every second, and resets once a save lands", async () => {
+      // EISDIR never clears: a fixed one-second re-arm would take the lock and
+      // retry the read every second until exit.
+      const target = join(dir, "state.json");
+      mkdirSync(target);
+      const priv = getPrivate(server);
+      priv.persistenceReady = true;
+      priv.stateSync = new StateSync(
+        { exportCurrent: () => ({ learning: {}, packHistory: [], toolCache: {} }), applyMerged: () => {} },
+        { filePath: target, lock: { lockWaitMs: 200 } },
+      );
+      const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      const timerSpy = vi.spyOn(globalThis, "setTimeout");
+      const armedDelay = (): unknown => {
+        const call = timerSpy.mock.calls.at(-1);
+        return call?.[1];
+      };
+      try {
+        const delays: unknown[] = [];
+        for (let i = 0; i < 4; i++) {
+          await priv.flushStateSave();
+          expect(priv.stateSaveTimer).not.toBeNull();
+          delays.push(armedDelay());
+        }
+        expect(delays).toEqual([1000, 2000, 4000, 8000]);
+
+        // Capped: a long-lived bad path settles at one retry a minute.
+        priv.stateSaveBackoffMs = 60_000;
+        await priv.flushStateSave();
+        expect(armedDelay()).toBe(60_000);
+
+        // A record call while backed off keeps the backed-off wait.
+        priv.scheduleStateSave();
+        expect(armedDelay()).toBe(60_000);
+
+        // The file reads again: the save lands and the next one is a plain
+        // debounce.
+        rmSync(target, { recursive: true, force: true });
+        await priv.flushStateSave();
+        expect(priv.stateSaveBackoffMs).toBe(0);
+        priv.scheduleStateSave();
+        expect(armedDelay()).toBe(1000);
+      } finally {
+        timerSpy.mockRestore();
+        errSpy.mockRestore();
+        if (priv.stateSaveTimer) clearTimeout(priv.stateSaveTimer);
+        priv.stateSaveTimer = null;
+        priv.stateSaveBackoffMs = 0;
+        priv.persistenceReady = false;
+      }
+    });
   });
 
   it("gives up on a hanging activation instead of outliving the force-exit timer", async () => {

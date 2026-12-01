@@ -69,7 +69,7 @@ import {
 // of this file for why. A leaf module, so sharing it does not pull the
 // secret-vault graph into a command that never opens the vault.
 import { ANSWER_EOF, DISPLAY_CONTROL_SOURCE, readAnswerFromTTY } from "./tty-reader.js";
-import type { UpstreamServerConfig } from "./types.js";
+import { isRemoteEntry, type UpstreamServerConfig } from "./types.js";
 
 export const TRUST_USAGE = `Usage: yaw-mcp trust [--yes]
        yaw-mcp trust --list [--json]
@@ -296,8 +296,10 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
     // merges and writes). Re-read
     // rather than carried from the probe because the probe hands back only
     // the collapsed status, not the kind -- and the kind is what decides
-    // between refusing here and letting a "parse" store be rebuilt.
-    const store = await readTrustStore(home);
+    // between refusing here and letting a "parse" store be rebuilt. Quiet,
+    // like grantTrust's two reads below: the probe's read already logged the
+    // failure once, and this command reports it in its own words.
+    const store = await readTrustStore(home, undefined, { quiet: true, quietEntries: true });
     if (store.malformedKind === "io" || store.malformedKind === "schema") {
       printStoreRefusal(printErr, {
         storePath: probe.storePath,
@@ -435,7 +437,8 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
   // store that would not PARSE gets rebuilt, and that is reported below.
   let granted: Awaited<ReturnType<typeof grantTrust>>;
   try {
-    granted = await grantTrust(path, raw, { home, now: opts.now });
+    // quietEntries: the probe's read already logged any dropped record once.
+    granted = await grantTrust(path, raw, { home, now: opts.now, quiet: true, quietEntries: true });
   } catch (e) {
     if (e instanceof TrustStoreUnreadableError) {
       // The store can also become unusable BETWEEN the pre-review check above
@@ -607,7 +610,7 @@ function renderLaunch(s: UpstreamServerConfig, home: string): string {
     const state = !g.commit ? "[no commit]" : gitEntryBuilt(s.namespace, g, home) ? "[built]" : "[not built]";
     return `git ${displaySafe(g.url)}${at}${tracking}${subdir} ${state}`;
   }
-  if (s.type === "remote" || (!s.command && s.url)) return `HTTP ${displaySafe(s.url ?? "(no url)")}`;
+  if (isRemoteEntry(s)) return `HTTP ${displaySafe(s.url ?? "(no url)")}`;
   const command = s.command ?? "";
   const args = s.args ?? [];
   // EVERY arg is rendered, empty strings included -- displayArg quotes one as
@@ -883,7 +886,7 @@ function pinGaps(s: UpstreamServerConfig): string[] {
     }
     return lines;
   }
-  if (s.type === "remote" || (!s.command && s.url)) return [];
+  if (isRemoteEntry(s)) return [];
   const lines: string[] = [];
   const repo = inRepoTokens(s);
   if (repo.length > 0) {
@@ -923,7 +926,9 @@ async function runTrustList(opts: TrustCommandOptions): Promise<TrustCommandResu
     );
   }
 
-  const store = await readTrustStore(home);
+  // Quiet: the branch below says the store is unusable, and why, itself --
+  // readTrustStore's warn on top of it printed the same failure twice.
+  const store = await readTrustStore(home, undefined, { quiet: true });
   if (store.malformed) {
     // An unreadable store still HOLDS the grants -- telling the user to
     // delete it would throw away exactly what they are trying to inspect.
@@ -1101,13 +1106,14 @@ async function runTrustRevoke(opts: TrustCommandOptions): Promise<TrustCommandRe
     target = probe.path;
   }
 
-  let res = await revokeTrust(target, { home });
+  // Quiet: a refused revoke is reported below from malformedKind/Reason.
+  let res = await revokeTrust(target, { home, quiet: true });
   // The named path is gone from disk and no row carries it verbatim: try it
   // as the project directory it may have been (see resolveRevokeTarget). The
   // first call wrote nothing, so this is still one store write at most. A
   // miss here too reports the path as the user spelled it.
   if (!res.removed && !res.storeWasMalformed && ifNotApproved !== undefined) {
-    const second = await revokeTrust(ifNotApproved, { home });
+    const second = await revokeTrust(ifNotApproved, { home, quiet: true });
     if (second.removed || second.storeWasMalformed) {
       res = second;
       target = ifNotApproved;

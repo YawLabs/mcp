@@ -195,8 +195,11 @@ export interface PersistedState {
    *  parsed at a schema version NEWER than this build's (another, newer
    *  yaw-mcp owns it). Either way the state on disk is presumed healthy, so
    *  the caller must not save over it with the empty state returned alongside
-   *  this flag -- server.ts leaves persistenceReady false for the session,
-   *  and StateSync defers any save that re-reads such a file.
+   *  this flag. StateSync defers any save that re-reads such a file, which is
+   *  what protects an unreadable one: server.ts keeps saving enabled for it,
+   *  so the session's delta lands once the read succeeds again. Only for the
+   *  newer-schema case does server.ts leave persistenceReady false for the
+   *  whole session.
    *  Never set for ENOENT/ENOTDIR (no file to protect), for a parse failure,
    *  or for an older / absent / non-numeric version (the file is genuinely
    *  unusable; overwriting it with fresh state is the documented start-over
@@ -377,7 +380,7 @@ export async function loadStateClassified(
       //
       // The cost, accepted knowingly: the OLDER process persists nothing while
       // the newer file is there. A broker that starts on it never enables
-      // saving (server.ts leaves persistenceReady false on loadFailed), and
+      // saving (server.ts leaves persistenceReady false for this case), and
       // one already running defers every save (StateSync.saveLocked). No
       // file written today is above the current version, so this first bites
       // at the next schema bump, when an older copy runs beside a newer one;
@@ -467,7 +470,8 @@ function countRawEntries(input: unknown): number {
 // writes atomically (tmp+rename) and releases. See StateSync for the merge.
 //
 // The lock wait is short (STATE_LOCK_WAIT_MS) because a save also runs on
-// shutdown, under index.ts's 10s force-exit timer. A wait that runs out is
+// shutdown, under runShutdown's force-exit watchdog (SHUTDOWN_FORCE_EXIT_MS in
+// shutdown-triggers.ts). A wait that runs out is
 // NOT a lost save: StateSync keeps its delta and lands it on the next save.
 let saveChain: Promise<void> = Promise.resolve();
 
@@ -708,7 +712,7 @@ export interface StateSyncHooks {
 }
 
 /** How one StateSync save ended (see StateSync.saveWithOutcome). */
-export type StateSaveOutcome = "saved" | "pending" | "newer-file";
+export type StateSaveOutcome = "saved" | "pending" | "unreadable" | "newer-file";
 
 export interface StateSyncOptions {
   /** Defaults to statePath(), resolved at each save (not at construction),
@@ -737,16 +741,21 @@ export interface StateSyncOptions {
  * baseline where it was, so the whole pending delta rides on the next save.
  * Nothing is dropped and nothing is counted twice. save() never throws.
  *
- * One of those is not transient: a state.json written by a NEWER yaw-mcp
- * defers every save for as long as the file stays, and a caller that retries
- * a deferred save would repeat the line without end. That one is logged once
- * per stretch of deferrals (newerFileWarned), not once per attempt.
+ * Two of those can outlast any retry: a state.json written by a NEWER yaw-mcp
+ * defers every save for as long as the file stays, and an unreadable re-read
+ * is usually a passing AV/indexer handle but can be a permission or a
+ * directory where the file should be. server.ts retries an "unreadable" save
+ * on a backed-off timer, so a line per attempt would repeat without end. Each of the two is logged once per stretch of deferrals
+ * (newerFileWarned / unreadableWarned), not once per attempt.
  */
 export class StateSync {
   private baseline: SavableState = { learning: {}, packHistory: [], toolCache: {} };
   /** The "written by a newer yaw-mcp" deferral has been logged and no save
    *  has completed since. */
   private newerFileWarned = false;
+  /** The "could not be re-read" deferral has been logged and no save has
+   *  completed since. */
+  private unreadableWarned = false;
   private readonly filePath: string | undefined;
   private readonly lock: FileLockOptions;
   private readonly hooks: StateSyncHooks;
@@ -771,8 +780,10 @@ export class StateSync {
   }
 
   /** save(), saying why a save did not land: "pending" is a transient miss
-   *  (lock wait, unreadable re-read, failed write) worth retrying soon;
-   *  "newer-file" means state.json was written by a newer yaw-mcp, which
+   *  (lock wait, failed write) worth retrying soon; "unreadable" means
+   *  state.json exists but could not be re-read, usually a passing handle but
+   *  possibly a permission or a directory that never clears, so a retry
+   *  should back off rather than re-read every second; "newer-file" means state.json was written by a newer yaw-mcp, which
    *  defers every save for as long as the file stays, so retrying on a
    *  timer only re-reads it under the lock to the same answer. */
   saveWithOutcome(): Promise<StateSaveOutcome> {
@@ -829,12 +840,18 @@ export class StateSync {
         }
         return "newer-file";
       }
-      log("warn", "yaw-mcp state save deferred: state.json could not be re-read; pending changes kept", {
-        error: failure?.kind === "unreadable" ? failure.message : "unknown",
-      });
-      return "pending";
+      if (!this.unreadableWarned) {
+        this.unreadableWarned = true;
+        log(
+          "warn",
+          "yaw-mcp state save deferred: state.json could not be re-read; pending changes kept (logged once until a save completes)",
+          { error: failure?.kind === "unreadable" ? failure.message : "unknown" },
+        );
+      }
+      return "unreadable";
     }
     this.newerFileWarned = false;
+    this.unreadableWarned = false;
     // Synchronous from here: nothing can record between the export and the
     // apply, so "recorded while the save was in flight" is exact.
     const refreshed = mergeStateDelta(written.payload, written.snapshot, this.hooks.exportCurrent());

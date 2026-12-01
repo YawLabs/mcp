@@ -20,7 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { localBundlesPath } from "../local-bundles.js";
 import { ALLOW_UNOWNED_ENV, CONFIG_DIRNAME } from "../paths.js";
 import { grantTrust, hashTrustContent, listTrusted, trustStorePath } from "../trust.js";
@@ -377,23 +377,6 @@ describe("yaw-mcp trust (grant)", () => {
     expect(io.text()).toContain("no servers");
     expect(io.text()).toContain("take precedence");
   });
-
-  it("explains a newer-schema trust store instead of blaming permissions", async () => {
-    writeBundles(synthCwd, HOSTILE);
-    mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
-    const storePath = trustStorePath(synthHome);
-    writeFileSync(storePath, JSON.stringify({ version: 99, trusted: {} }, null, 2));
-    const io = captureIO();
-    const r = await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: io.push, err: io.pushErr });
-    expect(r.exitCode).toBe(1);
-    expect(io.errText()).toContain("written by a newer yaw-mcp");
-    expect(io.errText()).toContain("npm i -g @yawlabs/mcp@latest");
-    // The io-flavoured remedy would send the user to chmod a file that is
-    // perfectly readable.
-    expect(io.errText()).not.toContain("Fix its permissions");
-    // And the newer store is still on disk, unstamped.
-    expect((JSON.parse(readFileSync(storePath, "utf8")) as { version: number }).version).toBe(99);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -483,7 +466,7 @@ describe("the consent preview states how many servers it is asking about", () =>
 describe("yaw-mcp trust --list", () => {
   it("says so when nothing is approved", async () => {
     const io = captureIO();
-    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toContain("No project bundles.json files are approved.");
   });
@@ -492,7 +475,7 @@ describe("yaw-mcp trust --list", () => {
     writeBundles(synthCwd, HOSTILE);
     await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: () => {}, err: () => {} });
     const io = captureIO();
-    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toContain(projectBundlesPath(synthCwd));
     expect(io.text()).toMatch(/\bok\b/);
@@ -503,7 +486,7 @@ describe("yaw-mcp trust --list", () => {
     await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: () => {}, err: () => {} });
     writeBundles(synthCwd, { version: 1, servers: [] });
     const io = captureIO();
-    await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(io.text()).toContain("stale (content changed)");
     expect(io.text()).toContain("re-approve");
   });
@@ -513,7 +496,7 @@ describe("yaw-mcp trust --list", () => {
     await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: () => {}, err: () => {} });
     rmSync(projectBundlesPath(synthCwd));
     const io = captureIO();
-    await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(io.text()).toContain("missing (file not found)");
   });
 
@@ -526,6 +509,7 @@ describe("yaw-mcp trust --list", () => {
       json: true,
       home: synthHome,
       cwd: synthCwd,
+      env: {},
       out: io.push,
       err: io.pushErr,
     });
@@ -547,7 +531,7 @@ describe("yaw-mcp trust --list", () => {
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
     writeFileSync(trustStorePath(synthHome), "not json");
     const io = captureIO();
-    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(r.exitCode).toBe(1);
     expect(io.errText()).toContain("trust store unusable");
   });
@@ -566,6 +550,7 @@ describe("yaw-mcp trust --list", () => {
       json: true,
       home: synthHome,
       cwd: synthCwd,
+      env: {},
       out: io.push,
       err: io.pushErr,
     });
@@ -590,7 +575,7 @@ describe("yaw-mcp trust --list", () => {
       JSON.stringify({ version: 1, trusted: { [stamped]: { path: stamped, sha256: "a".repeat(64) } } }),
     );
     const io = captureIO();
-    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toMatch(/-\s+missing \(file not found\)/);
   });
@@ -607,7 +592,7 @@ describe("yaw-mcp trust --list", () => {
     rmSync(projectBundlesPath(synthCwd));
     mkdirSync(projectBundlesPath(synthCwd));
     const io = captureIO();
-    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toContain("unreadable");
     expect(io.text()).toContain("STILL honoured by the loader");
@@ -620,7 +605,7 @@ describe("yaw-mcp trust --list", () => {
     await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: () => {}, err: () => {} });
     rmSync(projectBundlesPath(synthCwd));
     const io = captureIO();
-    await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(io.text()).toContain("A missing entry loads nothing");
     expect(io.text()).toContain("--revoke");
     expect(io.text()).not.toContain("re-approve");
@@ -645,7 +630,7 @@ describe("yaw-mcp trust --list", () => {
       }),
     );
     const io = captureIO();
-    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(r.exitCode).toBe(0);
     expect(io.text() + io.errText()).not.toContain(ESC);
     expect(io.text()).toContain("\\u001b");
@@ -659,7 +644,7 @@ describe("yaw-mcp trust --list", () => {
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
     writeFileSync(trustStorePath(synthHome), JSON.stringify({ version: 99, trusted: {} }, null, 2));
     const io = captureIO();
-    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(r.exitCode).toBe(1);
     expect(io.errText()).toContain("written by a newer yaw-mcp");
     expect(io.errText()).toContain("npm i -g @yawlabs/mcp@latest");
@@ -1025,16 +1010,13 @@ describe("the consent preview cannot be redrawn by the file it is previewing", (
     expect(printed).toContain("GITHUB_TOKEN");
   });
 
-  // IRREDUCIBLY POSIX -- and it is the FIXTURE, not the assertion, that cannot
-  // be reproduced: the Win32 filesystem rejects every character below 0x20 in a
-  // path component, so a directory literally NAMED with an ESC cannot exist
-  // here, and `probeProjectTrust` only ever reports a path it walked up to on
-  // disk (there is no seam to hand the grant flow a synthetic one). Faking it
-  // by asserting displaySafe() in isolation would test less than this does --
-  // that the grant preview actually ROUTES the probed path through it -- so the
-  // skip stands. The same wiring on a surface where a hostile path arrives as
-  // DATA rather than as a real directory is covered platform-independently by
-  // the `--list` case below.
+  // The ESC case is POSIX-only -- and it is the FIXTURE, not the assertion,
+  // that cannot be reproduced: the Win32 filesystem rejects every character
+  // below 0x20 in a path component, so a directory literally NAMED with an ESC
+  // cannot exist here. The wiring it pins (the grant preview ROUTES the probed
+  // path through displaySafe) is pinned on every platform by the bidi-override
+  // case right after it: U+202E is a legal directory-name character on win32
+  // too, and displaySafe neutralises it the same way.
   it.skipIf(process.platform === "win32")("escapes a control character in the project path line", async () => {
     // A repo directory name may legally contain ESC on POSIX, and the path
     // is printed on the line above the argv block.
@@ -1046,6 +1028,24 @@ describe("the consent preview cannot be redrawn by the file it is previewing", (
     expect(io.text()).toContain("Project file:");
     expect(io.text() + io.errText()).not.toContain(ESC);
     expect(io.text()).toContain("\\u001b");
+  });
+
+  it("escapes a bidi override in the project path line (every platform)", async () => {
+    const hostileDir = mkdtempSync(join(synthHome, `repo${RTL_OVERRIDE}live-`));
+    writeBundles(hostileDir, HOSTILE);
+    const io = captureIO();
+    const r = await runTrust({ home: synthHome, cwd: hostileDir, env: {}, yes: true, out: io.push, err: io.pushErr });
+    expect(r.exitCode).toBe(0);
+    // The 'Project file:' line itself, not the whole output: "Approved <path>"
+    // and the store path also carry it, and either would pass a blob check.
+    const line = io
+      .text()
+      .split("\n")
+      .find((l) => l.includes("Project file:"));
+    expect(line).toBeDefined();
+    expect(line).not.toContain(RTL_OVERRIDE);
+    expect(line).toContain("\\u202e");
+    expect(io.text() + io.errText()).not.toContain(RTL_OVERRIDE);
   });
 
   // The two error lines below print the path twice: once by hand, and once
@@ -1448,23 +1448,14 @@ describe("granting against a store that cannot be read", () => {
     mkdirSync(trustStorePath(synthHome), { recursive: true });
   }
 
-  it("refuses, exits 1, and leaves the store exactly as it found it", async () => {
-    writeBundles(synthCwd, HOSTILE);
-    makeStoreUnreadable();
-    const io = captureIO();
-    const r = await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: io.push, err: io.pushErr });
-    expect(r.exitCode).toBe(1);
-    expect(io.errText()).toContain("cannot read the trust store");
-    expect(io.errText()).toContain("EISDIR");
-    expect(io.errText()).toContain("your existing approvals are still in that file");
-    expect(io.text()).not.toContain("Approved ");
-    expect(statSync(trustStorePath(synthHome)).isDirectory()).toBe(true);
-  });
+  // The grant-path refusal for an unreadable store, and the rebuild of an
+  // unparseable one, are pinned in "an unusable trust store short-circuits
+  // the grant" below.
 
   it("--list says to fix the permissions, not to delete the file", async () => {
     makeStoreUnreadable();
     const io = captureIO();
-    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, out: io.push, err: io.pushErr });
+    const r = await runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr });
     expect(r.exitCode).toBe(1);
     // The permissions wording is the point of the test: "do NOT delete it" is
     // in the SCHEMA remedy too, so on its own it cannot tell the io remedy from
@@ -1472,17 +1463,6 @@ describe("granting against a store that cannot be read", () => {
     expect(io.errText()).toContain("fix its permissions");
     expect(io.errText()).toContain("do NOT delete it");
     expect(io.errText()).not.toContain("npm i -g @yawlabs/mcp@latest");
-  });
-
-  it("an UNPARSEABLE store is still replaced, with a note that the old grants are gone", async () => {
-    mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
-    writeFileSync(trustStorePath(synthHome), "{{{");
-    writeBundles(synthCwd, HOSTILE);
-    const io = captureIO();
-    const r = await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: io.push, err: io.pushErr });
-    expect(r.exitCode).toBe(0);
-    expect(io.errText()).toContain("could not be parsed as a trust store and has been replaced");
-    expect(await listTrusted({ home: synthHome })).toHaveLength(1);
   });
 
   it("the replaced-store note does not call a valid-JSON store of the wrong shape invalid JSON", async () => {
@@ -1607,10 +1587,11 @@ describe("parseTrustArgs rejects flags the chosen action never reads", () => {
 // ---------------------------------------------------------------------------
 
 describe("an unusable trust store short-circuits the grant", () => {
-  it("does not render the review for a newer-schema store", async () => {
+  it("does not render the review for a newer-schema store, and explains it instead of blaming permissions", async () => {
     writeBundles(synthCwd, HOSTILE);
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
-    writeFileSync(trustStorePath(synthHome), JSON.stringify({ version: 99, trusted: {} }, null, 2));
+    const storePath = trustStorePath(synthHome);
+    writeFileSync(storePath, JSON.stringify({ version: 99, trusted: {} }, null, 2));
     const io = captureIO();
     const r = await runTrust({
       home: synthHome,
@@ -1624,12 +1605,20 @@ describe("an unusable trust store short-circuits the grant", () => {
     // The refusal wording is unchanged; what changed is that it arrives
     // INSTEAD of the review rather than after it.
     expect(io.errText()).toContain("written by a newer yaw-mcp");
+    expect(io.errText()).toContain("npm i -g @yawlabs/mcp@latest");
+    // The io-flavoured remedy would send the user to chmod a file that is
+    // perfectly readable.
+    expect(io.errText()).not.toContain("Fix its permissions");
     expect(io.text()).not.toContain("Project file:");
     expect(io.text()).not.toContain("pwn");
+    // And the newer store is still on disk, unstamped.
+    expect((JSON.parse(readFileSync(storePath, "utf8")) as { version: number }).version).toBe(99);
   });
 
-  it("does not render the review for an unreadable store", async () => {
+  it("does not render the review for an unreadable store, and leaves the store exactly as it found it", async () => {
     writeBundles(synthCwd, HOSTILE);
+    // readFile on a directory is EISDIR on every platform -- an unreadable
+    // store with no chmod games.
     mkdirSync(trustStorePath(synthHome), { recursive: true });
     const io = captureIO();
     const r = await runTrust({
@@ -1642,7 +1631,11 @@ describe("an unusable trust store short-circuits the grant", () => {
     });
     expect(r.exitCode).toBe(1);
     expect(io.errText()).toContain("cannot read the trust store");
+    expect(io.errText()).toContain("EISDIR");
+    expect(io.errText()).toContain("your existing approvals are still in that file");
     expect(io.text()).not.toContain("Project file:");
+    expect(io.text()).not.toContain("Approved ");
+    expect(statSync(trustStorePath(synthHome)).isDirectory()).toBe(true);
   });
 
   // The refusals below repeat the store path inside the reason (and, for an
@@ -1745,7 +1738,7 @@ describe("an unusable trust store short-circuits the grant", () => {
     }
   });
 
-  it("STILL reviews (and grants over) a merely unparseable store", async () => {
+  it("STILL reviews (and grants over) a merely unparseable store, with a note that the old grants are gone", async () => {
     // The parse case is rebuildable, so the review is the thing being
     // approved and must not be short-circuited away.
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
@@ -1755,7 +1748,102 @@ describe("an unusable trust store short-circuits the grant", () => {
     const r = await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: io.push, err: io.pushErr });
     expect(r.exitCode).toBe(0);
     expect(io.text()).toContain("Project file:");
+    expect(io.errText()).toContain("could not be parsed as a trust store and has been replaced");
     expect(await listTrusted({ home: synthHome })).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// One unusable store is one warning, not one per read. readTrustStore logs a
+// warn for it, and on the CLI surface a warn goes straight to stderr -- but a
+// grant reads the store four times (the probe, the kind check, and grantTrust's
+// two), so the same sentence used to appear four times around the review.
+// ---------------------------------------------------------------------------
+
+describe("an unusable trust store is logged once per command, not once per read", () => {
+  const STORE_WARN = "Trust store is not valid JSON; nothing is trusted";
+
+  beforeEach(() => {
+    // The logger resolves its threshold per call; pin it so a shell exporting
+    // LOG_LEVEL=error cannot turn "one line" into "zero lines".
+    vi.stubEnv("LOG_LEVEL", "warn");
+    vi.stubEnv("YAW_MCP_LOG_LEVEL", undefined);
+    mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
+    writeFileSync(trustStorePath(synthHome), "{{{");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** Run `fn` and count the logger lines naming the store failure. */
+  async function storeWarnings(fn: () => Promise<unknown>): Promise<number> {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      await fn();
+      return spy.mock.calls.map((c) => String(c[0])).filter((l) => l.includes(STORE_WARN)).length;
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("a grant over an unparseable store: the probe's one warning, then the command's own note", async () => {
+    writeBundles(synthCwd, HOSTILE);
+    const io = captureIO();
+    const n = await storeWarnings(() =>
+      runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: io.push, err: io.pushErr }),
+    );
+    expect(n).toBe(1);
+    expect(io.errText()).toContain("could not be parsed as a trust store and has been replaced");
+  });
+
+  it("--list says it in its own sentence only", async () => {
+    const io = captureIO();
+    const n = await storeWarnings(() =>
+      runTrust({ mode: "list", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr }),
+    );
+    expect(n).toBe(0);
+    expect(io.errText()).toContain("trust store unusable");
+  });
+
+  it("--revoke <path> says it in its own sentence only", async () => {
+    const io = captureIO();
+    const n = await storeWarnings(() =>
+      runTrust({
+        mode: "revoke",
+        path: projectBundlesPath(synthCwd),
+        home: synthHome,
+        cwd: synthCwd,
+        env: {},
+        out: io.push,
+        err: io.pushErr,
+      }),
+    );
+    expect(n).toBe(0);
+    expect(io.errText()).toContain("not valid JSON");
+  });
+
+  it("a grant over a store with one bad record drops it with one warning, not one per read", async () => {
+    // A usable store: the probe and grantTrust's two reads all parse it, and
+    // each used to log the same "Dropping" line for the bad record.
+    writeFileSync(
+      trustStorePath(synthHome),
+      JSON.stringify({ version: 1, trusted: { "/elsewhere/bundles.json": "not-a-record" } }),
+    );
+    writeBundles(synthCwd, HOSTILE);
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    let r: Awaited<ReturnType<typeof runTrust>>;
+    let dropped: number;
+    try {
+      r = await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: () => {}, err: () => {} });
+      dropped = spy.mock.calls
+        .map((c) => String(c[0]))
+        .filter((l) => l.includes("Dropping malformed trust entry")).length;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(r.exitCode).toBe(0);
+    expect(dropped).toBe(1);
   });
 });
 
