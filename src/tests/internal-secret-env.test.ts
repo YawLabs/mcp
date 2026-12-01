@@ -43,10 +43,11 @@ describe("stripInternalSecretsFromEnv / scrubInternalSecretsFromProcessEnv", () 
   it("scrub deletes the internal keys from process.env in place, in any case", () => {
     vi.stubEnv("YAW_MCP_VAULT_PASSPHRASE", "hunter2");
     vi.stubEnv("YAW_MCP_TOKEN", "stale");
-    // The spellings a byte-exact `INTERNAL_SECRET_ENV_KEYS.has(key)` would
-    // miss -- and on Windows the lowercase one still unlocks the vault.
+    // A spelling a byte-exact `INTERNAL_SECRET_ENV_KEYS.has(key)` would miss --
+    // and on Windows it still unlocks the vault. Never stub two case-variants
+    // of one name here: on Windows they are one variable, so vitest records the
+    // first stub's value as the second's original and unstubAllEnvs leaks it.
     vi.stubEnv("yaw_mcp_vault_passphrase_new", "hunter3");
-    vi.stubEnv("Yaw_Mcp_Token", "stale-too");
     scrubInternalSecretsFromProcessEnv();
     expect(process.env.YAW_MCP_VAULT_PASSPHRASE).toBeUndefined();
     expect(process.env.YAW_MCP_TOKEN).toBeUndefined();
