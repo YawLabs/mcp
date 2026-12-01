@@ -3302,8 +3302,13 @@ function listCrossOsPreview(where: ListRootWhere, log: (s: string) => void, mess
           home: where.home,
           appData: where.appData,
           projectDir: spec.requiresProjectDir ? where.cwd : undefined,
-          claudeConfigDir: where.claudeConfigDir,
-          clientEnv: where.clientEnv,
+          // Not this machine's CLAUDE_CONFIG_DIR / CODEX_HOME / CLINE_*: a
+          // redirected row shows its absolute path verbatim, and that would
+          // name a file on THIS machine under a headline about the other OS.
+          // The other machine's environment is unknown, so each row names
+          // its client's default file there.
+          claudeConfigDir: undefined,
+          clientEnv: undefined,
         }).display;
       } catch {
         // Unreachable: the row is available on this OS and a project scope is
@@ -4433,7 +4438,15 @@ export async function runUninstall(opts: UninstallCommandOptions): Promise<Insta
     err(`yaw-mcp uninstall: client argument required\n${UNINSTALL_USAGE}`);
     return { written: [], wouldWrite: [], messages, exitCode: 2 };
   }
-  const plan = resolveInstallSite("uninstall", opts, err);
+  // A cross-OS preview resolves without this machine's env redirects
+  // (CLAUDE_CONFIG_DIR, CODEX_HOME, CLINE_*), for the reason install's cross-OS
+  // --list does (listCrossOsPreview): a redirected path is shown verbatim, and
+  // it would name a file on THIS machine as the other OS's config.
+  const plan = resolveInstallSite(
+    "uninstall",
+    opts.crossOsPreview ? { ...opts, claudeConfigDir: undefined, clientEnv: undefined } : opts,
+    err,
+  );
   if (!plan) return { written: [], wouldWrite: [], messages, exitCode: 2 };
   const { target, os, scope, projectDir } = plan;
 

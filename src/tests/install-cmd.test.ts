@@ -8414,6 +8414,30 @@ describe("install --list --os <another OS>", () => {
     expect(out).not.toMatch(/\binstalled\b/);
     expect(cap.stderr()).toBe("");
   });
+
+  it("names each client's default file there, not this machine's env-redirected one", async () => {
+    // RED when the preview resolves with this machine's CLAUDE_CONFIG_DIR and
+    // CODEX_HOME: those rows print the redirected host path verbatim, under a
+    // headline that calls them the other OS's config paths.
+    const parsed = parseInstallArgs(["--list", "--os", other]);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const redirect = join(synthHome, "redirected");
+    const cap = captureIo();
+    const r = await runInstall({
+      ...parsed.options,
+      home: synthHome,
+      cwd: synthCwd,
+      claudeConfigDir: redirect,
+      clientEnv: { claudeConfigDir: redirect, codexHome: redirect },
+      io: cap.io,
+    });
+    expect(r.exitCode).toBe(0);
+    const out = cap.stdout();
+    expect(listRow(out, "Claude Code", "user")).toEqual(["Claude Code", "user", "~/.claude.json", "not inspected"]);
+    expect(listRow(out, "Codex CLI", "user")).toEqual(["Codex CLI", "user", "~/.codex/config.toml", "not inspected"]);
+    expect(out).not.toContain(redirect);
+  });
 });
 
 describe("install over an identical entry when the permissions grant cannot be written", () => {
