@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetComplianceWarningLatch, gradeRank, parseMinCompliance, passesMinCompliance } from "../compliance.js";
 import { log } from "../logger.js";
+import { spawnGateVerdict } from "../spawn-gate.js";
+import type { UpstreamServerConfig } from "../types.js";
 
 // Hoisted file-wide, which also silences the warn lines every other case in
 // this file provokes. Harmless: logger.ts exports nothing but `log`.
@@ -70,61 +72,61 @@ describe("parseMinCompliance", () => {
 
 describe("passesMinCompliance", () => {
   it("returns true for every grade when the filter is null (disabled)", () => {
-    expect(passesMinCompliance("A", null)).toBe(true);
-    expect(passesMinCompliance("F", null)).toBe(true);
-    expect(passesMinCompliance(undefined, null)).toBe(true);
-    expect(passesMinCompliance("unknown", null)).toBe(true);
+    expect(passesMinCompliance("A", null, "srv")).toBe(true);
+    expect(passesMinCompliance("F", null, "srv")).toBe(true);
+    expect(passesMinCompliance(undefined, null, "srv")).toBe(true);
+    expect(passesMinCompliance("unknown", null, "srv")).toBe(true);
   });
 
   it("returns true for ungraded servers regardless of min (don't punish absent)", () => {
-    expect(passesMinCompliance(undefined, "A")).toBe(true);
-    expect(passesMinCompliance(null, "B")).toBe(true);
-    expect(passesMinCompliance("", "F")).toBe(true);
-    expect(passesMinCompliance("   ", "A")).toBe(true); // whitespace-only counts as ungraded
+    expect(passesMinCompliance(undefined, "A", "srv")).toBe(true);
+    expect(passesMinCompliance(null, "B", "srv")).toBe(true);
+    expect(passesMinCompliance("", "F", "srv")).toBe(true);
+    expect(passesMinCompliance("   ", "A", "srv")).toBe(true); // whitespace-only counts as ungraded
   });
 
   it("fails closed on unrecognized grade strings when a min is set", () => {
     __resetComplianceWarningLatch();
-    expect(passesMinCompliance("Z", "A")).toBe(false);
-    expect(passesMinCompliance("AAA", "A")).toBe(false);
-    expect(passesMinCompliance("E", "F")).toBe(false); // no E in A-F scale
-    expect(passesMinCompliance("grade-a", "A")).toBe(false);
+    expect(passesMinCompliance("Z", "A", "srv")).toBe(false);
+    expect(passesMinCompliance("AAA", "A", "srv")).toBe(false);
+    expect(passesMinCompliance("E", "F", "srv")).toBe(false); // no E in A-F scale
+    expect(passesMinCompliance("grade-a", "A", "srv")).toBe(false);
   });
 
   it("unrecognized grade with no min set still passes (no gate to apply)", () => {
     __resetComplianceWarningLatch();
-    expect(passesMinCompliance("Z", null)).toBe(true);
-    expect(passesMinCompliance("AAA", null)).toBe(true);
+    expect(passesMinCompliance("Z", null, "srv")).toBe(true);
+    expect(passesMinCompliance("AAA", null, "srv")).toBe(true);
   });
 
   it("passes when grade equals min (A passes min=A)", () => {
-    expect(passesMinCompliance("A", "A")).toBe(true);
+    expect(passesMinCompliance("A", "A", "srv")).toBe(true);
   });
 
   it("passes when grade exceeds min (A passes min=B)", () => {
-    expect(passesMinCompliance("A", "B")).toBe(true);
-    expect(passesMinCompliance("B", "C")).toBe(true);
-    expect(passesMinCompliance("C", "D")).toBe(true);
-    expect(passesMinCompliance("D", "F")).toBe(true);
+    expect(passesMinCompliance("A", "B", "srv")).toBe(true);
+    expect(passesMinCompliance("B", "C", "srv")).toBe(true);
+    expect(passesMinCompliance("C", "D", "srv")).toBe(true);
+    expect(passesMinCompliance("D", "F", "srv")).toBe(true);
   });
 
   it("fails when grade is below min (D fails min=B)", () => {
-    expect(passesMinCompliance("D", "B")).toBe(false);
-    expect(passesMinCompliance("C", "B")).toBe(false);
-    expect(passesMinCompliance("F", "D")).toBe(false);
+    expect(passesMinCompliance("D", "B", "srv")).toBe(false);
+    expect(passesMinCompliance("C", "B", "srv")).toBe(false);
+    expect(passesMinCompliance("F", "D", "srv")).toBe(false);
   });
 
   it("F fails every non-F minimum, passes only min=F", () => {
-    expect(passesMinCompliance("F", "A")).toBe(false);
-    expect(passesMinCompliance("F", "B")).toBe(false);
-    expect(passesMinCompliance("F", "C")).toBe(false);
-    expect(passesMinCompliance("F", "D")).toBe(false);
-    expect(passesMinCompliance("F", "F")).toBe(true);
+    expect(passesMinCompliance("F", "A", "srv")).toBe(false);
+    expect(passesMinCompliance("F", "B", "srv")).toBe(false);
+    expect(passesMinCompliance("F", "C", "srv")).toBe(false);
+    expect(passesMinCompliance("F", "D", "srv")).toBe(false);
+    expect(passesMinCompliance("F", "F", "srv")).toBe(true);
   });
 
   it("is case-insensitive on the server-reported grade", () => {
-    expect(passesMinCompliance("a", "B")).toBe(true);
-    expect(passesMinCompliance("d", "B")).toBe(false);
+    expect(passesMinCompliance("a", "B", "srv")).toBe(true);
+    expect(passesMinCompliance("d", "B", "srv")).toBe(false);
   });
 });
 
@@ -173,36 +175,74 @@ describe("compliance warning logging", () => {
 
   it("warns once per unrecognized server grade, naming the grade and the min", () => {
     // The only structured record of WHY a server was refused.
-    expect(passesMinCompliance("Pass", "B")).toBe(false);
+    expect(passesMinCompliance("Pass", "B", "srv")).toBe(false);
     expect(logged).toHaveBeenCalledTimes(1);
     expect(logged).toHaveBeenCalledWith(
       "warn",
       "Unrecognized server compliance grade; failing closed under YAW_MCP_MIN_COMPLIANCE",
-      { grade: "Pass", min: "B" },
+      { namespace: "srv", grade: "Pass", min: "B" },
     );
 
     // Same garbled grade again: one warn per value, not one per activate call.
     logged.mockClear();
-    expect(passesMinCompliance("Pass", "B")).toBe(false);
+    expect(passesMinCompliance("Pass", "B", "srv")).toBe(false);
     expect(logged).not.toHaveBeenCalled();
 
     // A DIFFERENT garbled grade is a different misconfiguration and gets its
-    // own line -- the latch is a Set keyed on the raw string, not a boolean.
-    expect(passesMinCompliance("AAA", "B")).toBe(false);
+    // own line -- the latch is a Set keyed on the server and the raw string,
+    // not a boolean.
+    expect(passesMinCompliance("AAA", "B", "srv")).toBe(false);
     expect(logged).toHaveBeenCalledTimes(1);
     expect(logged).toHaveBeenCalledWith(
       "warn",
       "Unrecognized server compliance grade; failing closed under YAW_MCP_MIN_COMPLIANCE",
-      { grade: "AAA", min: "B" },
+      { namespace: "srv", grade: "AAA", min: "B" },
+    );
+  });
+
+  it("names the server, and warns once per server rather than once per grade string", () => {
+    // Keyed on the grade alone, two servers with the same garbled grade got ONE
+    // line that identified neither: the log said a server failed closed
+    // without saying which.
+    const msg = "Unrecognized server compliance grade; failing closed under YAW_MCP_MIN_COMPLIANCE";
+    expect(passesMinCompliance("Pass", "B", "alpha")).toBe(false);
+    expect(passesMinCompliance("Pass", "B", "beta")).toBe(false);
+    expect(logged).toHaveBeenCalledTimes(2);
+    expect(logged).toHaveBeenNthCalledWith(1, "warn", msg, { namespace: "alpha", grade: "Pass", min: "B" });
+    expect(logged).toHaveBeenNthCalledWith(2, "warn", msg, { namespace: "beta", grade: "Pass", min: "B" });
+
+    // The same server again is still one line, not one per activate call.
+    logged.mockClear();
+    expect(passesMinCompliance("Pass", "B", "alpha")).toBe(false);
+    expect(logged).not.toHaveBeenCalled();
+  });
+
+  it("the spawn gate's refusal warn names the server it refused", () => {
+    // The helper test above proves the warn CAN carry a namespace; this proves
+    // the gate every spawn path shares actually hands it one.
+    const server: UpstreamServerConfig = {
+      id: "gh",
+      name: "gh",
+      namespace: "gh",
+      type: "local",
+      isActive: true,
+      // The type says A-F; a hand-edited bundles.json says whatever it likes.
+      complianceGrade: "Pass" as unknown as UpstreamServerConfig["complianceGrade"],
+    };
+    expect(spawnGateVerdict(server, null, "B")).toMatchObject({ kind: "compliance", namespace: "gh" });
+    expect(logged).toHaveBeenCalledWith(
+      "warn",
+      "Unrecognized server compliance grade; failing closed under YAW_MCP_MIN_COMPLIANCE",
+      { namespace: "gh", grade: "Pass", min: "B" },
     );
   });
 
   it("stays quiet when there is no gate to apply or the grade is fine", () => {
-    expect(passesMinCompliance("Pass", null)).toBe(true); // no min -> no refusal to explain
-    expect(passesMinCompliance(undefined, "A")).toBe(true); // ungraded passes
-    expect(passesMinCompliance("   ", "A")).toBe(true);
-    expect(passesMinCompliance("A", "B")).toBe(true);
-    expect(passesMinCompliance("F", "A")).toBe(false); // a recognized grade below min is not a warn
+    expect(passesMinCompliance("Pass", null, "srv")).toBe(true); // no min -> no refusal to explain
+    expect(passesMinCompliance(undefined, "A", "srv")).toBe(true); // ungraded passes
+    expect(passesMinCompliance("   ", "A", "srv")).toBe(true);
+    expect(passesMinCompliance("A", "B", "srv")).toBe(true);
+    expect(passesMinCompliance("F", "A", "srv")).toBe(false); // a recognized grade below min is not a warn
     expect(logged).not.toHaveBeenCalled();
   });
 });

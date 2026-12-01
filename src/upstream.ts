@@ -822,6 +822,46 @@ export function shellActivationMessage(err: unknown): string {
     : `${summary} -> ${fix}, then run the command again.`;
 }
 
+/**
+ * The fix for a resolveServerEnv failure, worded for a SHELL reader (`audit`,
+ * `call`), or null when no command fixes it or the failure's own message
+ * already names the fix: an unreadable or damaged vault (its message names the
+ * vault file to inspect) has no command to suggest.
+ *
+ * A one-shot CLI process cannot answer the in-session prompt the broker gets,
+ * and holds no session passphrase: its sources are YAW_MCP_VAULT_PASSPHRASE
+ * and an unlock this device remembers (unlockForResolve), which `yaw-mcp
+ * secrets unlock` leaves behind. So a missing passphrase names both, a wrong
+ * one can only be the env var, and a missing secret or vault is fixed by
+ * storing the secret -- telling that reader to set the env var sends them to
+ * a passphrase that was never the problem.
+ */
+export function vaultShellRemedy(err: unknown): string | null {
+  if (err instanceof VaultPassphraseRequiredError) {
+    return err.reason === "invalid"
+      ? "YAW_MCP_VAULT_PASSPHRASE does not unlock the vault: correct it, or unset it and run `yaw-mcp secrets unlock`"
+      : "Run `yaw-mcp secrets unlock` to unlock the vault on this device, or set YAW_MCP_VAULT_PASSPHRASE";
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.endsWith("but no vault exists yet")) {
+    return "Store each secret with `yaw-mcp secrets set <name>`, which creates the vault";
+  }
+  // One refusal can carry both clauses (resolveServerEnv joins them with "; "),
+  // and each has its own fix. The empty-vault form of the missing clause
+  // already carries its fix, so it gets no second copy.
+  const fixes: string[] = [];
+  if (msg.startsWith("vault: missing or undecryptable secret refs") && !msg.includes("yaw-mcp secrets set")) {
+    fixes.push("Store each missing secret with `yaw-mcp secrets set <name>`");
+  }
+  if (msg.startsWith("vault: ") && msg.includes("malformed secret refs: ")) {
+    // No passphrase or stored secret cures a ref that does not parse: the
+    // server's env in bundles.json has to be edited.
+    fixes.push("Fix each malformed reference in the server's env in bundles.json to the form ${secret:NAME}");
+  }
+  if (fixes.length === 0) return null;
+  return fixes.length === 1 ? fixes[0] : `${fixes[0]}, and ${fixes[1][0].toLowerCase()}${fixes[1].slice(1)}`;
+}
+
 /** True for a value that is itself an unresolved `${secret:NAME}` reference
  *  rather than a resolved credential. Shared by the variant builder and the
  *  replace loop so the two cannot drift: the loop SKIPS such a value (the

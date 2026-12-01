@@ -10,6 +10,7 @@ import {
   COMPLIANCE_USAGE,
   createInterruptHandler,
   formatLaunchFailure,
+  HANGUP_EXIT_CODE,
   INTERRUPT_EXIT_CODE,
   isRenderableReport,
   locateComplianceSuite,
@@ -69,6 +70,17 @@ describe("runComplianceCommand arg handling", () => {
   // /api/compliance/ext, which 404s).
   it("no longer advertises --publish", () => {
     expect(COMPLIANCE_USAGE).not.toContain("--publish");
+  });
+
+  it("documents the CI-gate flags and every exit code this command keeps distinct", () => {
+    // Tab completion advertises --strict and --min-grade (completion-cmd.ts)
+    // and this file goes to lengths to keep 129/130/143 apart from 1, so
+    // --help has to name them or a script author is left guessing.
+    expect(COMPLIANCE_USAGE).toContain("--strict");
+    expect(COMPLIANCE_USAGE).toContain("--min-grade <A-F>");
+    for (const code of ["0", "1", "2", "129", "130", "143"]) {
+      expect(COMPLIANCE_USAGE).toMatch(new RegExp(`\\n {4}${code} +\\S`));
+    }
   });
 
   it("--publish is rejected with an explanation and exit 2 (never reaches the child)", async () => {
@@ -690,26 +702,9 @@ describe("resolveSuiteLaunch", () => {
 
 // Wiring: what runComplianceCommand actually hands to spawn.
 describe("compliance suite launch", () => {
-  it("pins the fallback spec to the dependency version audit records", async () => {
-    const version = await resolveComplianceSuiteVersion();
-    // Only npx-cli.js "exists", so the installed bin is passed over and the
-    // launch is the npx fallback -- the one path that carries a spec.
-    const res = await resolveSuiteLaunch([], {
-      execPath: "/usr/local/bin/node",
-      platform: "linux",
-      exists: (p) => p.endsWith("npx-cli.js"),
-    });
-    expect(res.ok).toBe(true);
-    if (!res.ok) return;
-    expect(res.launch.via).toBe("npx");
-    expect(res.launch.args[1]).toBe("-y");
-    const spec = res.launch.args[2];
-    // This repo has the dependency installed, so the pin must resolve here.
-    expect(version).toBeTypeOf("string");
-    expect(spec).toBe(`@yawlabs/mcp-compliance@${version}`);
-    // The unpinned spelling is precisely what regressed.
-    expect(spec).not.toBe("@yawlabs/mcp-compliance");
-  });
+  // The fallback pin (the spec audit records as suiteVersion) is asserted at
+  // resolveSuiteLaunch's own level in the describe above, and through this
+  // wiring by the npx-fallback case at the end of this one.
 
   /** doMock node:child_process with a spawn that records what it was handed
    *  and plays a complete report back. Call before the dynamic import. */
@@ -1230,6 +1225,17 @@ describe("runComplianceCommand cancellation", () => {
     expect(r.err).toBe("\nmcp-compliance interrupted.\n");
   });
 
+  it("takes the suite down on SIGHUP and reports 129, releasing the listener", async () => {
+    // On POSIX the suite leads its own process group, so closing the terminal
+    // signals yaw-mcp alone. Unhandled, node died on the default action and the
+    // suite plus the server it started ran on with nothing left to kill them.
+    const before = process.listeners("SIGHUP").length;
+    const r = await runCancelled("SIGHUP", Buffer.from(""), null);
+    expect(r.code).toBe(HANGUP_EXIT_CODE);
+    expect(r.err).toBe("\nmcp-compliance interrupted.\n");
+    expect(process.listeners("SIGHUP")).toHaveLength(before);
+  });
+
   it("keeps the child's real verdict when a complete report beat the signal", async () => {
     // The race: the child finished as the signal arrived. A renderable report
     // is still a result, and reporting 130 would swallow the --min-grade
@@ -1264,6 +1270,7 @@ describe("runComplianceCommand -- a second interrupt lands on the same handler",
       // Released once the run settled: nothing leaks into the rest of the CLI.
       expect(process.listeners("SIGINT")).not.toContain(handler);
       expect(process.listeners("SIGTERM")).not.toContain(handler);
+      expect(process.listeners("SIGHUP")).not.toContain(handler);
       expect(cap.err()).toBe("\nmcp-compliance interrupted.\n");
     } finally {
       vi.doUnmock("node:child_process");

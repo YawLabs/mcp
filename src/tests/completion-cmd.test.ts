@@ -9,8 +9,7 @@
 // try-cleanup and reset-learning grew --force/--yes and `add` grew its whole
 // custom-server mode without Tab ever learning about them.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -391,9 +390,16 @@ describe("renderScript — powershell", () => {
   });
 
   it("covers every spec'd subcommand in the switch block", () => {
+    // Driven through the switch itself: a whole-script `toContain('<sub>')`
+    // could not fail for that reason, because the `$argIndex -lt 0` list names
+    // every subcommand too, so the check passed with every branch deleted (the
+    // defect the bash twin above was rewritten to avoid). simulatePowershell
+    // throws when the branch is missing; what it returns is that branch's
+    // contribution, which has to be the spec's flags.
     const s = renderScript("powershell");
-    for (const sub of SUBCOMMAND_NAMES) {
-      expect(s).toContain(`'${sub}'`);
+    for (const spec of SUBCOMMAND_SPEC) {
+      const offered = simulatePowershell(s, ["yaw-mcp", spec.name], "");
+      expect(offered, `switch branch for ${spec.name}`).toEqual(expect.arrayContaining([...spec.flags]));
     }
   });
 
@@ -868,37 +874,62 @@ describe("secrets recovery <TAB> offers its subcommands in every shell", () => {
   });
 
   // The bash script itself, run by bash: what COMPREPLY holds for a line.
-  const bash = spawnSync("bash", ["--version"], { encoding: "utf8" });
-  it.skipIf(bash.status !== 0)("bash: new/remove after `secrets recovery`, never after `secrets set`", () => {
-    const dir = mkdtempSync(join(tmpdir(), "yaw-mcp-completion-"));
-    try {
-      const file = join(dir, "run.sh");
-      const probe = (words: string[]): string =>
-        [
-          `COMP_WORDS=(${words.map((w) => `"${w}"`).join(" ")})`,
-          `COMP_CWORD=${words.length - 1}`,
-          "COMPREPLY=()",
-          "_yaw-mcp",
-          'echo "${COMPREPLY[*]}"',
-        ].join("\n");
-      writeFileSync(
-        file,
-        [
-          renderScript("bash"),
-          probe(["yaw-mcp", "secrets", "recovery", ""]),
-          probe(["yaw-mcp", "secrets", "recovery", "re"]),
-          probe(["yaw-mcp", "secrets", "set", ""]),
-        ].join("\n"),
-      );
-      const r = spawnSync("bash", [file], { encoding: "utf8" });
-      expect(r.status, r.stderr).toBe(0);
-      const [recovery, partial, set] = r.stdout.trim().split(/\r?\n/);
-      expect(recovery).toBe("new remove");
-      expect(partial).toBe("remove");
-      expect(set.split(" ")).not.toContain("new");
-      expect(set.split(" ")).toContain("--value");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  // Resolved explicitly (see resolveBash) and fed on stdin, so neither a WSL
+  // launcher first on PATH nor a Windows temp path decides the outcome; when
+  // no usable bash exists the skip says why in the test's own name.
+  const bash = resolveBash();
+  const title = "bash: new/remove after `secrets recovery`, never after `secrets set`";
+  it.skipIf("skip" in bash)("skip" in bash ? `${title} (skipped: ${bash.skip})` : title, () => {
+    if ("skip" in bash) return;
+    const probe = (words: string[]): string =>
+      [
+        `COMP_WORDS=(${words.map((w) => `"${w}"`).join(" ")})`,
+        `COMP_CWORD=${words.length - 1}`,
+        "COMPREPLY=()",
+        "_yaw-mcp",
+        'echo "${COMPREPLY[*]}"',
+      ].join("\n");
+    const script = [
+      renderScript("bash"),
+      probe(["yaw-mcp", "secrets", "recovery", ""]),
+      probe(["yaw-mcp", "secrets", "recovery", "re"]),
+      probe(["yaw-mcp", "secrets", "set", ""]),
+    ].join("\n");
+    const r = spawnSync(bash.path, ["-s"], { input: script, encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    const [recovery, partial, set] = r.stdout.trim().split(/\r?\n/);
+    expect(recovery).toBe("new remove");
+    expect(partial).toBe("remove");
+    expect(set.split(" ")).not.toContain("new");
+    expect(set.split(" ")).toContain("--value");
   });
 });
+
+/**
+ * A bash that can run the generated script, or why there is none.
+ *
+ * On Windows a bare `bash` is whichever PATH resolves first, and
+ * C:\Windows\System32\bash.exe is the WSL launcher: with no distro it fails,
+ * with one it runs a different bash. So the WSL launcher (System32, and the
+ * WindowsApps alias) is passed over, and Git's own bash is looked for beside
+ * git.exe when PATH carries none. Elsewhere `bash` on PATH is the answer.
+ */
+function resolveBash(): { path: string } | { skip: string } {
+  const works = (p: string): boolean => spawnSync(p, ["--version"], { encoding: "utf8" }).status === 0;
+  if (process.platform !== "win32") {
+    return works("bash") ? { path: "bash" } : { skip: "no bash on PATH" };
+  }
+  const where = (name: string): string[] =>
+    (spawnSync("where", [name], { encoding: "utf8" }).stdout ?? "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l !== "");
+  const isWslLauncher = (p: string): boolean => /\\(system32|windowsapps)\\/i.test(p);
+  const gitBashes = where("git").flatMap((gitExe) => {
+    // git.exe lives in <Git>\cmd, <Git>\bin or <Git>\mingw64\bin.
+    const root = gitExe.replace(/\\(cmd|bin|mingw64\\bin)\\git\.exe$/i, "");
+    return [join(root, "usr", "bin", "bash.exe"), join(root, "bin", "bash.exe")];
+  });
+  const found = [...where("bash"), ...gitBashes].find((p) => !isWslLauncher(p) && works(p));
+  return found ? { path: found } : { skip: "no Git for Windows bash found (the WSL launcher is not used)" };
+}
