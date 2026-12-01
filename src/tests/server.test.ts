@@ -512,6 +512,35 @@ describe("ConnectServer", () => {
         expect(absent).toContain(`"zzz" is not in ${BUNDLES_IN_EFFECT}.`);
       });
 
+      it("focuses on the trimmed name, so a stray space does not miss an installed server (#233)", async () => {
+        const priv = getPrivate(server);
+        priv.config = makeConfig([
+          makeServerConfig({ namespace: "gh", name: "GitHub" }),
+          makeServerConfig({ namespace: "pg", name: "Postgres" }),
+        ]);
+        priv.toolCache.set("gh", [{ name: "create_issue" }]);
+
+        const result = await priv.handleToolCall("mcp_connect_discover", { server: " gh " });
+        const text = result.content.map((c: { text?: string }) => c.text ?? "").join("\n");
+        expect(text).toContain("create_issue");
+        expect(text).not.toContain("is not in");
+        expect(text).not.toContain("Postgres");
+      });
+
+      it("re-renders after a tool list is learned or a pre-warm failure recorded inside the cache window (#233)", () => {
+        // Neither is in the memo key; both are rendered.
+        const priv = getPrivate(server);
+        priv.config = makeConfig([makeServerConfig({ namespace: "gh", name: "GitHub" })]);
+
+        expect(priv.handleDiscover().content[0].text).not.toContain("fresh_tool");
+        priv.learnToolsFrom("gh", { tools: [{ name: "fresh_tool" }], client: {} });
+        expect(priv.handleDiscover().content[0].text).toContain("fresh_tool");
+
+        expect(priv.discoverCache).not.toBeNull();
+        priv.recordPrewarmFailure("gh", "spawn failed");
+        expect(priv.discoverCache).toBeNull();
+      });
+
       it("re-renders when only the focus changes inside the cache window", () => {
         // The cache key's fourth omission bug, pre-empted: two focused calls
         // inside the 3s TTL differ in nothing else, so without focus in the key

@@ -1243,10 +1243,15 @@ type SecretPageFailure = "no-page" | "no-browser" | "expired";
  *  prompt never got an answer from the user: the client declares no
  *  elicitation mode, the request errored or timed out, or the page closed
  *  under it (shutdown, or its listener failing after listen) -- as opposed to
- *  "declined", which IS the user's answer. */
+ *  "declined", which IS the user's answer. "cancelled" is the dialog
+ *  dismissed with no choice made (Esc, closing it: the elicitation's
+ *  "cancel" action), which the spec keeps apart from an explicit "decline"
+ *  -- a reflex, not a decision, so it must not end the asking for the
+ *  session the way a decline does. */
 type LoopbackEntryResult =
   | { kind: "submitted"; values: Record<string, string> }
   | { kind: "declined" }
+  | { kind: "cancelled" }
   | { kind: "unreachable"; reason: SecretPageFailure }
   | { kind: "failed" };
 
@@ -1535,13 +1540,25 @@ export class ConnectServer {
   // Stop-asking latch for the VAULT PASSPHRASE elicitation. Not keyed by
   // namespace like elicitedEnv, because the passphrase is not per-server --
   // one vault, one passphrase, and every server with `${secret:...}` refs
-  // needs the same one. Set by a VERIFIED passphrase, an explicit decline, or
-  // exhausting MAX_VAULT_PASSPHRASE_PROMPTS. A rejected typo deliberately
-  // does NOT set it: the value is verified before it is stored, so a slip
-  // costs one retry instead of every vault-backed server for the session.
+  // needs the same one. Set by a VERIFIED passphrase, an explicit decline of
+  // a prompt an explicit activation raised, or a page that could not be
+  // started or shown. A rejected typo deliberately does NOT set it: the value
+  // is verified before it is stored, so a slip costs one retry instead of
+  // every vault-backed server for the session. Nor does a dismissed dialog
+  // (cancel), or any answer to a prompt pre-warm raised (see
+  // vaultPrewarmDismissed). Spending MAX_VAULT_PASSPHRASE_PROMPTS ends the
+  // asking too, but through the count, not this flag -- see vaultAskingEnded
+  // -- so an attempt can be refunded once its outcome is known.
   private vaultPassphraseElicited = false;
+  // Pre-warm's own stop-asking latch for the vault prompt. Set when a prompt
+  // pre-warm raised (on the 2025 protocol, seconds after startup, for a
+  // server the user has not asked for) is declined or dismissed: later
+  // pre-warm batches stop asking, while an explicit activate still can.
+  // Latching the session on that answer locked every vault-backed server
+  // until restart over one reflexive Esc.
+  private vaultPrewarmDismissed = false;
   // Set alongside the latch when the latch was set by a VERIFIED passphrase
-  // (as opposed to a decline, an unreachable page, or the spent budget). Lets
+  // (as opposed to a decline or an unreachable page). Lets
   // a later "invalid" refusal be read for what it is -- the vault was
   // re-keyed (rotated or reset by another process) after this session
   // unlocked it -- instead of as a generic activation failure.
@@ -1623,6 +1640,12 @@ export class ConnectServer {
   // same promise as the first; the entry is cleared when the promise
   // settles (success or failure).
   private activationInflight = new Map<string, Promise<ActivationResult>>();
+  // Namespaces whose latest activation stopped at a vault or credential
+  // prompt it had no client request to carry (2026-07-28, no InputLeg:
+  // noRequestToAskOn). Read by an explicit activate that joined that
+  // activation in flight -- see activateOne -- and cleared whenever a new
+  // activation of the namespace starts.
+  private askDeferred = new Set<string>();
   // Tracks namespaces whose current activationInflight was initiated by
   // prewarmDormantServers. An explicit mcp_connect_activate clears the
   // namespace from this set, which prevents prewarm from disconnecting a
@@ -1936,7 +1959,10 @@ export class ConnectServer {
    *  pushed opens its page, posts the prompt on this round and returns early;
    *  the call then answers with the prompt and a signed requestState naming it
    *  (SecretAskState). Spawn attempts made before the prompt run again on the
-   *  retry; nothing else in an activation has a side effect worth guarding.
+   *  retry. What the handlers book about the call itself -- the guide nudge
+   *  and observation tick (handleToolCall), dispatch's foundry trace,
+   *  re-dispatch record and runner-up fallback (handleDispatch) -- is skipped
+   *  on a round that posted a prompt and booked by the round that completes.
    *
    *  Retry: the codec has verified the state before this runs; the digest
    *  binds it to this call's name and arguments. The client's answer goes to
@@ -2312,6 +2338,10 @@ export class ConnectServer {
     this.toolCacheLearnedAt.set(namespace, Date.now());
     this.stampLearnedMeta(namespace, conn);
     this.scheduleStateSave();
+    // discover renders the learned list (`known tools:`, the cost label) and
+    // the pre-warm failure stampLearnedMeta just cleared; neither is in its
+    // memo key.
+    this.invalidateDiscoverCache();
   }
 
   /** Record the fingerprint + upstream version of a list just learned from
@@ -2335,6 +2365,9 @@ export class ConnectServer {
     if (configKey === undefined) return;
     this.prewarmFailures.set(namespace, { failedAt: Date.now(), configKey, message: scrubForWarning(message) });
     this.scheduleStateSave();
+    // discover renders this as its "startup pre-warm failed" warning, and the
+    // memo key does not see it.
+    this.invalidateDiscoverCache();
   }
 
   /** Could the running pre-warm still produce a route for any of these
@@ -3935,6 +3968,19 @@ export class ConnectServer {
     stepContent?: Array<{ type: string; text?: string }>;
   }> {
     const progress = opts?.inputLeg?.progress ?? createProgressReporter(ctx);
+    // A 2026-07-28 round that posts a secret-entry prompt is answered
+    // input_required, its reply is never read, and the client's retry runs
+    // this call again from the top (callToolCarryingInput). The once-per-
+    // session guide nudge and the observation tick are therefore left to the
+    // round that completes: spent here, the nudge latched on a reply nobody
+    // saw and was never delivered, and the tick aged every loaded server
+    // twice for one call. Each is decided after its handler has run, which is
+    // when the round's prompt (if any) has been posted.
+    const awaitingInput = (): boolean => Boolean(opts?.inputLeg?.ask);
+    const nudge = <T extends { content: Array<{ type: string; text: string }> }>(result: T): T =>
+      awaitingInput() ? result : this.attachGuideNudge(result);
+    const observe = <T>(result: T, credited?: string[]): Promise<T> =>
+      awaitingInput() ? Promise.resolve(result) : this.observed(result, credited);
     // THE meta-tool boundary. Everything about why it is here and not
     // anywhere else is on maybeReloadBundles; the two load-bearing facts at
     // this call site are that it runs BEFORE any branch below reads
@@ -3960,8 +4006,11 @@ export class ConnectServer {
       // that fills every optional string arg with "" must get the listing, and
       // handleDiscover tests the focus by `!== undefined` (unlike `context`,
       // which it tests by truthiness), so the coercion has to happen here.
-      // Trimmed for the same reason -- no namespace is whitespace.
-      const focus = typeof args.server === "string" && args.server.trim().length > 0 ? args.server : undefined;
+      // Trimmed for the same reason -- no namespace is whitespace -- and the
+      // trimmed value is the focus, so "gh " focuses on the installed gh
+      // rather than missing it.
+      const focusArg = typeof args.server === "string" ? args.server.trim() : "";
+      const focus = focusArg.length > 0 ? focusArg : undefined;
       if (args.listOnly === true) {
         return this.handleDiscover(
           typeof args.context === "string" ? args.context : undefined,
@@ -3986,7 +4035,7 @@ export class ConnectServer {
       // its own discover one tick idle, and the already-connected shortcut
       // (no activation, nothing reset) aged it like any bystander.
       const warmed: string[] = [];
-      const discovered = this.attachGuideNudge(
+      const discovered = nudge(
         await this.handleDiscoverWithAutoWarm(
           typeof args.context === "string" ? args.context : undefined,
           progress,
@@ -4008,7 +4057,7 @@ export class ConnectServer {
       // in the map -- crediting an unloaded one would start an idle count for
       // a connection that does not exist.
       if (focus !== undefined && this.connections.has(focus) && !warmed.includes(focus)) warmed.push(focus);
-      return this.observed(discovered, warmed);
+      return observe(discovered, warmed);
     }
     if (name === META_TOOLS.dispatch.name) {
       const intent = typeof args.intent === "string" ? args.intent : "";
@@ -4017,7 +4066,7 @@ export class ConnectServer {
       // Per-call override of the routing effort dial (off|auto|aggressive);
       // falls back to YAW_MCP_ROUTE_EFFORT when absent. See sampling-rank.ts.
       const routeEffort = typeof args.routeEffort === "string" ? args.routeEffort : undefined;
-      return this.attachGuideNudge(await this.handleDispatch(intent, budget, progress, routeEffort));
+      return nudge(await this.handleDispatch(intent, budget, progress, routeEffort));
     }
     if (name === META_TOOLS.activate.name) {
       const namespaces = resolveNamespaces(args);
@@ -4039,15 +4088,15 @@ export class ConnectServer {
         toolsFilter = names.length > 0 ? names : undefined;
       }
       const result = await this.handleActivate(namespaces, progress, toolsFilter);
-      return this.attachGuideNudge(result);
+      return nudge(result);
     }
     if (name === META_TOOLS.deactivate.name) {
       const namespaces = resolveNamespaces(args);
       const result = await this.handleDeactivate(namespaces);
-      return this.attachGuideNudge(result);
+      return nudge(result);
     }
     if (name === META_TOOLS.health.name) {
-      return this.observed(this.attachGuideNudge(this.handleHealth()));
+      return observe(nudge(this.handleHealth()));
     }
     if (name === META_TOOLS.readTool.name) {
       const serverArg = typeof args.server === "string" ? args.server : "";
@@ -4057,10 +4106,10 @@ export class ConnectServer {
       // reason a focused discover does (above): reading a loaded server's
       // schemas must not age it. A transient read of an unloaded server
       // registers nothing in this.connections, so there is nothing to credit.
-      return this.observed(this.attachGuideNudge(result), this.connections.has(serverArg) ? [serverArg] : []);
+      return observe(nudge(result), this.connections.has(serverArg) ? [serverArg] : []);
     }
     if (name === META_TOOLS.suggest.name) {
-      return this.observed(this.attachGuideNudge(this.handleSuggest()));
+      return observe(nudge(this.handleSuggest()));
     }
     if (name === META_TOOLS.findTool.name) {
       // typeof guard like every sibling arg: the low-level Server does not
@@ -4069,19 +4118,19 @@ export class ConnectServer {
       // raw TypeError out as a JSON-RPC internal error.
       const q = typeof args.query === "string" ? args.query : "";
       const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
-      return this.observed(this.attachGuideNudge(await this.handleFindTool(q, limit)));
+      return observe(nudge(await this.handleFindTool(q, limit)));
     }
     if (name === META_TOOLS.exec.name) {
       const result = await this.handleExec(args, ctx?.mcpReq?.signal);
-      return this.attachGuideNudge(result);
+      return nudge(result);
     }
     if (name === META_TOOLS.bundles.name) {
       const action = args.action === "match" ? "match" : "list";
-      return this.observed(this.attachGuideNudge(this.handleBundles(action)));
+      return observe(nudge(this.handleBundles(action)));
     }
     if (name === META_TOOLS.secrets.name) {
       const serverArg = typeof args.server === "string" ? args.server : undefined;
-      return this.observed(this.attachGuideNudge(await this.handleSecretsReport(serverArg)));
+      return observe(nudge(await this.handleSecretsReport(serverArg)));
     }
 
     // Per-tool deny gate. Runs here, and the position is the property:
@@ -4943,6 +4992,11 @@ export class ConnectServer {
 
     progress?.(`Auto-warming top candidate "${top.namespace}"`);
     const result = await this.activateOne(top.namespace, progress);
+    // The activation posted a secret-entry prompt on this 2026-07-28 round:
+    // the call answers input_required and its retry renders the listing.
+    // Rendering it here as well would spend the install-candidates block's
+    // per-CLI cooldown (recordNudges) on a reply nobody reads.
+    if (this.inputLegFor(progress)?.ask) return { content: [{ type: "text", text: result.message }] };
     if (result.ok) {
       onWarmed?.(top.namespace);
       // Auto-warm exists so a one-shot discover(context) is enough to
@@ -4993,10 +5047,12 @@ export class ConnectServer {
   // Drop the memoized discover body. The cache key covers only the components
   // discoverCacheKey (below) lists and explains, so state that discover
   // RENDERS but the key does not see -- activation failures
-  // (formatHealthWarning) and learning counters (usage:/reliability: lines)
-  // -- has to invalidate explicitly. Without this the exact case the cache
-  // was built for ("discover, failed activate, discover again") replays the
-  // pre-failure text and the model retries the dead server.
+  // (formatHealthWarning), learning counters (usage:/reliability: lines),
+  // learned tool lists (learnToolsFrom) and pre-warm failures
+  // (recordPrewarmFailure) -- has to invalidate explicitly. Without this the
+  // exact case the cache was built for ("discover, failed activate, discover
+  // again") replays the pre-failure text and the model retries the dead
+  // server.
   private invalidateDiscoverCache(): void {
     this.discoverCache = null;
   }
@@ -5833,8 +5889,10 @@ export class ConnectServer {
 
     // An explicit (non-prewarm) activation claims the namespace: prewarm
     // must not tear down a connection the user asked for.
+    let joinsPrewarm = false;
     if (!fromPrewarm) {
       const wasPrewarmClaim = this.prewarmNamespaces.delete(namespace);
+      joinsPrewarm = wasPrewarmClaim && this.activationInflight.has(namespace);
 
       // Joining a PREWARM-initiated in-flight activation needs its own cap
       // check: the prewarm activation skipped it (prewarm never advertises
@@ -5843,7 +5901,7 @@ export class ConnectServer {
       // mid-spawn slipped a live server past a full cap. On refusal, restore
       // the prewarm claim so prewarm's teardown proceeds normally, and
       // refuse exactly like a fresh activation would.
-      if (wasPrewarmClaim && this.activationInflight.has(namespace)) {
+      if (joinsPrewarm) {
         const capDecision = this.evaluateCapFor(namespace);
         if (!capDecision.allow) {
           this.prewarmNamespaces.add(namespace);
@@ -5860,12 +5918,27 @@ export class ConnectServer {
     const inflight = this.activationInflight.get(namespace);
     if (inflight) {
       progress?.(`"${namespace}" load already in flight — awaiting existing attempt`);
+      // On 2026-07-28 pre-warm has no client request to carry a vault or
+      // credential prompt, so its attempt gives up where the prompt would
+      // go and leaves the asking to "the next explicit activate" -- but an
+      // explicit activate that JOINED that attempt is the one that would
+      // have asked, and joining handed it the prompt-less failure instead.
+      // When this call can carry a prompt and pre-warm's attempt stopped at
+      // one, run the activation once more under this call's own request.
+      const leg = this.inputLegFor(progress);
+      if (joinsPrewarm && leg && this.elicitationCapability(leg)) {
+        return inflight.then((r) => {
+          if (r.ok || r.capped || r.refused || !this.askDeferred.has(namespace)) return r;
+          return this.activateOne(namespace, progress);
+        });
+      }
       return inflight;
     }
 
     if (fromPrewarm) {
       this.prewarmNamespaces.add(namespace);
     }
+    this.askDeferred.delete(namespace);
 
     const promise = this.runActivateOne(namespace, progress, fromPrewarm).finally(() => {
       // Clear only if this promise is still the registered one. The
@@ -6713,6 +6786,7 @@ export class ConnectServer {
         missing,
         era: "modern",
       });
+      this.askDeferred.add(namespace);
       return null;
     }
     if (!this.elicitationCapability(leg)) {
@@ -6844,6 +6918,14 @@ export class ConnectServer {
       this.credentialElicited.set(namespace, "declined");
       return null;
     }
+    if (entry.kind === "cancelled") {
+      // Dismissed, not declined (see LoopbackEntryResult): the ask is spent,
+      // but nothing latches, so the next activate asks again while
+      // MAX_CREDENTIAL_PROMPTS allows -- the way an expired page is treated.
+      log("info", "User dismissed credential elicitation", { namespace });
+      if (this.shuttingDown) return this.shuttingDownRefusal(namespace);
+      return null;
+    }
     // entry.kind === "unreachable". Same latch rules as the vault path:
     // no-page and no-browser are a wall a second prompt would hit
     // identically, so asking again wastes a round-trip. Expired is a
@@ -6946,7 +7028,9 @@ export class ConnectServer {
   // fail every vault-backed server until restart, with the latch preventing
   // the re-ask that could fix it. The user gets MAX_VAULT_PASSPHRASE_PROMPTS
   // tries in total across every server. A decline still ends it immediately
-  // -- that is an answer, not a typo.
+  // -- that is an answer, not a typo -- unless pre-warm raised the prompt, in
+  // which case it ends only pre-warm's asking (vaultPrewarmDismissed). A
+  // dismissed dialog (cancel) ends nothing but its own attempt.
   //
   // Concurrency: the prompt itself is deduped through vaultElicitInflight.
   // Prewarm runs three activations at once, so several namespaces can reach a
@@ -6985,9 +7069,10 @@ export class ConnectServer {
     // still re-ask while that budget lasts.
     //
     // Checked BEFORE the stop-asking latch, which governs STARTING a prompt:
-    // the winner sets that latch as it asks (and always on a verified
-    // answer), so testing it first would make a follower abandon the very
-    // prompt that is about to unlock the vault for it.
+    // the winner's ask can spend the last of the budget as it asks (and a
+    // verified answer always latches), so testing it first would make a
+    // follower abandon the very prompt that is about to unlock the vault for
+    // it.
     const joined = this.vaultElicitInflight;
     if (joined) {
       // On 2026-07-28 a follower whose own call holds a prompt -- the vault
@@ -7024,7 +7109,7 @@ export class ConnectServer {
       return null;
     }
 
-    if (this.vaultPassphraseElicited) {
+    if (this.vaultAskingEnded()) {
       // The latch was set by a passphrase that VERIFIED, and the same session
       // passphrase (it shadows the env var) now does not open the vault: the
       // vault was re-keyed -- rotated, or reset -- by another process since
@@ -7038,6 +7123,12 @@ export class ConnectServer {
       }
       return null;
     }
+    if (fromPrewarm && this.vaultPrewarmDismissed) {
+      log("debug", "Vault is locked and a pre-warm prompt was already dismissed; leaving it to an explicit activate", {
+        namespace,
+      });
+      return null;
+    }
 
     if (this.noRequestToAskOn(leg)) {
       log("info", "Vault is locked and no client request to ask on; the next explicit activate will ask", {
@@ -7046,6 +7137,7 @@ export class ConnectServer {
         reason: lastError.reason,
         era: "modern",
       });
+      this.askDeferred.add(namespace);
       return null;
     }
     if (!this.elicitationCapability(leg)) {
@@ -7061,7 +7153,7 @@ export class ConnectServer {
     if (leg?.askClaimed) return this.awaitingInputResult(namespace);
     if (leg) leg.askClaimed = true;
 
-    const prompt = this.promptForVaultPassphrase(namespace, lastError, progress);
+    const prompt = this.promptForVaultPassphrase(namespace, lastError, progress, fromPrewarm);
     this.vaultElicitInflight = prompt;
     // Only clear OUR entry: a later prompt (the re-ask after a typo)
     // registers its own, and this one must not delete it.
@@ -7119,13 +7211,24 @@ export class ConnectServer {
     return null;
   }
 
+  // Whether this session has stopped starting vault prompts: the latch
+  // (vaultPassphraseElicited), or every one of MAX_VAULT_PASSPHRASE_PROMPTS
+  // spent. The one predicate both the gate in elicitVaultPassphraseAndRetry
+  // and the retry hints read, so a hint cannot offer a prompt the gate will
+  // refuse.
+  private vaultAskingEnded(): boolean {
+    return this.vaultPassphraseElicited || this.vaultPassphrasePrompts >= MAX_VAULT_PASSPHRASE_PROMPTS;
+  }
+
   // The result for a passphrase the user typed that the vault gave nothing to
   // be checked against. Still reachable, though only by a race: the prompt is
   // raised only for a vault that exists, reads, and holds an entry (see
   // resolveServerEnv), so this means the vault was deleted, made unreadable,
-  // or emptied while the prompt was open. It was neither stored nor latched
-  // -- see promptForVaultPassphrase -- and like vaultPassphraseRejected it
-  // skips runActivateOne's give-up path: the server never got to run.
+  // or emptied while the prompt was open. It was neither stored nor latched,
+  // and its attempt was refunded -- see promptForVaultPassphrase -- so the
+  // "activate again" below is true even when it was the last attempt. Like
+  // vaultPassphraseRejected it skips runActivateOne's give-up path: the
+  // server never got to run.
   private vaultPassphraseUnverifiable(
     namespace: string,
     lastError: VaultPassphraseRequiredError,
@@ -7167,7 +7270,7 @@ export class ConnectServer {
     namespace: string,
     lastError: VaultPassphraseRequiredError,
   ): { ok: false; message: string; isChanged: false } {
-    const retryHint = this.vaultPassphraseElicited
+    const retryHint = this.vaultAskingEnded()
       ? " No further prompts this session: set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env and restart this MCP client."
       : ` Activate "${namespace}" again to try another passphrase.`;
     return {
@@ -7182,8 +7285,9 @@ export class ConnectServer {
   // for the same reason it skips runActivateOne's give-up path: nothing is
   // wrong with the server, and the original "vault locked" text would not
   // tell a user who said yes to the prompt that there was then nowhere to
-  // type. The retry hint reads the latch, which promptForVaultPassphrase sets
-  // for the two failures another prompt cannot fix (no page, no browser).
+  // type. The retry hint reads vaultAskingEnded: the budget, or the latch,
+  // which promptForVaultPassphrase sets for the two failures another prompt
+  // cannot fix (no page, no browser).
   private vaultPassphraseUnreachable(
     namespace: string,
     lastError: VaultPassphraseRequiredError,
@@ -7195,7 +7299,7 @@ export class ConnectServer {
         : reason === "no-page"
           ? "yaw-mcp could not start the local page that takes the passphrase in a masked field"
           : "the passphrase page expired with nothing submitted";
-    const retryHint = this.vaultPassphraseElicited
+    const retryHint = this.vaultAskingEnded()
       ? " No further prompts this session: set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env and restart this MCP client."
       : ` Activate "${namespace}" again for a new page, or set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env and restart this MCP client.`;
     return {
@@ -7394,7 +7498,7 @@ export class ConnectServer {
       }
       if (result.action !== "accept") {
         log("info", "User declined the secret entry prompt", { namespace, mode, action: result.action });
-        return { kind: "declined" };
+        return result.action === "cancel" ? { kind: "cancelled" } : { kind: "declined" };
       }
       // The latch went down while the dialog was up (a SIGTERM mid-prompt:
       // the round-trip is up to 60s). shutdown() has already closed the page,
@@ -7459,22 +7563,24 @@ export class ConnectServer {
   // which of these happened, because they need different words:
   //   unlocked    -- verified and stored; retry the activation.
   //   rejected    -- the user typed a passphrase and it did not verify.
-  //   unavailable -- declined; no answer (the elicitation request failed,
-  //                  or the page closed under the wait); or, from a drifted
-  //                  page only, an empty submission.
+  //   unavailable -- declined or dismissed; no answer (the elicitation
+  //                  request failed, or the page closed under the wait); or,
+  //                  from a drifted page only, an empty submission.
   //   unreachable -- the masked-entry page never took a passphrase.
   //   unverifiable -- typed, but the vault had nothing to check it against;
-  //                  not stored, not latched.
+  //                  not stored, not latched, attempt refunded.
   private async promptForVaultPassphrase(
     namespace: string,
     lastError: VaultPassphraseRequiredError,
     progress?: ProgressReporter,
+    fromPrewarm = false,
   ): Promise<VaultPromptOutcome> {
     // Count the ask BEFORE the round-trip: an elicitInput that throws must
     // still consume an attempt, or a client failing that request in a loop
-    // would re-prompt on every server with vault refs, forever.
+    // would re-prompt on every server with vault refs, forever. The count is
+    // what ends the asking at MAX_VAULT_PASSPHRASE_PROMPTS (vaultAskingEnded),
+    // so a prompt starting meanwhile sees this one's attempt as spent.
     this.vaultPassphrasePrompts++;
-    if (this.vaultPassphrasePrompts >= MAX_VAULT_PASSPHRASE_PROMPTS) this.vaultPassphraseElicited = true;
     progress?.("Vault is locked -- asking for the passphrase");
 
     // The two reasons need different words. "invalid" means a passphrase IS
@@ -7518,20 +7624,28 @@ export class ConnectServer {
     });
 
     if (entry.kind === "failed") return { kind: "unavailable" };
-    if (entry.kind === "declined") {
-      // An explicit decline is a decision, not a slip -- stop asking.
-      this.vaultPassphraseElicited = true;
+    if (entry.kind === "declined" || entry.kind === "cancelled") {
+      if (fromPrewarm) {
+        // Pre-warm asked on its own initiative, for a server nobody has
+        // called yet, seconds after startup. Whatever the answer, it is about
+        // THAT interruption, so it stops pre-warm asking and nothing more: an
+        // explicit activate can still ask while the budget lasts.
+        this.vaultPrewarmDismissed = true;
+      } else if (entry.kind === "declined") {
+        // An explicit decline is a decision, not a slip -- stop asking. A
+        // dismissal (cancel) is not one: it spent its attempt above and, like
+        // an expired page, leaves the rest of the budget to a later activate.
+        this.vaultPassphraseElicited = true;
+      }
       return { kind: "unavailable" };
     }
     if (entry.kind === "unreachable") {
       // No page, or no browser to show it in: asking again this session
       // would put up the same prompt and hit the same wall. An expired page
       // is different -- the user may simply have been away -- so it does
-      // not latch HERE. It still spent an attempt: the budget is counted at
-      // the top of this method, BEFORE the outcome is known, so the latch on
-      // MAX_VAULT_PASSPHRASE_PROMPTS may already have fired above for this
-      // very prompt. "Keeps the budget" means only that an expiry does not
-      // end the asking early.
+      // not latch. It still spent an attempt, counted at the top of this
+      // method, so it may have been the last one: an expiry does not end the
+      // asking early, but the budget can still end it.
       if (entry.reason !== "expired") this.vaultPassphraseElicited = true;
       return { kind: "unreachable", reason: entry.reason };
     }
@@ -7551,11 +7665,17 @@ export class ConnectServer {
     if (verdict === "unverifiable") {
       // Nothing to check it against. NOT stored and NOT latched: a vault
       // created later under a different passphrase would otherwise fail every
-      // vault-backed server until restart, with no prompt left to fix it.
+      // vault-backed server until restart, with no prompt left to fix it. The
+      // attempt is refunded for the same reason -- left spent, the last one
+      // ended the asking exactly as a latch would. Bounded all the same: the
+      // prompt is raised only for a vault with an entry to check against
+      // (resolveServerEnv), so each refund needs the vault to change while a
+      // prompt is open.
       log("info", "Elicited vault passphrase could not be verified (no vault to check against); not kept", {
         namespace,
         attempt: this.vaultPassphrasePrompts,
       });
+      this.vaultPassphrasePrompts--;
       progress?.("Nothing in the vault to check that passphrase against -- not kept");
       return { kind: "unverifiable" };
     }
@@ -8067,6 +8187,16 @@ export class ConnectServer {
     let fallbacksLeft = DISPATCH_MAX_FALLBACKS;
     // "<winner> failed to load; loaded runner-up <ns>" per rescue, for the header.
     const rescues: string[] = [];
+    // On 2026-07-28 an activation below can post a secret-entry prompt on this
+    // call's round (InputLeg). The call then answers input_required, its reply
+    // is never read, and the client's retry runs this whole handler again
+    // (callToolCarryingInput) -- so what this round books about the routing
+    // outcome would be booked twice, the first time for a load that had not
+    // finished. Once a prompt is posted: no runner-up stands in for the
+    // winner that is waiting on it, and the foundry trace and re-dispatch
+    // booking below are left to the round that completes.
+    const leg = this.inputLegFor(progress);
+    const awaitingInput = (): boolean => Boolean(leg?.ask);
     let i = 0;
     for (const winner of winners) {
       i += 1;
@@ -8082,7 +8212,14 @@ export class ConnectServer {
       // The pool is sorted best first, so its head decides whether any
       // candidate can replace this winner.
       const head = fallbackPool[0];
-      if (r.ok || r.capped || fallbacksLeft === 0 || head === undefined || !runnerUpCanReplace(winner, head)) {
+      if (
+        r.ok ||
+        r.capped ||
+        awaitingInput() ||
+        fallbacksLeft === 0 ||
+        head === undefined ||
+        !runnerUpCanReplace(winner, head)
+      ) {
         // Shared with handleActivate. Dispatch has to advertise what it
         // loaded: the client asked for a server for THIS intent (bounded by
         // `budget`), and the reply promises the tools are now callable ("no
@@ -8120,14 +8257,14 @@ export class ConnectServer {
           break;
         }
         failed.push({ namespace: next.namespace, r: fr });
+        if (awaitingInput()) break;
       }
-      if (rescued) {
-        // The dispatch delivered a working server, so the failures it routed
-        // around do not make the reply an error -- their messages are in the
-        // reply above. A failed attempt that still changed a connection keeps
-        // the route rebuild.
-        if (failed.some((f) => f.r.isChanged)) tally.anyChanged = true;
-      } else {
+      // When the dispatch delivered a working server, the failures it routed
+      // around do not make the reply an error -- their messages are in the
+      // reply above. (Nor do they owe the route rebuild: a failed activation
+      // never made a connection, and the rescuer's own recordExplicitLoad
+      // books its new one.)
+      if (!rescued) {
         for (const f of failed) this.recordExplicitLoad(tally, f.namespace, f.r);
       }
     }
@@ -8142,8 +8279,8 @@ export class ConnectServer {
     // pick, unchanged by what happened next; `loaded` is the first server
     // this call left loaded (the runner-up when the pick failed to start),
     // null when nothing loaded. Written after the load loop so `loaded` is
-    // known.
-    if (primary && isFoundryEnabled()) {
+    // known, and not on a round that posted a prompt (see awaitingInput).
+    if (primary && !awaitingInput() && isFoundryEnabled()) {
       const redacted = redactIntent(trimmed);
       void appendFoundryTrace({
         tokens: redacted.tokens,
@@ -8162,9 +8299,10 @@ export class ConnectServer {
     // re-route can be judged against it. Booking these on the ranked winner
     // before the loop left a rescuer with no record at all, so a later
     // re-route away from it could never count as a miss, and judged the
-    // earlier route against a server that never started.
+    // earlier route against a server that never started. Skipped on a round
+    // that posted a prompt, like the foundry trace above: the retry books it.
     const routed = dispatchedOk[0] ?? primary;
-    if (routed) {
+    if (routed && !awaitingInput()) {
       const intentTokens = tokenize(trimmed);
       const miss = this.redispatch.detectMiss(routed, intentTokens, dispatchedAt, (a, b) => this.isLegitChain(a, b));
       if (miss) {

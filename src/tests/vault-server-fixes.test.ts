@@ -163,6 +163,84 @@ describe("a passphrase with nothing to verify it against", () => {
   });
 });
 
+describe("an unverifiable entry on the LAST attempt (#233)", () => {
+  it("refunds the attempt, so the 'activate again' it promises is honoured", async () => {
+    passphrasePages(priv, "typo", "typed-as-the-vault-vanished", "the-real-one");
+    vi.mocked(verifyVaultPassphrase)
+      .mockResolvedValueOnce("wrong")
+      .mockResolvedValueOnce("unverifiable")
+      .mockResolvedValueOnce("verified");
+    vi.mocked(connectToUpstream).mockImplementation(async (cfg: UpstreamServerConfig) => {
+      if (vaultPassphrase() !== "the-real-one") throw vaultError(cfg.namespace);
+      return makeConnection(cfg.namespace, ["t"]);
+    });
+
+    expect((await priv.activateOne("gh")).message).toContain('Activate "gh" again to try another passphrase');
+    const second = await priv.activateOne("gh");
+    expect(second.message).toContain("was not kept");
+    expect(second.message).toContain('activate "gh" again');
+
+    const third = await priv.activateOne("gh");
+    expect(third.ok).toBe(true);
+    expect(priv.server.elicitInput).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("a dismissed or pre-warm vault prompt does not lock the vault for the session (#233)", () => {
+  /** gh and linear reference the vault; both start once it holds "right". */
+  function vaultBacked(): void {
+    priv.config.servers.push(makeServerConfig({ namespace: "linear", name: "Linear" }));
+    vi.mocked(connectToUpstream).mockImplementation(async (cfg: UpstreamServerConfig) => {
+      if (vaultPassphrase() !== "right") throw vaultError(cfg.namespace);
+      return makeConnection(cfg.namespace, ["t"]);
+    });
+  }
+
+  it("a cancel (Esc) spends its attempt but does not latch: the next activate asks again", async () => {
+    vaultBacked();
+    passphrasePages(priv, "never-typed", "right");
+    priv.server.elicitInput = vi
+      .fn()
+      .mockResolvedValueOnce({ action: "cancel" })
+      .mockResolvedValue({ action: "accept" });
+
+    expect((await priv.activateOne("gh")).ok).toBe(false);
+    expect(priv.vaultPassphraseElicited).toBe(false);
+    expect(priv.vaultPassphrasePrompts).toBe(1);
+
+    expect((await priv.activateOne("gh")).ok).toBe(true);
+    expect(priv.server.elicitInput).toHaveBeenCalledTimes(2);
+  });
+
+  it("a decline of an EXPLICIT activate's prompt still ends the asking", async () => {
+    vaultBacked();
+    passphrasePages(priv, "never-typed", "right");
+    priv.server.elicitInput = vi.fn().mockResolvedValue({ action: "decline" });
+
+    await priv.activateOne("gh");
+    await priv.activateOne("gh");
+    expect(priv.server.elicitInput).toHaveBeenCalledTimes(1);
+  });
+
+  for (const action of ["decline", "cancel"] as const) {
+    it(`a ${action} of a PRE-WARM prompt stops pre-warm asking, but an explicit activate still asks`, async () => {
+      vaultBacked();
+      passphrasePages(priv, "never-typed", "right");
+      priv.server.elicitInput = vi.fn().mockResolvedValueOnce({ action }).mockResolvedValue({ action: "accept" });
+
+      expect((await priv.activateOne("gh", undefined, /* fromPrewarm */ true)).ok).toBe(false);
+      expect(priv.vaultPassphraseElicited).toBe(false);
+      // A later pre-warm batch reaching the locked vault does not ask again.
+      expect((await priv.activateOne("linear", undefined, /* fromPrewarm */ true)).ok).toBe(false);
+      expect(priv.server.elicitInput).toHaveBeenCalledTimes(1);
+
+      const explicit = await priv.activateOne("gh");
+      expect(explicit.ok).toBe(true);
+      expect(priv.server.elicitInput).toHaveBeenCalledTimes(2);
+    });
+  }
+});
+
 describe("a verified passphrase the vault later rejects (re-keyed)", () => {
   it("says the vault was re-keyed, books no activation-failure penalty, and does not re-prompt", async () => {
     priv.config.servers.push(makeServerConfig({ namespace: "linear", name: "Linear" }));
