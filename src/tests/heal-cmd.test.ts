@@ -212,13 +212,44 @@ describe("runHeal -- the outcomes that were already right keep their output and 
   });
 
   it("the read-only marker comes from the real sweep, not only the seam", async () => {
-    const io = captureStreams();
-    const { exitCode } = await runHeal({}, (opts) =>
-      healStaleBrokerEntries({ ...opts, env: { YAW_MCP_READONLY_DIAGNOSTICS: "1" } }),
-    );
-    expect(exitCode).toBe(0);
-    expect(io.stdout()).not.toContain("No stale yaw-mcp entries found.");
-    expect(io.stderr()).toContain("YAW_MCP_READONLY_DIAGNOSTICS");
+    // Pinned to a fake home holding a stale entry, with both oam seams
+    // stubbed: the gate under test is the only thing between this case and a
+    // writing sweep, so if it ever regresses the sweep rewrites this temp file
+    // (and the byte check below goes red) rather than the developer's real
+    // client configs.
+    const home = mkdtempSync(join(tmpdir(), "yaw-heal-cmd-ro-"));
+    try {
+      const config = join(home, ".codex", "config.toml");
+      mkdirSync(dirname(config), { recursive: true });
+      const dead = join(home, "gone", "node_modules", "@yawlabs", "mcp", "dist", "index.js");
+      const before = `[mcp_servers.mcp]\ncommand = "oam"\nargs = ["run", "--no-check", ${JSON.stringify(dead)}]\n`;
+      writeFileSync(config, before);
+      const io = captureStreams();
+      const { exitCode } = await runHeal({}, (opts) =>
+        healStaleBrokerEntries({
+          ...opts,
+          home,
+          cwd: home,
+          env: { YAW_MCP_READONLY_DIAGNOSTICS: "1" },
+          // oam absent: the rebuilt entry would be the npx one.
+          oamProbe: () => ({
+            bin: null,
+            binPath: null,
+            version: null,
+            belowMin: false,
+            failure: null,
+            failureDetail: null,
+          }),
+          resolveOamEntry: () => null,
+        }),
+      );
+      expect(exitCode).toBe(0);
+      expect(io.stdout()).not.toContain("No stale yaw-mcp entries found.");
+      expect(io.stderr()).toContain("YAW_MCP_READONLY_DIAGNOSTICS");
+      expect(readFileSync(config, "utf8")).toBe(before);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("under read-only, --json --dry-run reports dryRun alongside readOnly, and --quiet drops the note", async () => {
@@ -370,7 +401,11 @@ describe("yaw-mcp heal over a config it cannot write -- the audited run", () => 
     );
     // What the dispatcher sets for every subcommand: warnings as plain lines,
     // the server's info telemetry dropped.
+    // YAW_MCP_LOG_LEVEL is cleared too: a recognised one wins over LOG_LEVEL
+    // and also switches the cli surface to the structured stream, which the
+    // exact stderr checks below would not match.
     vi.stubEnv("LOG_LEVEL", undefined);
+    vi.stubEnv("YAW_MCP_LOG_LEVEL", undefined);
     setLogSurface("cli");
   });
 

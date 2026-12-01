@@ -723,8 +723,11 @@ describe("maybeHealStaleBrokerEntries -- a rewrite that does not land", () => {
   });
 
   it("logs the same clause once and resolves -- the serve path never rejects over it", async () => {
-    // Unset, so the default threshold (info) lets the warn through.
+    // Both unset, so the default threshold (info) lets the warn through. A
+    // recognised YAW_MCP_LOG_LEVEL wins over LOG_LEVEL, so clearing only the
+    // latter would leave an ambient YAW_MCP_LOG_LEVEL=error to drop it.
     vi.stubEnv("LOG_LEVEL", undefined);
+    vi.stubEnv("YAW_MCP_LOG_LEVEL", undefined);
     const lines: string[] = [];
     vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
       if (typeof chunk === "string") lines.push(chunk);

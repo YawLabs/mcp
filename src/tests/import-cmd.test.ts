@@ -118,10 +118,15 @@ describe("parseImportArgs", () => {
     expect(plain.ok && plain.options.force).toBeFalsy();
   });
 
-  it("routes --help to stdout with exit 0", () => {
+  it("flags --help as a help result carrying the usage", () => {
+    // The stdout routing and exit 0 happen in index.ts's dispatcher, which
+    // this never reaches; what the parser owns is the flag and the text.
     const r = parseImportArgs(["--help"]);
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.help).toBe(true);
+    if (!r.ok) {
+      expect(r.help).toBe(true);
+      expect(r.error).toBe(IMPORT_USAGE);
+    }
   });
 });
 
@@ -1553,7 +1558,7 @@ describe("runImport -- one unusable key must not abort every other removal", () 
     // removeJsoncEntry refuses an empty key, and the all-or-nothing loop then
     // aborted the removal for EVERY imported server with a message naming no
     // key at all.
-    writeClaudeCode({
+    const path = writeClaudeCode({
       mcpServers: {
         mcp: { command: "npx", args: ["-y", "@yawlabs/mcp@latest"] },
         "": { command: "ghost" },
@@ -1572,7 +1577,7 @@ describe("runImport -- one unusable key must not abort every other removal", () 
     const after = JSON.parse(readFileSync(join(synthHome, ".claude.json"), "utf8"));
     expect(Object.keys(after.mcpServers).sort()).toEqual(["", "mcp"]);
     // Named, so the user knows which key to fix.
-    expect(cap.errText()).toMatch(/could not be removed/i);
+    expect(cap.errText()).toContain(`yaw-mcp import: could not be removed from ${path}: "" (`);
   });
 });
 
@@ -1828,22 +1833,26 @@ describe("runImport -- promptAnswer answers the bundles.json overwrite question 
 
   it("'s' (or anything else) skips it, and 'a' aborts with nothing written", async () => {
     const seed = seedCollision();
-    const skip = capture();
-    const r1 = await runImport({
-      clientId: "claude-code",
-      home: synthHome,
-      cwd: synthCwd,
-      promptAnswer: "s",
-      keepOriginals: true,
-      ...skip,
-    });
-    expect(r1.exitCode).toBe(0);
-    expect(skip.text()).toContain('Left the "fs" entry in bundles.json as it is -- fs is not imported.\n');
-    expect(bundles().find((s) => s.namespace === "fs")?.args).toEqual([
-      "-y",
-      "@modelcontextprotocol/server-filesystem",
-      "D:/mydata",
-    ]);
+    // "x" is the "anything else": an answer the prompt does not recognise.
+    for (const answer of ["s", "x"]) {
+      writeFileSync(seed.bundlesPath, seed.bundlesBefore);
+      const skip = capture();
+      const r1 = await runImport({
+        clientId: "claude-code",
+        home: synthHome,
+        cwd: synthCwd,
+        promptAnswer: answer,
+        keepOriginals: true,
+        ...skip,
+      });
+      expect(r1.exitCode).toBe(0);
+      expect(skip.text()).toContain('Left the "fs" entry in bundles.json as it is -- fs is not imported.\n');
+      expect(bundles().find((s) => s.namespace === "fs")?.args).toEqual([
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "D:/mydata",
+      ]);
+    }
     // Reset and abort.
     writeFileSync(seed.bundlesPath, seed.bundlesBefore);
     const abort = capture();
@@ -1855,6 +1864,8 @@ describe("runImport -- promptAnswer answers the bundles.json overwrite question 
       keepOriginals: true,
       ...abort,
     });
+    expect(r2.exitCode).toBe(1);
+    expect(abort.errText()).toContain("yaw-mcp import: Aborted. Nothing was written.\n");
     expect(r2.written).toEqual([]);
     expect(readFileSync(seed.bundlesPath, "utf8")).toBe(seed.bundlesBefore);
   });
