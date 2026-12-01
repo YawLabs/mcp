@@ -258,23 +258,29 @@ describe("runCall -- the policy gates", () => {
     expect(fake.connected).toEqual([]);
   });
 
-  it("denies a tool whose OWN name embeds the namespace, which needs the live list", async () => {
-    // The case the pre-spawn check cannot answer. The server's tool is really
-    // called `gh_status`, so its wire name is `gh_gh_status` -- but with no
-    // tool list yet, normalizeToolName strips the `gh_` prefix and computes
-    // `gh_status`, which this deny does not match. Only the check made AFTER
-    // the inventory arrives sees the real name. It costs a spawn, which is why
-    // it is the SECOND check and not the only one.
-    const home = makeHome([GH], { blockedTools: ["gh_gh_status"] });
-    const fake = fakeConnect({ tools: ["gh_status"] });
+  it("denies a tool whose OWN name embeds the namespace before the spawn (#232)", async () => {
+    // puppeteer's own tool is `puppeteer_navigate`, served as
+    // `puppeteer_puppeteer_navigate`. With no tool list yet, the stripped
+    // reading of the argument is `puppeteer_navigate`, which this deny does
+    // not match; the unstripped reading does, and a denied tool must not cost
+    // a spawn.
+    const PUP = { ...GH, name: "Puppeteer", namespace: "puppeteer" };
+    const home = makeHome([PUP], { blockedTools: ["puppeteer_puppeteer_navigate"] });
+    const fake = fakeConnect({ tools: ["puppeteer_navigate"] });
     const cap = capture();
-    const r = await runCall({ namespace: "gh", tool: "gh_status", home, cwd: home, connect: fake.connect, ...cap });
+    const r = await runCall({
+      namespace: "puppeteer",
+      tool: "puppeteer_navigate",
+      home,
+      cwd: home,
+      connect: fake.connect,
+      ...cap,
+    });
     expect(r.exitCode).toBe(2);
-    expect(cap.errText()).toContain("gh_gh_status");
-    // It DID have to spawn to find out -- and it still never called the tool.
-    expect(fake.connected).toHaveLength(1);
+    expect(cap.errText()).toContain("puppeteer_puppeteer_navigate");
+    expect(cap.errText()).toContain("Nothing was started.");
+    expect(fake.connected).toEqual([]);
     expect(fake.calls).toEqual([]);
-    expect(fake.tornDown).toBe(1);
   });
 
   it("denies the NAMESPACED spelling of a denied tool too", async () => {
@@ -736,13 +742,13 @@ describe("runCall -- upstream text cannot inject control bytes into stderr", () 
     );
   });
 
-  it("escapes the resolved tool name in the post-connect deny", async () => {
-    // Reached only when the pre-spawn wire name differs from the resolved one
-    // -- a server whose OWN tool name embeds the namespace, the same shape the
-    // `gh_status` test above uses. The deny is a WILDCARD because
-    // TOOL_ENTRY_RE (config-loader.ts) drops a blockedTools entry carrying
-    // control bytes, so a literal one could never match; a prefix deny still
-    // matches, and the name it prints is whatever the wire said.
+  it("escapes the unstripped tool name in the pre-spawn deny", async () => {
+    // A tool whose OWN name embeds the namespace, the same shape the
+    // puppeteer test above uses: the deny matches the unstripped reading of
+    // the argument. The deny is a WILDCARD because TOOL_ENTRY_RE
+    // (config-loader.ts) drops a blockedTools entry carrying control bytes,
+    // so a literal one could never match; a prefix deny still matches, and
+    // the name it prints carries the argument's bytes.
     const home = makeHome([GH], { blockedTools: ["gh_gh_*"] });
     const fake = fakeConnect({ tools: [`gh_${INJECTION}`] });
     const cap = capture();

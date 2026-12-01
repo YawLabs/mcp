@@ -539,6 +539,19 @@ describe("resolveToolInput (#232)", () => {
     // "x" is in c's list but c_x has no route (shadowed, or filtered out).
     expect(resolveToolInput("x", routes, [["c", ["x"]]])).toEqual({ kind: "unknown" });
   });
+
+  it("does not resolve an alias whose wire name routes to ANOTHER server", () => {
+    // gh's actions_list and gh_actions's list both flatten to gh_actions_list,
+    // and the route went to gh. `list` has the single owner gh_actions, so
+    // resolving it would call gh's actions_list -- a different server's tool.
+    const flattened = new Map([["gh_actions_list", route("gh", "actions_list")]]);
+    expect(
+      resolveToolInput("list", flattened, [
+        ["gh", ["actions_list"]],
+        ["gh_actions", ["list"]],
+      ]),
+    ).toEqual({ kind: "unknown" });
+  });
 });
 
 describe("buildToolRoutes — deferred routes", () => {

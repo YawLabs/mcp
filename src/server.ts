@@ -4670,6 +4670,20 @@ export class ConnectServer {
     return tools.slice(0, 3).map((t) => t.name);
   }
 
+  // The footer example for discover's naming line (#232): the first of
+  // `names` (a server's bare upstream names, as rendered) whose wire name is
+  // not denied and routes to THIS server. A bundled fallback name has no
+  // route, and a shadowed name routes to another namespace, so neither is
+  // offered as something to call.
+  private callableExample(namespace: string, names: readonly string[]): string | undefined {
+    for (const name of names) {
+      const wire = `${namespace}_${name}`;
+      if (this.isToolDenied(wire)) continue;
+      if (this.toolRoutes.get(wire)?.namespace === namespace) return wire;
+    }
+    return undefined;
+  }
+
   // The BM25 view of one server. A LIVE tool list wins outright; a cold
   // server's list comes from mergeToolCache, the ONE place the learned list
   // (this.toolCache) is resolved, so it matches what discover's `known
@@ -5371,8 +5385,9 @@ export class ConnectServer {
     // The tool names below (and on each `known tools:` line) are BARE upstream
     // names, which do not route by themselves when the upstream's own names
     // already carry its namespace (#232: puppeteer's puppeteer_navigate is
-    // served as puppeteer_puppeteer_navigate). The first one rendered becomes
-    // the worked example in a single footer that says what to call.
+    // served as puppeteer_puppeteer_navigate). The first one rendered that
+    // actually routes (callableExample) becomes the worked example in a
+    // single footer that says what to call.
     let namingExample: string | undefined;
     if (context && !focused) {
       const matchedServers = sorted.filter((s) => {
@@ -5385,7 +5400,7 @@ export class ConnectServer {
         for (const server of matchedServers.slice(0, 5)) {
           const tools = this.matchedToolNames(server, queryTokens);
           const toolStr = tools.length > 0 ? ` → ${tools.join(", ")}` : "";
-          if (tools.length > 0) namingExample ??= `${server.namespace}_${tools[0]}`;
+          namingExample ??= this.callableExample(server.namespace, tools);
           lines.push(`  • ${server.namespace}${toolStr}`);
         }
         lines.push("");
@@ -5641,7 +5656,10 @@ export class ConnectServer {
             if (hidden > 0) omittedToolNames = true;
             const more = hidden > 0 ? ` (+${hidden} more)` : "";
             lines.push(`    known tools: ${shown.map(label).join(", ")}${more}`);
-            if (shown.length > 0) namingExample ??= `${server.namespace}_${shown[0].name}`;
+            namingExample ??= this.callableExample(
+              server.namespace,
+              shown.map((t) => t.name),
+            );
           }
         }
       }
@@ -5682,8 +5700,8 @@ export class ConnectServer {
         const suffix = i === 0 ? " (use mcp_connect_dispatch to disambiguate)" : "";
         lines.push(`  ${o.bareName} — available in: ${o.namespaces.join(", ")}${suffix}`);
       }
-      // These are exactly the bare names exec and tools/call refuse as
-      // ambiguous, so say what to pass instead.
+      // Each of these is also refused as ambiguous by exec and tools/call
+      // (which also count cached servers), so say what to pass instead.
       lines.push("  A bare name listed here is ambiguous: call it by its full <namespace>_<tool> name.");
     }
 
@@ -9598,6 +9616,21 @@ export class ConnectServer {
         const step = steps[i];
         const resolved = this.resolveToolName(step.tool);
         if (resolved.kind === "route") {
+          // An alias can flatten to a meta-tool's name (namespace
+          // `mcp_connect` + tool `health`); exec would then call the
+          // meta-tool, which the pass above refuses by name.
+          if (resolved.wire !== step.tool && (META_TOOL_NAMES as Set<string>).has(resolved.wire)) {
+            const key = stepBindingKey(step, i);
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `exec: step "${key}": meta-tool "${resolved.wire}" cannot be called from exec; call it directly`,
+                },
+              ],
+              isError: true,
+            };
+          }
           step.tool = resolved.wire;
         } else if (resolved.kind === "ambiguous") {
           const key = stepBindingKey(step, i);
