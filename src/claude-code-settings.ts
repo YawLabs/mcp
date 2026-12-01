@@ -26,7 +26,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { describeValueShape, terminateWithNewline } from "./client-config.js";
-import type { InstallScope } from "./install-target-model.js";
+import { envPathOverride, type InstallScope } from "./install-target-model.js";
 import { addJsoncArrayElement, parseJsonc, removeJsoncArrayElements } from "./jsonc.js";
 
 /** Pattern added to Claude Code's `permissions.allow` on install so the
@@ -41,13 +41,16 @@ export const CLAUDE_CODE_ALLOW_PATTERN = "mcp__mcp__*";
 
 /** Resolve the Claude Code settings.json file that holds `permissions.allow`.
  *  Different from the mcpServers path (`~/.claude.json`): permissions live
- *  in `settings.json`, not the user config. Returns null for clients that
- *  don't use this scheme.
+ *  in `settings.json`, not the user config. Returns null when a project/local
+ *  scope has no `projectDir`; whether a client uses this scheme at all is the
+ *  caller's `hooks.permissionsPatch` check, not this function's.
  *
  *  When `claudeConfigDir` is set, user-scope `settings.json` lives at
  *  `<DIR>/settings.json` (NOT `<DIR>/.claude/settings.json` — the `.claude`
- *  segment is absorbed by the env redirect). Project/local scopes are
- *  project-relative and unaffected.
+ *  segment is absorbed by the env redirect). The directory goes through
+ *  `envPathOverride`, as it does for `.claude.json` in install-targets.ts, so
+ *  the grant and the entry cannot land in two directories over a relative or
+ *  padded value. Project/local scopes are project-relative and unaffected.
  *
  *  No `os` parameter, unlike the path resolvers in install-targets.ts (which
  *  spell a `display` string for the TARGET os): every path here is built with
@@ -60,7 +63,7 @@ export function resolveClaudeCodeSettingsPath(
   opts: { home: string; projectDir?: string; claudeConfigDir?: string },
 ): string | null {
   const { home, projectDir, claudeConfigDir } = opts;
-  const cfgDir = claudeConfigDir && claudeConfigDir.length > 0 ? claudeConfigDir : null;
+  const cfgDir = envPathOverride(claudeConfigDir);
   if (scope === "user") return cfgDir ? join(cfgDir, "settings.json") : join(home, ".claude", "settings.json");
   if (scope === "project" && projectDir) return join(projectDir, ".claude", "settings.json");
   if (scope === "local" && projectDir) return join(projectDir, ".claude", "settings.local.json");
@@ -102,8 +105,12 @@ export function yawModeOverlay(opts: {
   claudeConfigDir: string | undefined;
 }): "augment" | "fresh" | null {
   if (opts.yawMode !== "augment" && opts.yawMode !== "fresh") return null;
-  const dir = opts.claudeConfigDir;
-  if (dir === undefined || dir.length === 0) return null;
+  // The directory the grant is actually written under (see
+  // resolveClaudeCodeSettingsPath), so a padded value is named by its trimmed
+  // basename here too. envPathOverride keeps an absolute value as given, so
+  // resolve() normalises it first: `<overlay>/.` names the overlay, not `.`.
+  const dir = envPathOverride(opts.claudeConfigDir);
+  if (dir === undefined) return null;
   return basename(resolve(dir)).startsWith(YAW_MODE_OVERLAY_PREFIX) ? opts.yawMode : null;
 }
 
