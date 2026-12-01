@@ -35,6 +35,14 @@
 // every field the unwrap depends on, so it tells a damaged slot apart from a
 // wrong passphrase.
 //
+// A keyslots ROLE other than the two above is carried through verbatim by
+// the writes that keep the DEK (`set`, `remove`: see unknownKeyslots), and
+// dropped by a re-key, which leaves any slot wrapping the old DEK opening
+// nothing. That is all an older build can do for a role it cannot read, so a
+// new role -- or a new top-level field -- that older builds must HONOUR, not
+// merely carry, has to bump SECRETS_SCHEMA_VERSION, so they refuse the file
+// ("written by a newer yaw-mcp") instead of writing it without that care.
+//
 // Every operation that changes who can open the vault -- rotate, recover,
 // `recovery new`, `recovery remove`, and the v1/v2 -> v3 migration -- goes
 // through rekeyVault: a FRESH DEK and vault_id, every entry re-encrypted. No
@@ -221,6 +229,15 @@ export interface VaultFile {
    *  so no field of it can be trusted, and it is never read for anything but
    *  serialization. */
   recoveryMalformedRaw?: unknown;
+  /** IN MEMORY ONLY, never written on its own (saveVault strips it): the
+   *  keyslots roles loadVault found besides `passphrase` and `recovery`, as
+   *  parsed JSON -- a slot a newer build (or a hand edit) added under the
+   *  same schema version. Carried for the same reason as
+   *  recoveryMalformedRaw: an ordinary `set`/`remove` writes them back into
+   *  `keyslots`, rather than deleting a slot this build cannot read. A re-key
+   *  builds a vault without them (a fresh DEK: any of them would open nothing
+   *  in it). Never read for anything but serialization. */
+  unknownKeyslots?: Record<string, unknown>;
   entries: Record<string, EncryptedEntry>;
   /** Vault-level verification token: a fixed known constant encrypted
    *  under the derived key (the DEK on v3). Lets unlock() detect a wrong
@@ -526,7 +543,8 @@ export async function loadVault(path: string, opts?: LoadVaultOptions): Promise<
  *  file, so the vault is corrupt) and the check marker's shape; a malformed
  *  RECOVERY slot is reported instead (VaultLoadWarning "recovery-malformed"),
  *  because the passphrase still opens everything -- and it is KEPT, in the
- *  raw parsed JSON, so a later ordinary write cannot destroy it.
+ *  raw parsed JSON, so a later ordinary write cannot destroy it. A keyslots
+ *  role this build does not know is kept the same way (unknownKeyslots).
  *
  *  A well-formed top-level `kdf` on a v3 file is dropped rather than fatal: no
  *  writer puts one there and nothing reads it, so refusing the whole vault
@@ -563,20 +581,28 @@ function loadV3Fields(
     recovery = parseRecoverySlot(slots.recovery) ?? undefined;
     if (!recovery) {
       // KEEP the unvalidated slot, do not drop it. The warning below tells
-      // the user only `recovery new` replaces it -- and that is a promise
-      // this has to keep: an ordinary `set`/`remove` spreads this object
-      // through saveVault, so leaving the slot out of it would delete the
-      // user's last copy of a slot a future `recovery new` is meant to
+      // the user only `recovery new`, `recovery remove` or a rotate replaces
+      // it -- and that is a promise this has to keep: an ordinary
+      // `set`/`remove` spreads this object through saveVault, so leaving the
+      // slot out of it would delete the user's last copy of a slot a future `recovery new` is meant to
       // supersede (and any key that might still repair it). Parsed-but-
       // unvalidated JSON, held in its own field so no reader ever mistakes
       // it for a RecoverySlot.
       recoveryMalformed = true;
       recoveryRaw = slots.recovery;
       const message =
-        "Vault recovery slot is malformed; the recovery code cannot be used, but the slot is kept as-is until `yaw-mcp secrets recovery new` or `recovery remove` replaces it";
+        "Vault recovery slot is malformed; the recovery code cannot be used, but the slot is kept as-is until `yaw-mcp secrets recovery new` or `recovery remove` replaces it (`secrets rotate` drops it)";
       if (onWarning) onWarning({ kind: "recovery-malformed", path, message });
       else log("warn", message, { path });
     }
+  }
+  // Every other role, verbatim: unvalidated, never used to open anything,
+  // only written back (see unknownKeyslots and the file-format note).
+  let unknownKeyslots: Record<string, unknown> | undefined;
+  for (const [role, slot] of Object.entries(slots)) {
+    if (role === "passphrase" || role === "recovery") continue;
+    unknownKeyslots ??= {};
+    setJsonKey(unknownKeyslots, role, slot);
   }
   return {
     version: obj.version as number,
@@ -584,6 +610,7 @@ function loadV3Fields(
     salt: obj.salt as string,
     keyslots: { passphrase, ...(recovery ? { recovery } : {}) },
     ...(recoveryMalformed ? { recoveryMalformed: true, recoveryMalformedRaw: recoveryRaw } : {}),
+    ...(unknownKeyslots ? { unknownKeyslots } : {}),
     ...(isEncryptedEntry(obj.check) ? { check: obj.check } : {}),
     entries: obj.entries as Record<string, EncryptedEntry>,
   };
@@ -675,7 +702,7 @@ export async function saveVault(path: string, vault: VaultFile): Promise<void> {
   // loadV3Fields). Both notes come off, so a well-formed vault never grows
   // the fields and `saveVault never writes the in-memory note` holds either
   // way.
-  const { recoveryMalformed: _inMemoryOnly, recoveryMalformedRaw: rawRecovery, ...rest } = vault;
+  const { recoveryMalformed: _inMemoryOnly, recoveryMalformedRaw: rawRecovery, unknownKeyslots, ...rest } = vault;
   // A raw slot with no keyslots to carry it means the ONLY surviving copy of
   // that slot is the one this call would drop: loadV3Fields sets the raw only
   // where keyslots.recovery failed validation, and loadVault refuses a v3
@@ -688,15 +715,29 @@ export async function saveVault(path: string, vault: VaultFile): Promise<void> {
       "vault carries recoveryMalformedRaw but no keyslots; refusing to save (it would drop the recovery slot)",
     );
   }
+  // The same refusal for the unknown roles, for the same reason.
+  if (unknownKeyslots !== undefined && rest.keyslots === undefined) {
+    throw new Error("vault carries unknownKeyslots but no keyslots; refusing to save (it would drop those slots)");
+  }
   // The raw rides out as keyslots.recovery ONLY where no valid slot already
   // sits. loadV3Fields sets the two exclusively, so a valid slot alongside
   // the raw means something repaired or replaced the slot in memory without
   // clearing the note -- the valid one is newer, and letting the stale raw
   // win here would silently undo that repair.
-  const onDisk =
+  const withRecovery =
     rawRecovery !== undefined && rest.keyslots && !rest.keyslots.recovery
       ? { ...rest, keyslots: { ...rest.keyslots, recovery: rawRecovery as RecoverySlot } }
       : rest;
+  // The unknown roles go back after the known ones, and never over one: a
+  // role this build writes is always its own.
+  let onDisk: object = withRecovery;
+  if (unknownKeyslots !== undefined && withRecovery.keyslots) {
+    const keyslots: Record<string, unknown> = { ...withRecovery.keyslots };
+    for (const [role, slot] of Object.entries(unknownKeyslots)) {
+      if (!Object.hasOwn(keyslots, role)) setJsonKey(keyslots, role, slot);
+    }
+    onDisk = { ...withRecovery, keyslots };
+  }
   await atomicWriteFile(path, `${JSON.stringify(onDisk, null, 2)}\n`, "utf8", 0o600, 0o700);
   if (process.platform !== "win32") {
     // Both chmods are best-effort belt-and-suspenders over the birth modes
@@ -836,7 +877,13 @@ async function sharedDeriveKey(
  *  (no check marker, no entries), mapped to the fresh salt and parameters
  *  they were derived under. setSecret reads this to write those, not the
  *  on-disk salt and kdf, into the vault it returns. Keyed on the key Buffer
- *  the caller holds, so it follows the key rather than one vault object. */
+ *  the caller holds, so it follows the key rather than one vault object.
+ *
+ *  EMBEDDER/TEST API, not a CLI write path: `secrets set` never hands
+ *  setSecret such a vault -- it replaces it with createVaultV3 first -- so no
+ *  shipped command reads this map. It stays because unlock() and setSecret are
+ *  exported building blocks, and an embedder composing them on an empty v1/v2
+ *  vault must get the fresh salt and kdf rather than the planted ones. */
 const establishedKeys = new WeakMap<Buffer, { salt: string; kdf: KdfParams }>();
 
 /** unlock() for a vault with nothing to verify a passphrase against.
@@ -1725,7 +1772,9 @@ export function setSecret(vault: VaultFile, key: Buffer, name: string, value: st
   // this write records. Otherwise a planted empty vault with a trivial cost
   // factor would fix that factor for every entry ever stored in it. A key
   // that did not come from establishKey (an embedder deriving its own)
-  // keeps the vault's salt and kdf as before.
+  // keeps the vault's salt and kdf as before. Embedders and tests only: the
+  // CLI builds a v3 vault in place of such a file before it calls this (see
+  // establishedKeys), so from `secrets set` `established` is always undefined.
   const established = vaultVerifiesPassphrases(vault) ? undefined : establishedKeys.get(key);
   const keyed: Pick<VaultFile, "salt" | "kdf"> = established
     ? { salt: established.salt, kdf: { ...established.kdf } }
@@ -1768,11 +1817,12 @@ export function getSecret(vault: VaultFile, key: Buffer, name: string): string |
  *  LEGACY: this build creates vaults with createVaultV3. newVault stays as
  *  the builder of the v2 layout every pre-v3 vault in the wild has -- the
  *  tests that pin v1/v2 behaviour, and the migration paths, start from it --
- *  and `secrets set` (secrets-cmd.ts) uses it as the in-memory placeholder
- *  when no vault exists yet (`loaded.vault ?? newVault()`): having no slots,
- *  it makes vaultVerifiesPassphrases false until createVaultV3 replaces it,
- *  so changing its version changes first-`set` behaviour. It is pinned to v2 explicitly rather than SECRETS_SCHEMA_VERSION, since a
- *  "v3" without key slots is a file loadVault refuses.
+ *  and `secrets set` (secrets-cmd.ts) uses it as a typed stand-in when no
+ *  vault exists yet (`loaded.vault ?? newVault()`), which createVaultV3
+ *  replaces before it is read; whether that run creates a vault is decided
+ *  from the load result, not from this. It is pinned to v2 explicitly rather
+ *  than SECRETS_SCHEMA_VERSION, since a "v3" without key slots is a file
+ *  loadVault refuses.
  *
  *  @deprecated for new vaults; use createVaultV3. */
 export function newVault(): VaultFile {

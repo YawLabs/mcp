@@ -44,6 +44,7 @@ import {
   recoveryCodeGroups,
 } from "./recovery-code.js";
 import { type AuditEvent, type AuditEventKind, appendAuditEvent, readAuditLog } from "./secrets-audit.js";
+import { hasUntypeableChar } from "./secrets-crypto.js";
 import {
   checkVaultPassphrase,
   collectSecretRefNames,
@@ -75,7 +76,15 @@ import {
   vaultPath,
   vaultVerifiesPassphrases,
 } from "./secrets-vault.js";
-import { CANCELLED, type Cancelled, NO_ECHO, type NoEcho, readLineFromTTY } from "./tty-reader.js";
+import {
+  CANCELLED,
+  type Cancelled,
+  MULTI_LINE,
+  type MultiLine,
+  NO_ECHO,
+  type NoEcho,
+  readLineFromTTY,
+} from "./tty-reader.js";
 import { isRemoteEntry } from "./types.js";
 import {
   forgetVaultUnlock,
@@ -94,8 +103,10 @@ export const SECRETS_USAGE = `Usage: yaw-mcp secrets <action> [args]
 Actions:
   set <name>              Store a secret. At a terminal, prompts for the
                           value (one line, no echo; a bare Enter asks
-                          again). A piped stdin is read whole instead,
-                          minus one trailing newline. Or pass --value <v>.
+                          again; a multi-line paste is refused). A piped
+                          stdin is read whole, minus one trailing newline
+                          -- the way in for a multi-line value. Or pass
+                          --value <v>.
                           Setting a name that already exists REPLACES it
                           (confirmed first on a TTY; scripted runs proceed
                           and say "Replaced" instead of "Stored").
@@ -110,6 +121,8 @@ Actions:
                           or without --json). Redirect to a file or pipe
                           to a consumer; avoid running it interactively so
                           the value does not land in terminal scrollback.
+                          With stdout redirected, the passphrase prompt is
+                          shown on stderr while that is still a terminal.
   list                    Show vault entry names (values stay encrypted).
   remove <name>           Delete an entry. Unrecoverable, so it asks you
                           to confirm on a TTY (bare Enter = no) and refuses
@@ -277,7 +290,9 @@ Passphrase:
   scrypt and is cached in memory for the lifetime of this yaw-mcp
   process; the on-disk vault only ever holds ciphertext. For rotate, the
   NEW passphrase comes from YAW_MCP_VAULT_PASSPHRASE_NEW (or a TTY
-  confirm-twice prompt).
+  confirm-twice prompt). A new passphrase may not contain a control
+  character (a Tab, a newline): the prompt cannot take one, so a vault
+  keyed under it could never be unlocked by typing it.
 
 Remembered unlock:
   A passphrase that unlocks the vault -- typed at the in-session prompt your
@@ -398,8 +413,10 @@ export interface SecretsCommandOptions {
    *  hint; the referenced-by and restart notes still print. */
   referenceFollows?: boolean;
   /** For `set`: the remedy appended when the value prompt cannot be shown
-   *  (stdin a TTY, stdout not). The default offers --value, which an embedder
-   *  that keeps the value out of argv (`set --secret`) does not accept. */
+   *  (stdin a TTY, the prompt's end not), or was handed a multi-line paste.
+   *  The default offers --value or a --stdin command line, which an embedder
+   *  that keeps the value out of argv (`set --secret`) does not accept as
+   *  spelled. */
   valueRemedy?: string;
   /** The passphrase (for `reset`: the NEW vault's). It takes the env var's
    *  place in the precedence -- ahead of it, and for `reset` checked against
@@ -755,9 +772,11 @@ function failResult(
 }
 
 /** One `err` line for a non-fatal condition loadVault met on a vault it still
- *  returned (today: a malformed check marker, which it ignores). Every
- *  loadVault call in this file passes this as `onWarning`, which also stops
- *  loadVault logging on its own: its log() lines go to process.stderr, past
+ *  returned (VaultLoadWarning: a malformed check marker on a v1/v2 vault,
+ *  which it ignores, or a malformed v3 recovery slot, which it keeps but
+ *  cannot use). Every loadVault call in this file passes this as
+ *  `onWarning`, which also stops loadVault logging on its own: its log()
+ *  lines go to process.stderr, past
  *  the `io` sink, and on the CLI surface they are prose -- a malformed marker
  *  made list/get/set/remove/rotate SUCCEED under --json with a non-JSON line
  *  on stderr, and a vault that is not JSON (or cannot be read) put one ahead
@@ -1038,14 +1057,14 @@ function termStreams(opts: Pick<SecretsCommandOptions, "io">): {
 }
 
 /** Where the prompt text goes: the prompts themselves, reset's preamble and
- *  the "cannot be empty" / "did not match" retry lines. stdout normally --
- *  the terminal the user is answering on. Under --json stdout is the result
- *  envelope and nothing else (SECRETS_USAGE), so the prompts go to stderr
- *  instead -- the stream, not the `io.err` callback, which stays one JSON
- *  object per line. */
+ *  the "cannot be empty" / "did not match" retry lines -- the end promptEnd
+ *  picks. stdout normally, the terminal the user is answering on; stderr
+ *  under --json, and stderr when stdout is redirected but stderr is still the
+ *  terminal. Always the stream, not the `io.err` callback, which stays one
+ *  JSON object per line under --json. */
 function promptStream(opts: SecretsCommandOptions): NodeJS.WritableStream {
   const { stdout, stderr } = termStreams(opts);
-  return opts.json ? stderr : stdout;
+  return promptEnd(opts) === "stderr" ? stderr : stdout;
 }
 
 /** Which ends are a TTY. Reads the INJECTED streams (never process.stdin
@@ -1069,9 +1088,20 @@ function ttyEnds(opts: SecretsCommandOptions): { stdin: boolean; stdout: boolean
  *  plays no part in whether a prompt can run: `secrets get GH --json >
  *  out.json` at a terminal must still prompt (on stderr) for the passphrase.
  *  A `--json 2>log` run must not -- the question would land in the log and
- *  leave the user typing at nothing. */
+ *  leave the user typing at nothing.
+ *
+ *  Without --json it is stdout, unless stdout is redirected and stderr is
+ *  still a terminal: then stderr, the same rule generalised. `secrets get GH
+ *  > file` is the form SECRETS_USAGE recommends for `get`, and refusing its
+ *  passphrase prompt because stdout is not a TTY made that advice work only
+ *  with YAW_MCP_VAULT_PASSPHRASE set. The value still goes to stdout; only
+ *  the questions move. An embedder that injected streams but no stderr has
+ *  no second end to fall back to, so it keeps stdout (and the refusal). */
 function promptEnd(opts: SecretsCommandOptions): "stdout" | "stderr" {
-  return opts.json ? "stderr" : "stdout";
+  if (opts.json) return "stderr";
+  if (opts.io !== undefined && opts.io.stderr === undefined) return "stdout";
+  const ends = ttyEnds(opts);
+  return !ends.stdout && ends.stderr ? "stderr" : "stdout";
 }
 
 /** Can we prompt? Both ends must be a TTY: stdin to read the answer, and the
@@ -1087,10 +1117,13 @@ function isInteractiveTTY(opts: SecretsCommandOptions): boolean {
 
 /** Name the end(s) that are not a TTY, for the non-interactive refusal.
  *  Naming stdin unconditionally was wrong for the common
- *  `yaw-mcp secrets remove NAME | cat` shape: run from an interactive
- *  shell that has a perfectly good TTY stdin and only a piped STDOUT, so the
+ *  `yaw-mcp secrets remove NAME 2>&1 | cat` shape: run from an interactive
+ *  shell that has a perfectly good TTY stdin and only piped OUTPUT, so the
  *  message sent the user to inspect the wrong half of their pipeline. Under
- *  --json the output end judged is stderr (promptEnd), never stdout. */
+ *  --json the output end judged is stderr (promptEnd), never stdout; without
+ *  it, "stdout" stands for both output ends: promptEnd moves to stderr only
+ *  when that one is a terminal, so when the output end is at fault, neither
+ *  is a terminal. */
 function nonTTYEnds(opts: SecretsCommandOptions): string {
   const ends = ttyEnds(opts);
   const end = promptEnd(opts);
@@ -1657,17 +1690,21 @@ function noRecoveryCodeNudge(
 }
 
 /** One `err` line when a re-key dropped the vault's recovery code (rotate
- *  --no-recovery on a vault that had one): the old code opens nothing
- *  current from here on, and nothing replaced it. */
-function recoveryDroppedNotice(io: SecretsIo, path: string, json: boolean | undefined): void {
+ *  --no-recovery on a vault that had one, or any rotate of a vault whose
+ *  recovery slot was malformed): the old code opens nothing current from
+ *  here on, and nothing replaced it. `malformed` words it for the second
+ *  case, where loadVault had kept the slot as-is (see VaultLoadWarning's
+ *  "recovery-malformed") and the re-key is what removed it from the file. */
+function recoveryDroppedNotice(io: SecretsIo, path: string, json: boolean | undefined, malformed = false): void {
   const hint = "`yaw-mcp secrets recovery new` adds a new one (at a terminal).";
   if (json) {
-    io.err(`${JSON.stringify({ warning: "recovery-dropped", path, hint })}\n`);
+    io.err(
+      `${JSON.stringify({ warning: "recovery-dropped", path, ...(malformed ? { malformed: true } : {}), hint })}\n`,
+    );
     return;
   }
-  io.err(
-    `yaw-mcp secrets: warning -- the vault at ${path} no longer has a recovery code: the old code does not open it. ${hint}\n`,
-  );
+  const what = malformed ? "its malformed recovery slot was dropped by the re-key" : "the old code does not open it";
+  io.err(`yaw-mcp secrets: warning -- the vault at ${path} no longer has a recovery code: ${what}. ${hint}\n`);
 }
 
 /** Enter / leave the terminal's alternate screen: the code is shown inside
@@ -2031,6 +2068,16 @@ const MAX_PASSPHRASE_PROMPTS = 3;
  *  hooks (opts.passphrase / opts.newPassphrase). See warnIfShortPassphrase. */
 const MIN_PASSPHRASE_WARN_LEN = 12;
 
+/** The refusal for a NEW passphrase holding a character the terminal prompt
+ *  cannot deliver (hasUntypeableChar): only a scripted one can -- the env var
+ *  or an embedder's hook, since the prompt drops them -- and a vault keyed
+ *  under it would open from the env and the in-session page but never at the
+ *  prompt. null when the passphrase is fine. */
+function untypeablePassphraseRefusal(passphrase: string): string | null {
+  if (!hasUntypeableChar(passphrase)) return null;
+  return "the new passphrase contains a control character (a Tab, a newline, ...), which the terminal prompt cannot take -- a vault keyed under it could never be unlocked by typing it. Choose a passphrase without control characters; nothing was changed.";
+}
+
 /** The refusal for NO_ECHO, worded like promptUnavailableMessage: what was
  *  required, why the prompt would not run, and the non-interactive way in. */
 function noEchoRefusal(required: string, remedy: string): string {
@@ -2038,10 +2085,9 @@ function noEchoRefusal(required: string, remedy: string): string {
 }
 
 /** Returned by readStdinValue when stdin is a TTY (so there is nothing piped
- *  to read) but the end the prompt is shown on is not -- stdout, or stderr
- *  under --json (so the prompt cannot be shown). Distinct from
- *  CANCELLED: the user did not decline anything, the command simply has no
- *  way to ask. */
+ *  to read) but the end the prompt is shown on (promptEnd) is not, so the
+ *  prompt cannot be shown. Distinct from CANCELLED: the user did not decline
+ *  anything, the command simply has no way to ask. */
 const PROMPT_IMPOSSIBLE: unique symbol = Symbol("yaw-mcp:value-prompt-impossible");
 type PromptImpossible = typeof PROMPT_IMPOSSIBLE;
 
@@ -2050,19 +2096,25 @@ type PromptImpossible = typeof PROMPT_IMPOSSIBLE;
  *
  *  The interactive branch needs BOTH ends of the terminal, the same rule
  *  isInteractiveTTY applies to every other prompt in this file. Gating on
- *  stdin.isTTY alone meant `yaw-mcp secrets set GH > out.json` -- TTY stdin,
- *  redirected stdout -- wrote "Secret value: " INTO the redirect target,
- *  switched the terminal to raw no-echo mode, and then sat there waiting on
- *  a prompt the user could not see. Refusing is the honest answer; --value
- *  and a piped stdin are the scripted paths.
+ *  stdin.isTTY alone meant `yaw-mcp secrets set GH > out.json 2>&1` -- TTY
+ *  stdin, every output end redirected -- wrote "Secret value: " INTO the
+ *  redirect target, switched the terminal to raw no-echo mode, and then sat
+ *  there waiting on a prompt the user could not see. Refusing is the honest
+ *  answer; --value and a piped stdin are the scripted paths. (With only
+ *  stdout redirected the prompt is shown on stderr -- see promptEnd.)
  *
  *  An empty entry (bare Enter, or ^D) re-prompts, up to
  *  MAX_PASSPHRASE_PROMPTS times like the passphrase prompts, and then comes
  *  back "" for runSecrets's "cannot be empty" refusal. Refusing on the first
  *  one cost the user the passphrase entry and scrypt derivation that run
  *  before this prompt -- the cost parseSecretsArgs refuses `--value ""` early
- *  to avoid. */
-async function readStdinValue(opts: SecretsCommandOptions): Promise<string | Cancelled | PromptImpossible | NoEcho> {
+ *  to avoid.
+ *
+ *  A multi-line paste at the prompt comes back MULTI_LINE (see tty-reader.ts)
+ *  for runSecrets to refuse, rather than as its first line. */
+async function readStdinValue(
+  opts: SecretsCommandOptions,
+): Promise<string | Cancelled | PromptImpossible | NoEcho | MultiLine> {
   const { stdin } = termStreams(opts);
   const ends = ttyEnds(opts);
   if (ends.stdin && !opts.fromStdin) {
@@ -2072,10 +2124,11 @@ async function readStdinValue(opts: SecretsCommandOptions): Promise<string | Can
       // Pass the label as the reader's PROMPT rather than writing it first:
       // the reader writes its own prompt, so pre-writing one printed
       // "Secret value: Vault passphrase: " and asked the user for the wrong
-      // thing at the value prompt. keepTab: a Tab in a pasted token is part
-      // of it (see readLineFromTTY).
+      // thing at the value prompt. secretValue: a Tab in a pasted token is
+      // part of it, and a multi-line paste is refused rather than cut to its
+      // first line (see readLineFromTTY).
       const entered = await readLineFromTTY(stdin, out, "Secret value: ", false, true);
-      if (entered === CANCELLED || entered === NO_ECHO || entered.length > 0) return entered;
+      if (entered === CANCELLED || entered === NO_ECHO || entered === MULTI_LINE || entered.length > 0) return entered;
       out.write("Secret value cannot be empty.\n");
     }
     return "";
@@ -2310,6 +2363,9 @@ export async function runSecrets(
   // filesystem a fact the load already settled, and the two could disagree
   // under a concurrent create (file appears between load and probe -> the
   // in-memory vault is empty but the run says it is not creating one).
+  // newVault() is only a typed stand-in for "no vault yet": only `set` gets
+  // here without one (get/remove short-circuited above), and creatingVault
+  // below replaces it with createVaultV3 before anything reads it.
   let vault = loaded.vault ?? newVault();
   const isFresh = loaded.vault === null;
 
@@ -2325,7 +2381,9 @@ export async function runSecrets(
   // written back as it is: `set` builds a NEW v3 vault around the passphrase
   // (createVaultV3), with a recovery code when one can be shown. A v3 vault
   // always verifies (its passphrase slot is the check), so it never lands here.
-  const creatingVault = opts.action === "set" && !vaultVerifiesPassphrases(vault);
+  // Decided from the LOAD result, not from the stand-in: what newVault()
+  // happens to build must not decide whether a first `set` creates a vault.
+  const creatingVault = opts.action === "set" && (loaded.vault === null || !vaultVerifiesPassphrases(loaded.vault));
   // A legacy (check-less) vault that `remove` emptied is indistinguishable
   // from a brand-new one to unlock(): nothing in it verifies a passphrase, so
   // the next `set` re-establishes one. That is the same confirm-twice prompt
@@ -2359,6 +2417,8 @@ export async function runSecrets(
       }),
     );
   }
+  const untypeable = creatingVault ? untypeablePassphraseRefusal(passphrase) : null;
+  if (untypeable !== null) return failResult(io, opts.json, opts.action, untypeable);
 
   // Creating a vault derives its key only once the vault exists (below, after
   // the value prompt): there is nothing to unlock yet.
@@ -2385,6 +2445,16 @@ export async function runSecrets(
             opts.json,
             "set",
             noEchoRefusal("Secret value required.", "Pipe the value in with --stdin instead."),
+          );
+        }
+        if (entered === MULTI_LINE) {
+          // Nothing is stored: the first line alone would be a truncated
+          // secret behind a "Stored secret" line.
+          return failResult(
+            io,
+            opts.json,
+            "set",
+            `the value spans several lines, and the prompt takes one -- nothing was stored. ${opts.valueRemedy ?? "Pipe it in with --stdin instead (yaw-mcp secrets set NAME --stdin < file)."}`,
           );
         }
         if (entered === PROMPT_IMPOSSIBLE) {
@@ -2735,8 +2805,14 @@ async function runSecretsRotate(opts: SecretsCommandOptions, io: SecretsIo): Pro
   // D2: every rotate re-keys, so a recovery code the vault has is replaced by
   // a NEW one (the old one must stop working) -- and the new one has to be
   // shown. Decided before any prompt, so a refusal costs no typing.
-  const hadCode = recoveryStatus(vault).state === "set";
+  const recoveryState = recoveryStatus(vault).state;
+  const hadCode = recoveryState === "set";
   const wantCode = hadCode && opts.noRecovery !== true;
+  // A malformed slot (loadVault kept it, unusable) gets no replacement code
+  // -- there was no working one to replace -- but the re-key below still
+  // removes it from the file, so the loss is reported like a dropped code:
+  // the notice and the "recovery-removed" audit event.
+  const dropsSlot = (hadCode && !wantCode) || recoveryState === "malformed";
   if (wantCode) {
     const blocker = recoveryDisplayBlocker(opts);
     if (blocker !== null) {
@@ -2805,6 +2881,8 @@ async function runSecretsRotate(opts: SecretsCommandOptions, io: SecretsIo): Pro
         ),
       );
     }
+    const untypeable = untypeablePassphraseRefusal(newPassphrase);
+    if (untypeable !== null) return failResult(io, opts.json, "rotate", untypeable);
 
     let rotated: VaultFile;
     let issuedCode: string | undefined;
@@ -2834,12 +2912,14 @@ async function runSecretsRotate(opts: SecretsCommandOptions, io: SecretsIo): Pro
 
     if (await vaultChangedSinceLoad(path, baseline)) {
       // Belt-and-braces, NOT load-bearing: unlock() keys its cache on the
-      // vault's salt (cachedSalt in secrets-vault.ts), so a key derived against
-      // the snapshot we just refused to overwrite can never be handed to
-      // whatever replaced it -- which is why `set` and `remove` take these same
-      // two exits without a lock() and still cannot leak a stale key. rotate
-      // drops it anyway: holding a derived key for a vault this command was
-      // just told it does not have is state with no use left.
+      // vault's identity (cachedSalt in secrets-vault.ts: the salt on v1/v2,
+      // vault_id + passphrase-slot salt + slot digest on v3 -- v3CacheId), so
+      // a key derived against the snapshot we just refused to overwrite can
+      // never be handed to whatever replaced it -- which is why `set` and
+      // `remove` take these same two exits without a lock() and still cannot
+      // leak a stale key. rotate drops it anyway: holding a derived key for a
+      // vault this command was just told it does not have is state with no
+      // use left.
       lock();
       return vaultChangedResult(io, opts.json, "rotate");
     }
@@ -2863,7 +2943,7 @@ async function runSecretsRotate(opts: SecretsCommandOptions, io: SecretsIo): Pro
     await auditVaultEvents(home, [
       "vault-rekeyed",
       ...(issuedCode !== undefined ? (["recovery-issued"] as const) : []),
-      ...(hadCode && issuedCode === undefined ? (["recovery-removed"] as const) : []),
+      ...(dropsSlot ? (["recovery-removed"] as const) : []),
     ]);
 
     if (opts.json) {
@@ -2881,7 +2961,7 @@ async function runSecretsRotate(opts: SecretsCommandOptions, io: SecretsIo): Pro
     signedOutNotice(io, opts.json, forgot, path);
     const envKeyed = opts.passphrase === undefined && (process.env.YAW_MCP_VAULT_PASSPHRASE ?? "").length > 0;
     rotateVaultNudge(io, path, opts.json, envKeyed);
-    if (hadCode && issuedCode === undefined) recoveryDroppedNotice(io, path, opts.json);
+    if (dropsSlot) recoveryDroppedNotice(io, path, opts.json, recoveryState === "malformed");
     vaultUpgradedNotice(io, vault.version, path, opts.json);
     return { exitCode: 0 };
   } finally {
@@ -3280,6 +3360,10 @@ async function runSecretsReset(opts: SecretsCommandOptions, io: SecretsIo): Prom
   // `??`, not `||`: a supplied hook wins over the env, as in
   // resolvePassphrase. (An EMPTY hook never gets here -- refused at the top.)
   const scripted = opts.passphrase ?? process.env.YAW_MCP_VAULT_PASSPHRASE ?? "";
+  // Refused before the confirmation, like the guard below: a scripted value
+  // is the only kind that can carry one (the prompt drops them).
+  const untypeable = untypeablePassphraseRefusal(scripted);
+  if (untypeable !== null) return fail(untypeable);
   if (guardable && vault !== null && scripted.length > 0) {
     // Named for where it came from: an embedder's opts.passphrase is not the
     // env var (which may not even be set), the rule the options doc states
@@ -3474,6 +3558,27 @@ async function runSecretsReset(opts: SecretsCommandOptions, io: SecretsIo): Prom
   return { exitCode: 0 };
 }
 
+/** Whether `a` and `b` name the same file: each is resolved and realpath'd
+ *  (symlinks, 8.3 short names), falling back to the resolved spelling when it
+ *  does not exist, and on win32 -- case-insensitive filesystems -- compared
+ *  without regard to case. Exported for tests (`platform` is injectable). */
+export async function isSameFilePath(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  const canonical = async (p: string): Promise<string> => {
+    const resolved = resolvePath(p);
+    try {
+      return await realpath(resolved);
+    } catch {
+      return resolved;
+    }
+  };
+  const [x, y] = await Promise.all([canonical(a), canonical(b)]);
+  return platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
 /**
  * Get back into a vault whose passphrase is forgotten, with its recovery code.
  *
@@ -3496,27 +3601,6 @@ async function runSecretsReset(opts: SecretsCommandOptions, io: SecretsIo): Prom
  *      when it can be shown, and confirmed before anything is saved.
  *   6. The changed-on-disk re-check, then the save.
  */
-/** Whether `a` and `b` name the same file: each is resolved and realpath'd
- *  (symlinks, 8.3 short names), falling back to the resolved spelling when it
- *  does not exist, and on win32 -- case-insensitive filesystems -- compared
- *  without regard to case. Exported for tests (`platform` is injectable). */
-export async function isSameFilePath(
-  a: string,
-  b: string,
-  platform: NodeJS.Platform = process.platform,
-): Promise<boolean> {
-  const canonical = async (p: string): Promise<string> => {
-    const resolved = resolvePath(p);
-    try {
-      return await realpath(resolved);
-    } catch {
-      return resolved;
-    }
-  };
-  const [x, y] = await Promise.all([canonical(a), canonical(b)]);
-  return platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
-}
-
 async function runSecretsRecover(opts: SecretsCommandOptions, io: SecretsIo): Promise<SecretsCommandResult> {
   const home = opts.home ?? homedir();
   const path = vaultPath(home);
@@ -3641,6 +3725,8 @@ async function runSecretsRecover(opts: SecretsCommandOptions, io: SecretsIo): Pr
         ),
       );
     }
+    const untypeable = untypeablePassphraseRefusal(newPassphrase);
+    if (untypeable !== null) return fail(untypeable);
 
     // Both blockers were refused at the top (no terminal, an agent session),
     // so a code is issued whenever one is wanted.
@@ -3835,6 +3921,8 @@ async function runSecretsRecovery(opts: SecretsCommandOptions, io: SecretsIo): P
       }),
     );
   }
+  const untypeable = establishing ? untypeablePassphraseRefusal(passphrase) : null;
+  if (untypeable !== null) return fail(untypeable);
 
   let key: Buffer;
   try {

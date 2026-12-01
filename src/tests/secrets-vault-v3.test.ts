@@ -919,6 +919,53 @@ describe("loadVault: v3 validation", () => {
     expect(onDisk.recoveryMalformedRaw).toBeUndefined();
   });
 
+  it("an unknown keyslots role survives set and remove verbatim, and a re-key drops it", async () => {
+    // A slot role this build cannot read (say a future device slot written
+    // without a schema bump). Rebuilding keyslots from the known roles alone
+    // deleted it on the first ordinary `set`, with no warning.
+    const { vault } = await v3With("p", { github: "ghp_1" });
+    const device = { salt: "AAAA", kdf: "device-v1", wrapped: { iv: "x", ciphertext: "y", authTag: "z" } };
+    const slots = vault.keyslots as unknown as Record<string, unknown>;
+    // A "__proto__" role too, which only raw JSON can carry as an own key: it
+    // must come back as a role, not vanish through the inherited setter.
+    const json = JSON.stringify({ ...vault, keyslots: { ...slots, device } });
+    writeRaw(JSON.parse(json.replace('"device":', '"__proto__":{"odd":true},"device":')));
+    const warnings: VaultLoadWarning[] = [];
+    const loaded = (await loadVault(path, { onWarning: (w) => warnings.push(w) })) as VaultFile;
+    expect(warnings).toEqual([]);
+    expect(Object.keys(loaded.keyslots ?? {})).toEqual(["passphrase"]);
+    const dek = await unlock(loaded, "p");
+    const afterSet = setSecret(loaded, dek, "new-secret", "value");
+    await saveVault(path, afterSet);
+    let onDisk = JSON.parse(readFileSync(path, "utf8")) as Record<string, any>;
+    expect(Object.keys(onDisk.keyslots)).toEqual(["passphrase", "__proto__", "device"]);
+    expect(onDisk.keyslots.device).toEqual(device);
+    expect(onDisk.keyslots.passphrase).toEqual(vault.keyslots?.passphrase);
+    expect(onDisk.unknownKeyslots).toBeUndefined();
+    // removeSecret round-trips them the same way.
+    const reloaded = (await loadVault(path)) as VaultFile;
+    await saveVault(path, removeSecret(reloaded, "new-secret"));
+    onDisk = JSON.parse(readFileSync(path, "utf8")) as Record<string, any>;
+    expect(onDisk.keyslots.device).toEqual(device);
+    // A re-key is a fresh DEK: a slot wrapping the old one would open nothing.
+    const rekeyed = await rekeyVault(reloaded, dek, "p", { recovery: false });
+    dek.fill(0);
+    expect(rekeyed.vault.unknownKeyslots).toBeUndefined();
+    await saveVault(path, rekeyed.vault);
+    expect(Object.keys(JSON.parse(readFileSync(path, "utf8")).keyslots)).toEqual(["passphrase"]);
+  });
+
+  it("saveVault never lets an unknown role overwrite a known one, and refuses one with no keyslots", async () => {
+    const { vault } = await v3With("p", { github: "ghp_1" });
+    await saveVault(path, { ...vault, unknownKeyslots: { passphrase: { bogus: true }, extra: 1 } });
+    const onDisk = JSON.parse(readFileSync(path, "utf8")) as Record<string, any>;
+    expect(onDisk.keyslots.passphrase).toEqual(vault.keyslots?.passphrase);
+    expect(onDisk.keyslots.extra).toBe(1);
+    await expect(saveVault(path, { ...vault, keyslots: undefined, unknownKeyslots: { extra: 1 } })).rejects.toThrow(
+      /unknownKeyslots but no keyslots/,
+    );
+  });
+
   it("drops a well-formed top-level kdf on v3 instead of refusing the vault", async () => {
     const good = await base();
     writeRaw({ ...good, kdf: DEFAULT_KDF });

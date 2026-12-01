@@ -9,7 +9,7 @@ import nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseSecretsArgs, runSecrets, SECRETS_USAGE } from "../secrets-cmd.js";
-import { lock, vaultPath } from "../secrets-vault.js";
+import { createVaultV3, lock, saveVault, setSecret, unlock, vaultPath } from "../secrets-vault.js";
 
 // A vault created at a (fake) terminal shows a recovery code and waits for two
 // of its groups to be typed back -- unless an AI agent drives the process. Pin
@@ -377,6 +377,38 @@ describe("--json at a terminal: prompts on stderr, stdout only the envelope", ()
     expect(errText()).toContain("so we can prompt (stdout is not a TTY)");
   });
 
+  it("get > file without --json prompts on stderr when that is still the terminal", async () => {
+    // The shape SECRETS_USAGE recommends for `get`: the value goes to the
+    // redirect, the passphrase question to the terminal on stderr.
+    await seedVault();
+    const stderr = sink(true);
+    const tty = redirectedStdoutIo(new FakeTTYStdin([`${PASS}\r`]), stderr);
+    const r = await runSecrets({ action: "get", name: "GH", home, io: tty }, io);
+    expect(r.exitCode).toBe(0);
+    expect(stderr.text()).toContain("Vault passphrase: ");
+    expect(tty.stdout.write).not.toHaveBeenCalled();
+    expect(io.out.mock.calls.map((c) => c[0] as string).join("")).toBe("ghp_abc\n");
+    expect(errText()).not.toContain("not a TTY");
+  });
+
+  it("set > file without --json asks for the value on stderr, not into the redirect", async () => {
+    await seedVault();
+    const stderr = sink(true);
+    const tty = redirectedStdoutIo(new FakeTTYStdin(["ghp_new\r"]), stderr);
+    const r = await runSecrets({ action: "set", name: "X", passphrase: PASS, home, io: tty }, io);
+    expect(r.exitCode).toBe(0);
+    expect(stderr.text()).toContain("Secret value: ");
+    expect(tty.stdout.write).not.toHaveBeenCalled();
+  });
+
+  it("without --json, stdout and stderr both redirected still refuses", async () => {
+    await seedVault();
+    const tty = redirectedStdoutIo(new FakeTTYStdin([`${PASS}\r`]), sink(false));
+    const r = await runSecrets({ action: "get", name: "GH", home, io: tty }, io);
+    expect(r.exitCode).toBe(1);
+    expect(errText()).toContain("so we can prompt (stdout is not a TTY)");
+  });
+
   it("without --json the prompts stay on stdout and stderr is ignored", async () => {
     await seedVault();
     const stderr = sink(false);
@@ -389,6 +421,85 @@ describe("--json at a terminal: prompts on stderr, stdout only the envelope", ()
 
   it("the usage text says where the prompts go under --json", () => {
     expect(SECRETS_USAGE).toMatch(/interactive prompts[\s\S]*go to stderr instead/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2a. A NEW passphrase the terminal prompt could never deliver is refused.
+// ---------------------------------------------------------------------------
+describe("a new passphrase holding a control character", () => {
+  const TABBED = "a-long-enough\tpassphrase";
+
+  it("set refuses to create a vault under one from the env, and writes nothing", async () => {
+    process.env.YAW_MCP_VAULT_PASSPHRASE = TABBED;
+    const r = await runSecrets({ action: "set", name: "GH", value: "v", home }, io);
+    expect(r.exitCode).toBe(1);
+    expect(errText()).toContain("contains a control character");
+    expect(existsSync(vaultPath(home))).toBe(false);
+  });
+
+  it("rotate refuses one as the new passphrase, leaving the vault byte-identical", async () => {
+    await seedVault();
+    const before = readFileSync(vaultPath(home), "utf8");
+    const r = await runSecrets(
+      { action: "rotate", passphrase: PASS, newPassphrase: "a-long-enough\npassphrase", home },
+      io,
+    );
+    expect(r.exitCode).toBe(1);
+    expect(errText()).toContain("contains a control character");
+    expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
+  });
+
+  it("reset refuses one before anything changes", async () => {
+    await seedVault();
+    const before = readFileSync(vaultPath(home), "utf8");
+    const r = await runSecrets({ action: "reset", force: true, passphrase: TABBED, env: {}, home }, io);
+    expect(r.exitCode).toBe(1);
+    expect(errText()).toContain("contains a control character");
+    expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
+  });
+
+  it("an EXISTING vault keyed under one still opens from the env", async () => {
+    // Created before the rule (from the env): opening is untouched, only
+    // choosing such a passphrase is refused.
+    const built = await createVaultV3(TABBED, { recovery: false });
+    const dek = await unlock(built.vault, TABBED);
+    await saveVault(vaultPath(home), setSecret(built.vault, dek, "GH", "ghp_tab"));
+    dek.fill(0);
+    lock();
+    process.env.YAW_MCP_VAULT_PASSPHRASE = TABBED;
+    const r = await runSecrets({ action: "get", name: "GH", home }, io);
+    expect(r.exitCode).toBe(0);
+    expect(io.out.mock.calls.map((c) => c[0] as string).join("")).toBe("ghp_tab\n");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2b. A multi-line paste at the value prompt is refused, not cut to one line.
+// ---------------------------------------------------------------------------
+describe("a multi-line paste at the Secret value: prompt", () => {
+  it("is refused with nothing stored, pointing at --stdin", async () => {
+    await seedVault();
+    const stdin = new FakeTTYStdin(["-----BEGIN KEY-----\rMIIB\r-----END KEY-----\r"]);
+    const r = await runSecrets({ action: "set", name: "PEM", passphrase: PASS, home, io: ttyIo(stdin) }, io);
+    expect(r.exitCode).toBe(1);
+    expect(errText()).toContain("the value spans several lines");
+    expect(errText()).toContain("--stdin");
+    expect(io.out).not.toHaveBeenCalledWith(expect.stringContaining("Stored secret"));
+    const list = await runSecrets({ action: "list", home }, io);
+    expect(list.exitCode).toBe(0);
+    expect(io.out.mock.calls.map((c) => c[0] as string).join("")).not.toContain("PEM");
+  });
+
+  it("a one-line paste with a trailing newline is still stored", async () => {
+    await seedVault();
+    const stdin = new FakeTTYStdin(["ghp_new\r\n"]);
+    const r = await runSecrets({ action: "set", name: "X", passphrase: PASS, home, io: ttyIo(stdin) }, io);
+    expect(r.exitCode).toBe(0);
+    io.out.mockReset();
+    const got = await runSecrets({ action: "get", name: "X", passphrase: PASS, home }, io);
+    expect(got.exitCode).toBe(0);
+    expect(io.out.mock.calls.map((c) => c[0] as string).join("")).toBe("ghp_new\n");
   });
 });
 
