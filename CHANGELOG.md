@@ -4,6 +4,18 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Fixed -- an oam brought up to the minimum version is used after the next restart, not a day later**
+
+yaw-mcp remembers each oam binary's `oam --version` answer across processes, keyed on the size and mtime of the file `oam` resolves to on PATH. When that file is a shim or wrapper, it keeps its size and mtime while `oam self-update` replaces the runtime behind it, so a machine told "oam is installed but below the minimum supported version ... restart yaw-mcp" kept the old answer and stayed on node even after the update and the restart. A remembered answer below the minimum is now always asked again, and every remembered answer expires after 24 hours.
+
+**Fixed -- a failed git build's quoted output no longer shows `?` for line endings and tabs**
+
+When a git server's last build failed, the build output quoted in its activation error and in `yaw-mcp doctor` turned each Windows line ending (CR) into a `?` at the end of the line and each tab into a `?`. Line endings are now normalized to LF and a tab to two spaces before other non-printable characters become `?`, and the 600-character cap is applied after that cleanup.
+
+**Fixed -- a cut set of upstream server instructions stays within the 2000-byte ceiling**
+
+Instructions longer than 2000 bytes are cut, and a `[cut: the server sent more than the instructions ceiling allows]` notice is appended. The notice used to be added after cutting to 2000 bytes, so the result went over the ceiling by the notice's length; the text is now cut short enough that text and notice together fit in 2000 bytes.
+
 **Fixed -- doctor no longer reports a version mismatch between two equal versions**
 
 When `state.json` carries its `version` as the wrong type -- the string `"2"` read by a build that expects `2` -- `yaw-mcp doctor` used to print "file is v2, this yaw-mcp reads v2". It now names the value and its type: `file is v"2" (a string), this yaw-mcp reads v2`. A number still prints bare, and a long value is cut at 40 characters.
