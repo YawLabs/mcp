@@ -770,6 +770,45 @@ describe("release.sh version-ordering guard", () => {
     const ok = runFrom(`printf '%s' '1.1.0-rc.1'`);
     expect(ok.out.trim()).toBe("CONTINUED");
   });
+
+  // The published-version probe and the ordering guard it gates, together:
+  // the probe is a one-line `if`, so the first bare `fi` ends the guard.
+  const ordering = extractBlock('ALREADY_PUBLISHED=""', "fi");
+
+  function runOrdering(latest: string, hasVersion: boolean): RunResult {
+    const body = [
+      STRICT_MODE,
+      STUB_HELPERS,
+      'VERSION="1.2.0"',
+      `LATEST_NPM="${latest}"`,
+      `npm_has_version() { ${hasVersion ? "true" : "false"}; }`,
+      ordering,
+      'echo "ALREADY_PUBLISHED=$ALREADY_PUBLISHED"',
+    ].join("\n");
+    return runBash(body, dir);
+  }
+
+  it("counts a latest equal to the version as published, so a resume survives one missed per-version read", () => {
+    // Step 4 published, step 5 died: npm's latest IS this version. A miss on
+    // the per-version read used to leave the guard comparing the version with
+    // itself and failing the recovery re-run as a fat-finger.
+    const r = runOrdering("1.2.0", false);
+    expect(r.out).not.toContain("FAIL");
+    expect(r.out).toContain("ALREADY_PUBLISHED=1.2.0");
+  });
+
+  it("still stops an unpublished version at or below latest, and passes one above it", () => {
+    for (const latest of ["1.2.1", "1.3.0"]) {
+      const r = runOrdering(latest, false);
+      expect(r.out, latest).toContain(`FAIL Version 1.2.0 is not greater than the published latest ${latest}`);
+      expect(r.out, latest).not.toContain("ALREADY_PUBLISHED=");
+    }
+    const above = runOrdering("1.1.9", false);
+    expect(above.out).toContain("INFO Version 1.2.0 > published latest 1.1.9");
+    expect(above.out).toContain("ALREADY_PUBLISHED=\n");
+    // A version npm holds below a newer latest is a resume, not a fat-finger.
+    expect(runOrdering("1.3.0", true).out).toContain("ALREADY_PUBLISHED=1.2.0");
+  });
 });
 
 describe("release.sh npm_latest_version", () => {
@@ -2449,6 +2488,28 @@ describe("release.sh changelog retitle", () => {
     const r = retitleFile(text);
     expect(r.out).toContain("RC=3");
     expect(r.after).toBe(text);
+  });
+
+  it("refuses an Unreleased heading with any suffix but ` -- <summary>` (exit 3), the only ones a version heading is read back from", () => {
+    // `## Unreleased (wip)` used to become `## 1.2.0 (wip)`, which
+    // changelog_version_heading does not read as 1.2.0's heading: a resume
+    // before the tag then read the fresh, empty Unreleased section and died.
+    for (const heading of ["## Unreleased (wip)", "## Unreleased: s", "## Unreleased ", "## Unreleasedx"]) {
+      const text = `# Changelog\n\n${heading}\n\nThe notes.\n`;
+      const r = retitleFile(text);
+      expect(r.out, heading).toContain("RC=3");
+      expect(r.after, heading).toBe(text);
+      expect(retitleFile(text, "check").out, heading).toContain("RC=3");
+    }
+    // The notes reader takes the same two spellings and no other.
+    const notesOf = (heading: string) => {
+      const dir = newTmp("release-notes-heading-");
+      writeFileSync(join(dir, "CHANGELOG.md"), `# Changelog\n\n${heading}\n\nThe notes.\n`);
+      return runBash([helpers, "echo \"BODY=[$(changelog_notes_body 1.2.0 | tr '\\n' '|')]\""].join("\n"), dir).out;
+    };
+    expect(notesOf("## Unreleased")).toContain("BODY=[|The notes.|]");
+    expect(notesOf("## unreleased -- s")).toContain("BODY=[|The notes.|]");
+    expect(notesOf("## Unreleased (wip)")).toContain("BODY=[]");
   });
 
   it("skips a ## line inside a code fence when finding the first section", () => {

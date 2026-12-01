@@ -1,12 +1,24 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { isMainModule } from "../../scripts/check-installed-deps.mjs";
-import { evaluateV3Run, gateMessage, TARGETS, WRONG_PASSPHRASE } from "../../scripts/verify-vault-v3-compat.mjs";
+import {
+  evaluateV3Run,
+  gateMessage,
+  prepareV3,
+  TARGETS,
+  WRONG_PASSPHRASE,
+} from "../../scripts/verify-vault-v3-compat.mjs";
+
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
 // The half of scripts/verify-vault-v3-compat.mjs that needs no network: what
 // each SHIPPED build must say to the checked-in v3 fixture, and the verdict
 // that turns one probe's run + before/after sha256 into an OK or a FAIL line.
-// The script itself (`npm run verify:vault-compat`) still packs and installs
+// The script itself (`npm run verify:vault-v3-compat`) still packs and installs
 // three real builds; nothing here spawns anything -- the verdict function takes
 // the run and the re-read as arguments precisely so it can be driven in
 // isolation (the unreadable-after-run branch is otherwise only reachable by
@@ -116,6 +128,50 @@ describe("verify-vault-v3-compat: the per-build verdict", () => {
       const verdict = evaluateV3Run({ ...base, expected: TARGETS[0].expected, run, read });
       expect(verdict.ok).toBe(false);
       expect(verdict.message).toContain("expected a non-zero exit with stderr containing");
+    }
+  });
+});
+
+describe("verify-vault-v3-compat: one name", () => {
+  it("is the npm script name, the file name and the output tag", () => {
+    // It had three (verify:vault-compat, verify-vault-v3-compat.mjs and the
+    // [verify:vault-v3-compat] tag), where the sibling gates keep one.
+    const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+    const pkg = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")) as { scripts: Record<string, string> };
+    expect(pkg.scripts["verify:vault-v3-compat"]).toBe("node scripts/verify-vault-v3-compat.mjs");
+    expect(Object.values(pkg.scripts).filter((s) => s.includes("verify-vault-v3-compat"))).toHaveLength(1);
+    const src = readFileSync(join(repo, "scripts", "verify-vault-v3-compat.mjs"), "utf8");
+    expect(src).toContain('const TAG = "[verify:vault-v3-compat]";');
+  });
+});
+
+describe("verify-vault-v3-compat: putting the fixture in place", () => {
+  it("copies the checked-in v3 fixture into a sandbox home and hashes it", () => {
+    const root = mkdtempSync(join(tmpdir(), "vault-v3-prepare-"));
+    try {
+      const v3 = prepareV3(root, "0.73.1");
+      if (!v3.ok) throw new Error(v3.message);
+      expect(v3.vault).toBe(join(v3.home, ".yaw-mcp", "secrets.json"));
+      const fixture = readFileSync(join(FIXTURES, "vault-v3.json"));
+      expect(readFileSync(v3.vault).equals(fixture)).toBe(true);
+      expect(v3.before).toBe(createHash("sha256").update(fixture).digest("hex"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a missing fixture as a FAIL body, not a throw that would end the run", () => {
+    // A throw left main() through its finally: the remaining TARGETS were
+    // skipped and no FAIL line printed at all.
+    const root = mkdtempSync(join(tmpdir(), "vault-v3-prepare-"));
+    try {
+      const v3 = prepareV3(root, "1.1.13", join(root, "no-fixtures-here"));
+      expect(v3.ok).toBe(false);
+      if (v3.ok) return;
+      expect(v3.message).toMatch(/^1\.1\.13 on v3: could not put the fixture vault-v3\.json in place \(.*ENOENT/);
+      expect(v3.message).not.toMatch(/\r?\n/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

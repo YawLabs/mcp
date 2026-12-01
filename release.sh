@@ -908,7 +908,7 @@ changelog_notes_body() {
   if changelog_version_heading "$1"; then
     awk -v h="## $1" "$CHANGELOG_AWK_PRELUDE"'inside && heading { exit } heading && ($0 == h || index($0, h " -- ") == 1) { inside = 1; next } inside { print }' CHANGELOG.md 2>/dev/null || true
   else
-    awk "$CHANGELOG_AWK_PRELUDE"'heading && /^## [Uu]nreleased/ { inside = 1; next } inside && heading { exit } inside { print }' CHANGELOG.md 2>/dev/null || true
+    awk "$CHANGELOG_AWK_PRELUDE"'heading && /^## [Uu]nreleased( -- .*)?$/ { inside = 1; next } inside && heading { exit } inside { print }' CHANGELOG.md 2>/dev/null || true
   fi
 }
 
@@ -935,8 +935,13 @@ changelog_bump_committed() {
 
 # `changelog_retitle check <version>` validates, `changelog_retitle write
 # <version>` retitles. Exit 3: the first `## ` heading outside a code fence
-# is not `## Unreleased` (or there is no CHANGELOG.md), so there is nothing to
-# retitle. Exit 4: the Unreleased section is empty -- blank lines only --
+# is not `## Unreleased` or `## Unreleased -- <summary>` (or there is no
+# CHANGELOG.md), so there is nothing to retitle. Any other suffix is refused
+# rather than carried over: `## Unreleased (wip)` became `## 1.2.0 (wip)`,
+# which changelog_version_heading does not read as 1.2.0's heading, so a
+# resume before the tag found only the fresh, empty Unreleased section and
+# died. changelog_notes_body and verify-oam-floor.mjs take the same two
+# spellings. Exit 4: the Unreleased section is empty -- blank lines only --
 # which is a release with no notes, refused rather than shipped under an
 # empty version heading. Exit 5: a code fence never closes, so every heading
 # after it would read as fenced (verify-oam-floor.mjs refuses the same file).
@@ -963,7 +968,7 @@ changelog_retitle() {
     });
     if (fence !== null) process.exit(5);
     const first = heads.length > 0 ? heads[0] : -1;
-    const head = first === -1 ? null : /^## [Uu]nreleased(.*)$/.exec(lines[first]);
+    const head = first === -1 ? null : /^## [Uu]nreleased((?: -- .*)?)$/.exec(lines[first]);
     if (!head) process.exit(3);
     const end = heads.length > 1 ? heads[1] : lines.length;
     if (lines.slice(first + 1, end).every((l) => l.trim() === "")) process.exit(4);
@@ -1187,7 +1192,12 @@ if [ -z "$LATEST_NPM" ]; then
   fi
 fi
 ALREADY_PUBLISHED=""
-if npm_has_version "$VERSION"; then ALREADY_PUBLISHED="$VERSION"; fi
+# npm's `latest` names only a version it holds, so a latest equal to VERSION
+# is proof by itself. It is also the resume after step 4 published and step 5
+# died, and the per-version read below can miss once (a 20 s curl timeout, a
+# 5xx): that miss left the ordering guard comparing VERSION with itself and
+# failing the recovery re-run as a fat-finger.
+if [ "$LATEST_NPM" = "$VERSION" ] || npm_has_version "$VERSION"; then ALREADY_PUBLISHED="$VERSION"; fi
 if [ -n "$LATEST_NPM" ] && [ "$ALREADY_PUBLISHED" != "$VERSION" ]; then
   # Semver precedence over x.y.z, with LATEST_NPM possibly a prerelease (and
   # build metadata, which semver ignores). The cores decide first, so a latest
@@ -1282,7 +1292,7 @@ if ! changelog_version_heading "$VERSION" && ! git rev-parse -q --verify "refs/t
   changelog_retitle check "$VERSION" || CHANGELOG_RC=$?
   case "$CHANGELOG_RC" in
     0) info "CHANGELOG.md: the Unreleased section will be headed ## ${VERSION} in the bump commit" ;;
-    3) fail "CHANGELOG.md's first section is not '## Unreleased' (or CHANGELOG.md is missing) -- step 3 retitles that heading to ${VERSION} in the bump commit, so it has to be there. Put this release's notes under a '## Unreleased' heading at the top and re-run ./release.sh ${VERSION}." ;;
+    3) fail "CHANGELOG.md's first section is not '## Unreleased' or '## Unreleased -- <summary>' (or CHANGELOG.md is missing) -- step 3 retitles that heading to ${VERSION} in the bump commit, so it has to be there. Put this release's notes under a '## Unreleased' heading at the top and re-run ./release.sh ${VERSION}." ;;
     4) fail "CHANGELOG.md's Unreleased section is empty -- step 3 would head an empty section ## ${VERSION}. Write this release's notes under '## Unreleased' (a line saying there are no user-facing changes will do) and re-run ./release.sh ${VERSION}." ;;
     5) fail "CHANGELOG.md has a code fence (\`\`\` or ~~~) that never closes, so every heading after it reads as code. Close the fence and re-run ./release.sh ${VERSION}." ;;
     *) fail "Could not read CHANGELOG.md to check its Unreleased section (exit ${CHANGELOG_RC})." ;;
@@ -1603,7 +1613,7 @@ else
   changelog_retitle write "$VERSION" || RETITLE_RC=$?
   case "$RETITLE_RC" in
     0) info "CHANGELOG.md: ## Unreleased retitled ## ${VERSION}, fresh ## Unreleased added above it" ;;
-    3) fail "CHANGELOG.md's first section is no longer '## Unreleased' -- nothing to retitle to ${VERSION}. Put the notes back under '## Unreleased' and re-run ./release.sh ${VERSION}: the version bump is not committed yet, and the re-run resumes from it." ;;
+    3) fail "CHANGELOG.md's first section is no longer '## Unreleased' or '## Unreleased -- <summary>' -- nothing to retitle to ${VERSION}. Put the notes back under '## Unreleased' and re-run ./release.sh ${VERSION}: the version bump is not committed yet, and the re-run resumes from it." ;;
     4) fail "CHANGELOG.md's Unreleased section is empty now -- refusing to head an empty section ## ${VERSION}. Write the notes and re-run ./release.sh ${VERSION}: the version bump is not committed yet, and the re-run resumes from it." ;;
     5) fail "CHANGELOG.md now has a code fence (\`\`\` or ~~~) that never closes, so every heading after it reads as code. Close the fence and re-run ./release.sh ${VERSION}: the version bump is not committed yet, and the re-run resumes from it." ;;
     *) fail "Could not retitle CHANGELOG.md's Unreleased heading (exit ${RETITLE_RC}). The version bump is not committed yet; fix the file and re-run ./release.sh ${VERSION}." ;;

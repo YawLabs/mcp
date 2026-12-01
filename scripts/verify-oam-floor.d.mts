@@ -1,7 +1,8 @@
 // Types for verify-oam-floor.mjs, so src/tests/verify-oam-floor.test.ts can
 // import it under `tsc --noEmit` (tsconfig has no allowJs, and the script
 // stays plain .mjs because it runs from a checkout with no build step). Keep
-// in step with the exports there; the test imports every one of these.
+// in step with the exports there; the test imports every constant and
+// function declared here.
 import type { spawn } from "node:child_process";
 
 export const REPO_ROOT: string;

@@ -27,11 +27,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
+import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { isMainModule as depsIsMainModule } from "../../scripts/check-installed-deps.mjs";
 import {
   BLOCK_HEAD,
   compareVersions,
+  ERAS,
   FLOOR_CHANGELOG,
   FLOOR_SRC,
   FLOOR_TEST,
@@ -251,6 +253,14 @@ describe("verify-oam-floor raiseFloorText", () => {
     expect(() => raiseFloorText({ ...shipped, next: "0.17.0", day: "d" })).toThrow(
       '"## 1.0.11 -- x", not ## Unreleased',
     );
+    // Only the two spellings release.sh's retitle accepts: `## Unreleased`
+    // alone or with ` -- <summary>`.
+    const suffixed = { ...f, changelog: "# Changelog\n\n## Unreleased (wip)\n\nText.\n" };
+    expect(() => raiseFloorText({ ...suffixed, next: "0.17.0", day: "d" })).toThrow(
+      '"## Unreleased (wip)", not ## Unreleased',
+    );
+    const bare = { ...f, changelog: "# Changelog\n\n## Unreleased\n\nText.\n" };
+    expect(raiseFloorText({ ...bare, next: "0.17.0", day: "d" }).changelog).toContain(`${BLOCK_HEAD}0.17.0**`);
     const doubled = {
       ...f,
       changelog: f.changelog.replace("A paragraph.", `A paragraph.\n\n${BLOCK_HEAD}0.17.0**\n\nEarlier.`),
@@ -381,6 +391,39 @@ describe("verify-oam-floor probeHosting", () => {
     expect(r.ms).toBeGreaterThan(0);
   });
 
+  it("runs the 2025 era on the version the SDK client sends, the one ERAS names", () => {
+    // The SDK client picks the initialize version (LATEST_PROTOCOL_VERSION),
+    // and package.json allows newer 1.x releases: one that moves it makes the
+    // probe below fail on every server, so the era list has to move with it.
+    expect(LATEST_PROTOCOL_VERSION).toBe(ERAS[0]);
+    expect(ERAS).toEqual(["2025-11-25", "2026-07-28"]);
+  });
+
+  it("rejects a server whose initialize settles on an older protocol version than the era under test", async () => {
+    // 2025-06-18 is a version the SDK client accepts, so without the probe's
+    // own check this server passed as a 2025-11-25 one.
+    const src = `
+let buf = "";
+const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+process.stdin.on("data", (c) => {
+  buf += c.toString();
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i); buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") reply(msg.id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "old", version: "1" } });
+    else if (msg.method === "tools/list") reply(msg.id, { tools: [{ name: "ping", inputSchema: { type: "object" } }] });
+    else if (msg.method === "tools/call") reply(msg.id, { content: [{ type: "text", text: "pong:" + msg.params.arguments.nonce }] });
+  }
+});
+process.stdin.resume();
+`;
+    await expect(probeHosting({ command: process.execPath, args: ["-e", src], timeoutMs: 10_000 })).rejects.toThrow(
+      'initialize negotiated protocol version "2025-06-18", not "2025-11-25"',
+    );
+  });
+
   it("rejects a 2025-only server on 2026-07-28, naming its -32601 answer to server/discover", async () => {
     // What the probe server was before it moved to serveStdio, and what the
     // floor must now refuse to vouch for: a server a modern client cannot open.
@@ -480,7 +523,7 @@ process.stdin.on("data", (c) => {
     const line = buf.slice(0, i); buf = buf.slice(i + 1);
     if (!line.trim()) continue;
     const msg = JSON.parse(line);
-    if (msg.method === "initialize") reply(msg.id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "other", version: "1" } });
+    if (msg.method === "initialize") reply(msg.id, { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "other", version: "1" } });
     else if (msg.method === "tools/list") reply(msg.id, { tools: [{ name: "other", inputSchema: { type: "object" } }] });
     else if (msg.id !== undefined) reply(msg.id, {});
   }
