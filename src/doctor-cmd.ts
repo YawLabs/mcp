@@ -96,6 +96,7 @@ import {
   decodeClientConfigBytes,
   type EntryTransform,
   effectiveConfigFormat,
+  findLegacyKey,
   isRootScalar,
   normalizeEntry,
   planRootDefaults,
@@ -142,7 +143,6 @@ import {
   CURRENT_OS,
   claudeCodeContainerPaths,
   ENTRY_NAME,
-  findLegacyEntry,
   INSTALL_TARGETS,
   type InstallClientId,
   type InstallOS,
@@ -5230,7 +5230,7 @@ function classifyProbeContent(
     for (let i = 0; i < variantPaths.length; i++) {
       const found = walkContainer(parsed as Record<string, unknown>, variantPaths[i]);
       if (!found) continue;
-      const wired = ENTRY_NAME in found || findLegacyEntry(found) !== null;
+      const wired = ENTRY_NAME in found || findLegacyKey(Object.keys(found)) !== null;
       // The first container that exists is the fallback (so an empty canonical
       // container still reads as "present, no entry" rather than "not
       // configured"); the first WIRED one wins outright.
@@ -5266,7 +5266,7 @@ function classifyProbeContent(
       }
       return { ...EMPTY_PROBE, unloadable };
     }
-    const legacyEntryName = findLegacyEntry(container);
+    const legacyEntryName = findLegacyKey(Object.keys(container));
     const base: ProbeClassification = {
       ...EMPTY_PROBE,
       hasMcpEntry: ENTRY_NAME in container,

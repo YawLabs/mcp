@@ -3,24 +3,28 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { resolveClaudeCodeSettingsPath } from "../claude-code-settings.js";
 import {
   buildLaunchEntry,
   claudeCodeContainerPaths,
   claudeCodeContainerPathVariants,
   claudeCodeProjectKey,
   claudeCodeProjectSites,
+  displayJoin,
   ENTRY_NAME,
+  envPathOverride,
   escapeCmdArg,
   INSTALL_TARGETS,
   type InstallOS,
   isCmdShimLauncher,
   isProjectLocalEntry,
   resolveAppDataDir,
-  resolveClaudeCodeSettingsPath,
   resolveInstallPath,
   resolveInstallSites,
   sameClaudeCodeProjectKey,
+  WINDOWS_SEP,
 } from "../install-targets.js";
+import { ZED_TARGET } from "../target-zed.js";
 
 describe("INSTALL_TARGETS metadata", () => {
   // The id LIST is pinned once for the whole suite, in
@@ -354,6 +358,102 @@ describe("resolveInstallPath — Claude Code with CLAUDE_CONFIG_DIR override", (
     // must not bleed into ~/.cursor/mcp.json resolution.
     expect(r.absolute).toBe(join("/home/alice", ".cursor", "mcp.json"));
   });
+
+  it("resolves a RELATIVE claudeConfigDir against the cwd, so `absolute` is absolute", () => {
+    // Every other relocating variable was already absolutized; this one was
+    // joined verbatim, so CLAUDE_CONFIG_DIR=.claude-work named a relative file
+    // that install, doctor and heal each stat-ed against their own cwd.
+    for (const scope of ["user", "local"] as const) {
+      const r = resolveInstallPath({
+        clientId: "claude-code",
+        scope,
+        os: "linux",
+        home: "/home/alice",
+        projectDir: "/home/alice/repo",
+        claudeConfigDir: ".claude-work",
+      });
+      expect(isAbsolute(r.absolute), scope).toBe(true);
+      expect(r.absolute, scope).toBe(join(resolve(".claude-work"), ".claude.json"));
+      expect(r.display, scope).toBe(r.absolute);
+    }
+  });
+
+  it("trims a padded claudeConfigDir, and treats an all-whitespace one as unset", () => {
+    const at = (claudeConfigDir: string) =>
+      resolveInstallPath({ clientId: "claude-code", scope: "user", os: "linux", home: "/home/alice", claudeConfigDir });
+    expect(at("  /tmp/wrapper-session \t").absolute).toBe(join("/tmp/wrapper-session", ".claude.json"));
+    expect(at("   ").absolute).toBe(join("/home/alice", ".claude.json"));
+    expect(at("   ").display).toBe("~/.claude.json");
+  });
+
+  it("applies the same rule when the value arrives through clientEnv alone", () => {
+    const r = resolveInstallPath({
+      clientId: "claude-code",
+      scope: "user",
+      os: "linux",
+      home: "/home/alice",
+      clientEnv: { claudeConfigDir: " .claude-work " },
+    });
+    expect(r.absolute).toBe(join(resolve(".claude-work"), ".claude.json"));
+  });
+});
+
+describe("envPathOverride", () => {
+  it("is undefined for unset, empty and all-whitespace values", () => {
+    expect(envPathOverride(undefined)).toBeUndefined();
+    expect(envPathOverride("")).toBeUndefined();
+    expect(envPathOverride(" \t ")).toBeUndefined();
+  });
+
+  it("trims, keeps an absolute value, and resolves a relative one against the cwd", () => {
+    expect(envPathOverride(" /abs/dir ")).toBe("/abs/dir");
+    expect(envPathOverride("rel/dir")).toBe(resolve("rel/dir"));
+    expect(envPathOverride(" rel ")).toBe(resolve("rel"));
+  });
+
+  it("is idempotent", () => {
+    const once = envPathOverride(" rel ");
+    expect(envPathOverride(once)).toBe(once);
+  });
+});
+
+describe("displayJoin", () => {
+  it("joins with the target OS's separator and spells a leading ~ as %USERPROFILE% on Windows", () => {
+    expect(WINDOWS_SEP).toBe(String.fromCharCode(92));
+    expect(WINDOWS_SEP.length).toBe(1);
+    expect(displayJoin("windows", ["~", ".a", "b.json"])).toBe(["%USERPROFILE%", ".a", "b.json"].join(WINDOWS_SEP));
+    expect(displayJoin("linux", ["~", ".a", "b.json"])).toBe("~/.a/b.json");
+    expect(displayJoin("macos", ["~", ".a", "b.json"])).toBe("~/.a/b.json");
+    // Only a LEADING ~ is the home; any other head is kept as written.
+    expect(displayJoin("windows", ["%APPDATA%", "Zed"])).toBe(`%APPDATA%${WINDOWS_SEP}Zed`);
+    expect(displayJoin("windows", ["<project folder>", "~"])).toBe(`<project folder>${WINDOWS_SEP}~`);
+  });
+});
+
+describe("PathBase.env reconciliation", () => {
+  // A row that reached for `base.env.appData` instead of `base.appData` used to
+  // get the AMBIENT %APPDATA% under a home override -- the read/write split
+  // resolveAppDataDir exists to close -- and `base.env.claudeConfigDir` was the
+  // raw value. Both spellings now carry the resolved directory.
+  it("hands a row env.appData and env.claudeConfigDir as the resolved values", () => {
+    const spy = vi.spyOn(ZED_TARGET, "resolvePath");
+    try {
+      resolveInstallPath({
+        clientId: "zed",
+        scope: "user",
+        os: "windows",
+        home: "C:\\synth-home",
+        claudeConfigDir: " .claude-work ",
+        clientEnv: { appData: "D:\\Ambient\\Roaming", claudeConfigDir: "/ignored" },
+      });
+      const base = spy.mock.calls[0][0];
+      expect(base.appData).toBe(join("C:\\synth-home", "AppData", "Roaming"));
+      expect(base.env.appData).toBe(base.appData);
+      expect(base.env.claudeConfigDir).toBe(resolve(".claude-work"));
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 describe("resolveClaudeCodeSettingsPath", () => {
@@ -374,6 +474,28 @@ describe("resolveClaudeCodeSettingsPath", () => {
       claudeConfigDir: "/tmp/wrapper-session",
     });
     expect(p).toBe(join("/tmp/wrapper-session", "settings.json"));
+  });
+
+  it("takes claudeConfigDir through the same trim-and-absolutize rule as .claude.json", () => {
+    // The grant and the entry must land in ONE directory: a relative or padded
+    // CLAUDE_CONFIG_DIR used to put settings.json at a relative path while the
+    // resolver put .claude.json at the same relative path, each stat-ed
+    // against whatever cwd the consumer had.
+    expect(resolveClaudeCodeSettingsPath("user", { home: "/h", claudeConfigDir: ".claude-work" })).toBe(
+      join(resolve(".claude-work"), "settings.json"),
+    );
+    expect(resolveClaudeCodeSettingsPath("user", { home: "/h", claudeConfigDir: " /cfg " })).toBe(
+      join("/cfg", "settings.json"),
+    );
+    expect(resolveClaudeCodeSettingsPath("user", { home: "/h", claudeConfigDir: "  " })).toBe(
+      join("/h", ".claude", "settings.json"),
+    );
+  });
+
+  it("returns null only for a project/local scope with no projectDir", () => {
+    expect(resolveClaudeCodeSettingsPath("project", { home: "/h" })).toBeNull();
+    expect(resolveClaudeCodeSettingsPath("local", { home: "/h", projectDir: "" })).toBeNull();
+    expect(resolveClaudeCodeSettingsPath("user", { home: "/h" })).not.toBeNull();
   });
 
   it("project scope is unaffected by claudeConfigDir", () => {
