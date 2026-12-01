@@ -204,12 +204,26 @@ async function runSecretEntry(launch: [string, string[]], era: "auto" | "legacy"
   }
 }
 
+/** Set by release.sh once its oam floor gate has passed: oam is then known to
+ *  be installed, so an oam row that would skip is a probe gone wrong, and the
+ *  release must not ship with yaw-mcp's default runtime silently untested. A
+ *  developer run without oam still skips the two oam cases. */
+const requireOam = process.env.YAW_MCP_TEST_REQUIRE_OAM === "1";
+
 const RUNTIMES: Array<{ name: string; available: boolean; launch: () => [string, string[]] }> = [
   { name: "node", available: true, launch: () => [process.execPath, [bundlePath]] },
   {
     name: `oam ${oam.version ?? "(absent)"}`,
-    available: oam.bin !== null,
-    launch: () => [oam.bin as string, ["run", bundlePath]],
+    available: oam.bin !== null || requireOam,
+    launch: () => {
+      if (oam.bin === null) {
+        throw new Error(
+          `YAW_MCP_TEST_REQUIRE_OAM=1, but probeOam found no usable oam (version ${oam.version ?? "none"}, ` +
+            `belowMin ${oam.belowMin}, failure ${oam.failure ?? "none"}: ${oam.failureDetail ?? ""})`,
+        );
+      }
+      return [oam.bin, ["run", bundlePath]];
+    },
   },
 ];
 
