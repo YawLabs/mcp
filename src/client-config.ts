@@ -895,11 +895,14 @@ export function terminateWithNewline(text: string): string {
   return text + eol;
 }
 
-/** The legacy entry key present among `keys`, or null.
+/** The legacy entry key present among `keys`, or null -- in LEGACY_ENTRY_NAMES
+ *  order, so the upgrade nudge names the stale key it found.
  *
- *  Same list and same precedence as `findLegacyEntry` in install-targets.ts,
- *  over KEYS instead of an object, so it also answers for a syntax whose
- *  entries are not object members. */
+ *  Over KEYS rather than an object, so it also answers for a syntax whose
+ *  entries are not object members, and so a caller holding a parsed object
+ *  (doctor) passes `Object.keys(container)`: own keys only, never a name that
+ *  an `in` test would find on the prototype chain. The one lookup; an
+ *  object-shaped twin in install-targets.ts was folded into it. */
 export function findLegacyKey(keys: readonly string[]): string | null {
   return LEGACY_ENTRY_NAMES.find((name) => keys.includes(name)) ?? null;
 }
@@ -1948,11 +1951,16 @@ export const CLIENT_ENV_VARS = [
 /** The overrides one environment carries. A variable that is unset -- or set
  *  to the empty string -- is ABSENT here, never present-and-empty. */
 export interface ClientEnv {
-  /** Windows `%APPDATA%`. Already honoured by `resolveAppDataDir`; read here
-   *  too so one call answers for every client. */
+  /** Windows `%APPDATA%`, reported so the env report names every variable.
+   *  It does NOT drive path resolution: `resolveAppDataDir` is the one reader
+   *  that decides the directory, the caller passes that to the resolver as
+   *  `appData`, and the resolver overwrites this field in the `PathBase` a row
+   *  sees with that same directory -- so a home override can never be
+   *  undercut by the ambient value through this spelling. */
   appData?: string;
   /** Claude Code: moves BOTH `.claude.json` and `settings.json` into that
-   *  directory. */
+   *  directory. Reported verbatim; every path built from it goes through
+   *  `envPathOverride` (trimmed, absolutized). */
   claudeConfigDir?: string;
   clineDataDir?: string;
   clineDir?: string;
