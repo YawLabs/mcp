@@ -31,7 +31,6 @@ import { BROKER_BUNDLE_HOOK_TIMEOUT_MS, useBrokerBundle } from "./broker-bundle.
  *  because "never exits" is precisely the regression. */
 const SETTLE_BUDGET_MS = 20_000;
 
-let workDir: string;
 let bundlePath: string;
 let releaseBundle: () => Promise<void> = async () => {};
 
@@ -104,14 +103,12 @@ describe("closing stdin shuts the broker down and reaps its upstreams", () => {
     // The run's global setup builds the bundle once, has node write the file,
     // and runs it before any test file starts. In the release run that
     // failed, the bundle's first execution happened inside SETTLE_BUDGET_MS
-    // below and outlasted it -- see broker-bundle.ts. This suite's own files
-    // go in its own temp dir, never the shared bundle's.
+    // below and outlasted it -- see broker-bundle.ts. The test's own files
+    // go in a temp dir of its own (`home` below), never the shared bundle's.
     ({ path: bundlePath, release: releaseBundle } = await useBrokerBundle("yaw-mcp-shutdown-"));
-    workDir = await mkdtemp(join(tmpdir(), "yaw-mcp-shutdown-home-"));
   }, BROKER_BUNDLE_HOOK_TIMEOUT_MS);
 
   afterAll(async () => {
-    if (workDir) await rm(workDir, { recursive: true, force: true });
     await releaseBundle();
   });
 

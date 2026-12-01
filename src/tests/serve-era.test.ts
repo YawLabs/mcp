@@ -145,6 +145,11 @@ function startBroker(command: string, args: string[], extraEnv: Record<string, s
   };
 }
 
+// The oam rows skip on a machine without oam, so a node-only run reports them
+// SKIPPED and nothing more. That cannot ship a release: release.sh step 1
+// runs `npm run verify:oam-floor` before these tests, resolving oam the same
+// way (OAM_BIN, else oam on PATH), and it FAILS when oam is absent -- the only
+// way past it is SKIP_OAM_FLOOR_VERIFY=1, which warns by name.
 const RUNTIMES: Array<{ name: string; available: boolean; launch: () => [string, string[]] }> = [
   { name: "node", available: true, launch: () => [process.execPath, [bundlePath]] },
   {

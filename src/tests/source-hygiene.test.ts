@@ -70,6 +70,12 @@ function trackedFiles(): string[] {
   return out.split("\0").filter((p) => p.length > 0);
 }
 
+/** Whether the byte scan reads the tracked file at `rel`: everything except a
+ *  BINARY_EXT extension, compared case-insensitively. */
+function scansBytesOf(rel: string): boolean {
+  return !BINARY_EXT.has(extname(rel).toLowerCase());
+}
+
 /** First offending byte in `buf`, or null. Returns the offset as well as the
  *  byte because "there is a NUL somewhere in a 4000-line file" is not an
  *  actionable failure message -- the offset is what makes it findable. */
@@ -100,7 +106,7 @@ describe("tracked source carries no raw control bytes", () => {
   it("finds none anywhere in the tracked tree", () => {
     const offenders: string[] = [];
     for (const rel of trackedFiles()) {
-      if (BINARY_EXT.has(extname(rel).toLowerCase())) continue;
+      if (!scansBytesOf(rel)) continue;
       let buf: Buffer;
       try {
         buf = readFileSync(join(REPO_ROOT, rel));
@@ -150,15 +156,17 @@ describe("tracked source carries no raw control bytes", () => {
 
   it("scans a text extension nobody thought to list", () => {
     // The denylist shape is load-bearing: an unlisted extension must be
-    // scanned, not skipped. `.md` and `.jsonc` are both tracked here and
-    // neither is in BINARY_EXT.
-    expect(BINARY_EXT.has(".md")).toBe(false);
-    expect(BINARY_EXT.has(".jsonc")).toBe(false);
-    expect(BINARY_EXT.has(".ts")).toBe(false);
+    // scanned, not skipped. Driven through scansBytesOf, the decision the
+    // scan loop above makes, rather than through BINARY_EXT's membership.
+    expect(scansBytesOf("README.md")).toBe(true);
+    expect(scansBytesOf("src/index.ts")).toBe(true);
+    expect(scansBytesOf("notes.unknown")).toBe(true);
+    expect(scansBytesOf("LICENSE")).toBe(true);
   });
 
   it("skips a binary extension case-insensitively", () => {
-    expect(BINARY_EXT.has(extname("logo.PNG").toLowerCase())).toBe(true);
+    expect(scansBytesOf("docs/logo.png")).toBe(false);
+    expect(scansBytesOf("docs/logo.PNG")).toBe(false);
   });
 });
 
@@ -515,11 +523,12 @@ describe("every client-config container read goes through claudeCodeContainerPat
     }
   });
 
-  it("keeps every folding reader importing the helper", () => {
-    // The compile would catch a removed import, but not a reader that quietly
-    // stops calling it while the import lingers -- the shape table above is
-    // what catches that. This pins the other half: the three readers that must
-    // fold all name the helper.
+  it("keeps every folding reader calling the helper", () => {
+    // The shape table does not pin this: install-cmd.ts's rows name the
+    // `variantPaths` the helper returns, not the helper. So this requires a
+    // CALL, matched in code with comments stripped -- install-cmd.ts and
+    // doctor-cmd.ts both name the helper in prose that would survive every
+    // call (and the import) being deleted.
     //
     // Either SPELLING counts. The rule and the sibling-key list live in one
     // place; `claudeCodeContainerPaths` takes a parsed root and
@@ -528,8 +537,8 @@ describe("every client-config container read goes through claudeCodeContainerPat
     // second -- so requiring the first name would push a migrated reader back
     // to parsing a client config itself.
     for (const file of ["src/install-cmd.ts", "src/doctor-cmd.ts", "src/import-cmd.ts"]) {
-      expect(readFileSync(join(REPO_ROOT, file), "utf8"), file).toMatch(
-        /claudeCodeContainerPaths\b|claudeCodeContainerPathVariants\b/,
+      expect(stripComments(readFileSync(join(REPO_ROOT, file), "utf8")), file).toMatch(
+        /\bclaudeCodeContainerPath(?:s|Variants)\s*\(/,
       );
     }
   });
