@@ -4,6 +4,10 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Fixed -- a tool's own name from discover now routes through exec and tools/call**
+
+A served tool is named `<namespace>_<tool>`, so a server whose own tools already carry its name is served as, for example, `puppeteer_puppeteer_navigate`. `mcp_connect_discover` lists a server's tools by their own names (`puppeteer_navigate`), and passing that name to `mcp_connect_exec` or `tools/call` used to fail with "Unknown tool", even for a cached server that exec says it loads on first use. Both now accept a bare tool name that only one enabled server has (loaded, or cached but not loaded, which is then loaded on first use) and call that server's tool. A bare name that two or more servers have is refused, naming each full name to use instead. A bare name that starts with another installed server's namespace (`git_status` while `git` is still loading, disabled, or blocked by the project profile) is left to that server, and a server whose tool's full name is one of yaw-mcp's own `mcp_connect_*` tools is neither resolved to nor named in that refusal. Served names do not change, and a `blockedTools` entry on the full name also blocks the bare name. discover now ends any listing of tool names with a line giving the `<namespace>_<tool>` form, with an example from the list, and its "Overlapping tools" block says those bare names need the full name.
+
 **Fixed -- an oam brought up to the minimum version is used after the next restart, not a day later**
 
 yaw-mcp remembers each oam binary's `oam --version` answer across processes, keyed on the size and mtime of the file `oam` resolves to on PATH. When that file is a shim or wrapper, it keeps its size and mtime while `oam self-update` replaces the runtime behind it, so a machine told "oam is installed but below the minimum supported version ... restart yaw-mcp" kept the old answer and stayed on node even after the update and the restart. A remembered answer below the minimum is now always asked again, and every remembered answer expires after 24 hours.
