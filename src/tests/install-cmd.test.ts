@@ -27,7 +27,7 @@ import {
   parseInstallArgs,
   parseUninstallArgs,
   removePermissionsAllow,
-  runInstall,
+  runInstall as runInstallUnsandboxed,
   runUninstall,
   summarizeBundles,
   TOKEN_FLAG_DEPRECATION,
@@ -55,14 +55,20 @@ import { MIN_OAM_VERSION, OAM_INSTALL_PS1, OAM_INSTALL_SH, type OamProbe, oamNoB
  *  runs ahead of every atomicWriteFile so a test can land a write exactly
  *  there. Pass-through for every other test: the hook is null, and the real
  *  write always follows. `vi.hoisted` so the object exists before the hoisted
- *  mock factory closes over it; afterEach resets it. */
-const atomicWriteSeam = vi.hoisted(() => ({ beforeWrite: null as null | ((path: string) => void) }));
+ *  mock factory closes over it; afterEach resets it.
+ *
+ *  The hook also sees the call's explicit `mode` (undefined when the caller
+ *  passed none), which is how a test pins install's side of the mode-
+ *  preservation contract on every platform -- see the owner-only tests. */
+const atomicWriteSeam = vi.hoisted(() => ({
+  beforeWrite: null as null | ((path: string, mode: number | undefined) => void),
+}));
 vi.mock("../atomic-write.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../atomic-write.js")>();
   return {
     ...actual,
     atomicWriteFile: async (...args: Parameters<typeof actual.atomicWriteFile>): Promise<void> => {
-      atomicWriteSeam.beforeWrite?.(args[0]);
+      atomicWriteSeam.beforeWrite?.(args[0], args[3]);
       return actual.atomicWriteFile(...args);
     },
   };
@@ -73,13 +79,18 @@ let synthCwd: string;
 
 beforeEach(() => {
   synthHome = mkdtempSync(join(tmpdir(), "yaw-mcp-install-home-"));
-  synthCwd = mkdtempSync(join(tmpdir(), "yaw-mcp-install-cwd-"));
+  // synthCwd lives INSIDE synthHome so findProjectConfigDir's walk-up stops at
+  // the synthetic home boundary (same isolation as default-runtime.test.ts).
+  // A sibling of synthHome is outside it, so the walk from there was unbounded:
+  // it climbed past tmpdir to the filesystem root, and on a box whose tmpdir is
+  // under the real home it probed the developer's own ~/.yaw-mcp as PROJECT
+  // config on every run.
+  synthCwd = mkdtempSync(join(synthHome, "cwd-"));
 });
 
 afterEach(() => {
   atomicWriteSeam.beforeWrite = null;
   rmSync(synthHome, { recursive: true, force: true });
-  rmSync(synthCwd, { recursive: true, force: true });
 });
 
 /** The projects[] key install writes for a project dir: forward slashes and
@@ -399,10 +410,13 @@ describe("mergePermissionsAllow", () => {
     // read through Array.isArray, so a hand-edited string (or object, or null)
     // is dropped for a fresh array carrying just our pattern -- which reads as
     // a contradiction of the preserve-everything promise in its own doc
-    // comment. Pinned rather than argued: a client that ever accepts a
-    // non-array `allow` would make this silent data loss, and the pin is what
-    // fails when that day arrives. Sibling keys are still preserved, so the
-    // loss is scoped to the key this function manages.
+    // comment. The replace is FUNCTION-LEVEL only: on disk, install refuses
+    // the shape instead (the byte splice will not overwrite a non-array
+    // `allow`; see the settings patch in claude-code-settings.ts), so this
+    // value never reaches a file today. Pinned rather than argued: a caller
+    // that ever writes this merged value back would turn it into data loss,
+    // and the pin is what fails when that day arrives. Sibling keys are still
+    // preserved, so the loss is scoped to the key this function manages.
     const existing = { permissions: { allow: "Bash(git *)", deny: ["Bash(rm -rf *)"] } };
     const merged = mergePermissionsAllow(existing, [CLAUDE_CODE_ALLOW_PATTERN]);
     const perms = merged.permissions as { allow: unknown[]; deny: string[] };
@@ -533,6 +547,18 @@ const BUNDLES_UNREADABLE = (): BundlesSummary => ({
 const BUNDLES_FORBIDDEN = (): never => {
   throw new Error("refusal path must not read bundles.json");
 };
+
+/** runInstall with its filesystem walk kept inside the sandbox -- every call in
+ *  this file goes through it. Left to the real defaults, a run that names
+ *  neither `cwd` nor `bundlesSummary` reads bundles.json via
+ *  findProjectConfigDir from the REAL process.cwd(), which is outside
+ *  synthHome, so the walk is not bounded at home and runs to the filesystem
+ *  root (see the `bundlesSummary` seam's doc in install-cmd.ts). Defaulting
+ *  `cwd` to synthCwd keeps project-scope resolution in the sandbox too; a test
+ *  that means to exercise the real loader passes `bundlesSummary: undefined`
+ *  explicitly, and anything it does name wins. */
+const runInstall: typeof runInstallUnsandboxed = (opts) =>
+  runInstallUnsandboxed({ cwd: synthCwd, bundlesSummary: BUNDLES_EMPTY, ...opts });
 
 describe("runInstall -- bundles.json summary", () => {
   it("tells a user with no servers what to add, and says it before the Done line", async () => {
@@ -673,10 +699,12 @@ describe("runInstall -- bundles.json summary", () => {
 
   it("wires the default seam to the real loader", async () => {
     // Without this one case the seam could be connected to nothing and every
-    // other test here would still pass. It MUST pass cwd: findProjectConfigDir
-    // only bounds at $HOME when the walk STARTS under it, so a run with `home`
-    // pointed at a tmpdir and cwd left at the real process.cwd() can walk to
-    // the filesystem root and pick up the developer's own ~/.yaw-mcp.
+    // other test here would still pass. `bundlesSummary: undefined` overrides
+    // the file's BUNDLES_EMPTY default so the real loader runs, and the cwd
+    // MUST stay under synthHome: findProjectConfigDir only bounds at $HOME
+    // when the walk STARTS under it, so a run with `home` pointed at a tmpdir
+    // and cwd left at the real process.cwd() can walk to the filesystem root
+    // and pick up the developer's own ~/.yaw-mcp.
     mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
     writeFileSync(
       join(synthHome, ".yaw-mcp", "bundles.json"),
@@ -697,6 +725,7 @@ describe("runInstall -- bundles.json summary", () => {
       cwd: synthCwd,
       io: cap.io,
       oamProbe: OAM_ABSENT,
+      bundlesSummary: undefined,
     });
     expect(cap.stdout()).toContain(`Servers: 2 configured in ${join(synthHome, ".yaw-mcp", "bundles.json")}`);
   });
@@ -1052,16 +1081,18 @@ describe("runInstall — settings.json merge edge cases (claude-code)", () => {
   });
 
   // The THIRD malformed branch, and the one neither case above reaches: the
-  // file parses AND is an object, so the patch is computed and attempted --
-  // and `editJsoncEntry` throws because `permissions` itself is not an object
-  // to hang an `allow` key off ("Can not add index to parent of type array").
-  // That throw is caught and reported as malformed with jsonc-parser's own
-  // message, so the same "could not patch" warning covers a shape the earlier
-  // branches never see.
+  // file parses AND is an object, but `permissions` itself is not an object to
+  // hang an `allow` key off. Left to the splice, jsonc-parser throws on it
+  // ("Can not add index to parent of type array") -- text that names neither
+  // the file nor the key -- so the settings patch checks the shape BEFORE the
+  // splice and reports it by name instead. Pinned on that name AND on the
+  // internal text's absence: matching "could not patch" alone stays green
+  // with the pre-check deleted, since the splice's throw is caught and
+  // reported under the same warning.
   it.each([
-    ["an array", '{ "permissions": [] }'],
+    ["an empty array", '{ "permissions": [] }'],
     ["a number", '{ "permissions": 7 }'],
-  ])("warns and skips the patch when settings.json `permissions` is %s", async (_label, contents) => {
+  ])("warns and skips the patch when settings.json `permissions` is %s", async (label, contents) => {
     const settingsDir = join(synthHome, ".claude");
     mkdirSync(settingsDir, { recursive: true });
     writeFileSync(join(settingsDir, "settings.json"), contents);
@@ -1078,9 +1109,12 @@ describe("runInstall — settings.json merge edge cases (claude-code)", () => {
     // Best-effort patch: the launch entry still lands and the run exits 0.
     expect(r.exitCode).toBe(0);
     expect(r.written).toContain(join(synthHome, ".claude.json"));
-    // The skip is surfaced, naming the file and the by-hand fix.
+    // The skip is surfaced, naming the file, the key and its shape, and the
+    // by-hand fix -- never jsonc-parser's internal text.
     expect(cap.stderr()).toMatch(/could not patch/);
     expect(cap.stderr()).toMatch(/settings\.json/);
+    expect(cap.stderr()).toContain(`"permissions" is ${label}, not a JSON object`);
+    expect(cap.stderr()).not.toMatch(/Can not add index/);
     expect(cap.stderr()).toContain(CLAUDE_CODE_ALLOW_PATTERN);
     // Left byte-for-byte alone rather than rewritten into a valid shape.
     expect(readFileSync(join(settingsDir, "settings.json"), "utf8")).toBe(contents);
@@ -1434,32 +1468,8 @@ describe("runInstall — preserves existing entries", () => {
 });
 
 describe("runInstall — collision handling", () => {
-  // Exit 2, not 1, since the ship-readiness pass: a confirmation that cannot
-  // be asked for off a TTY is a usage refusal, and `remove`, `set`,
-  // `uninstall` and `secrets remove` all return 2 for exactly that. install
-  // was the outlier. 1 still means the run tried and failed.
-  it("non-TTY without --force/--skip refuses with exit 2 when entry exists", async () => {
-    writeFileSync(
-      join(synthHome, ".claude.json"),
-      JSON.stringify({ mcpServers: { [ENTRY_NAME]: { command: "old" } } }, null, 2),
-    );
-    const cap = captureIo();
-    const r = await runInstall({
-      clientId: "claude-code",
-      scope: "user",
-      os: "linux",
-      home: synthHome,
-      io: { ...cap.io, isTTY: false },
-      oamProbe: OAM_ABSENT,
-    });
-    expect(r.exitCode).toBe(2);
-    expect(cap.stderr()).toMatch(/already has/);
-    expect(cap.stderr()).toMatch(/stdin is not a TTY/);
-    // Original entry untouched.
-    const client = JSON.parse(readFileSync(join(synthHome, ".claude.json"), "utf8"));
-    expect(client.mcpServers[ENTRY_NAME]).toEqual({ command: "old" });
-  });
-
+  // The off-TTY refusal itself (exit 2, entry byte-identical) is pinned in the
+  // "Runtime line ordering" describe, beside its no-Runtime-claim check.
   it("--force overwrites existing entry", async () => {
     writeFileSync(
       join(synthHome, ".claude.json"),
@@ -1508,30 +1518,6 @@ describe("runInstall — collision handling", () => {
     expect(r.written).toEqual([]);
     // And the claim is true: the file is byte-identical.
     expect(readFileSync(join(synthHome, ".claude.json"), "utf8")).toBe(initial);
-  });
-
-  it("--skip leaves existing entry untouched", async () => {
-    writeFileSync(
-      join(synthHome, ".claude.json"),
-      JSON.stringify({ mcpServers: { [ENTRY_NAME]: { command: "old" } } }, null, 2),
-    );
-    const cap = captureIo();
-    const r = await runInstall({
-      clientId: "claude-code",
-      scope: "user",
-      os: "linux",
-      home: synthHome,
-      skip: true,
-      io: cap.io,
-      oamProbe: OAM_ABSENT,
-    });
-    expect(r.exitCode).toBe(0);
-    const client = JSON.parse(readFileSync(join(synthHome, ".claude.json"), "utf8"));
-    expect(client.mcpServers[ENTRY_NAME]).toEqual({ command: "old" });
-    // install never writes ~/.yaw-mcp/config.json on ANY path -- the token it
-    // carried is gone -- so this is a standing regression guard, not a
-    // consequence of the --skip short-circuit the test is about.
-    expect(existsSync(join(synthHome, ".yaw-mcp", "config.json"))).toBe(false);
   });
 
   it("--skip --dry-run previews the SKIP, not an overwrite", async () => {
@@ -1965,27 +1951,11 @@ describe("runInstall — %APPDATA% pointing at a regular file is named (claude-d
 });
 
 describe("runInstall — malformed existing JSON", () => {
-  it("refuses to overwrite a malformed client config", async () => {
-    // Exit 1 is deliberately kept apart from the off-TTY collision refusal,
-    // which exits 2: 1 stays "the run tried and failed".
-    writeFileSync(join(synthHome, ".claude.json"), "{ this is not json");
-    const cap = captureIo();
-    const r = await runInstall({
-      clientId: "claude-code",
-      scope: "user",
-      os: "linux",
-      home: synthHome,
-      io: cap.io,
-      oamProbe: OAM_ABSENT,
-    });
-    expect(r.exitCode).toBe(1);
-    expect(cap.stderr()).toMatch(/not valid JSON/);
-  });
-
-  // The sibling branch: the bytes PARSE, so the "not valid JSON" refusal above
-  // never fires, but the root is not an object and there is nowhere to splice
-  // an entry. Refusal is by a different message ("is not a JSON object"), and
-  // the settings.json equivalent is already matrixed the same way.
+  // The unparseable-bytes refusal is pinned in the "Runtime line ordering"
+  // describe. The sibling branch: the bytes PARSE, so the "not valid JSON"
+  // refusal never fires, but the root is not an object and there is nowhere
+  // to splice an entry. Refusal is by a different message ("is not a JSON
+  // object"), and the settings.json equivalent is already matrixed the same way.
   it.each([
     ["array", "[]"],
     ["null", "null"],
@@ -2865,12 +2835,16 @@ describe("runInstall — Windows %APPDATA% redirection", () => {
       const capList = captureIo();
       const l = await runInstall({ listOnly: true, os: "windows", io: capList.io });
       expect(l.exitCode).toBe(0);
-      const row = l.messages.find((m) => m.includes("Claude Desktop"));
-      expect(row).toBeDefined();
       // Same path, and read back as configured -- i.e. --list opened the file
       // install just wrote instead of describing a different one as absent.
-      expect(row).toContain(expected);
-      expect(row).toMatch(/installed/);
+      // Cell-exact: /installed/ over the row is also satisfied by `not
+      // installed` (see listRow).
+      expect(listRow(capList.stdout(), "Claude Desktop", "user")).toEqual([
+        "Claude Desktop",
+        "user",
+        expected,
+        "installed",
+      ]);
     } finally {
       vi.unstubAllEnvs();
       rmSync(redirected, { recursive: true, force: true });
@@ -2959,6 +2933,18 @@ describe("runInstall --list (read-only)", () => {
     const installedRows = out.split("\n").filter((l) => /\binstalled\s*$/.test(l) && !/not installed/.test(l));
     expect(installedRows).toHaveLength(0);
     expect(out).toContain("0/");
+    // "All clients" means one row per (client, scope) INSTALL_TARGETS declares
+    // -- listRow fails on a missing or duplicated row -- not just the Desktop
+    // row above: a client dropped from --list would otherwise go unnoticed.
+    // Derived, so a client landing does not have to re-count a literal here.
+    for (const t of INSTALL_TARGETS) {
+      for (const { scope } of t.scopes) {
+        const status = t.clientId === "claude-desktop" ? "not supported yet" : "not installed";
+        expect(listRow(out, t.label, scope)[3]).toBe(status);
+      }
+    }
+    // A read-only listing has nothing to warn about on a clean machine.
+    expect(cap.stderr()).toBe("");
   });
 
   it("--list honors --project-dir for the project-scope rows", async () => {
@@ -3160,20 +3146,6 @@ describe("runInstall --list (read-only)", () => {
     const r = await runInstall({ os: "linux", home: synthHome, cwd: synthCwd, listOnly: true, io: cap.io });
     expect(r.exitCode).toBe(0);
     expect(listRow(cap.stdout(), "Codex CLI", "user")).toEqual(["Codex CLI", "user", "~/.codex/config.toml", status]);
-  });
-
-  it("does not require a token", async () => {
-    // No token anywhere. --list should still work.
-    const cap = captureIo();
-    const r = await runInstall({
-      os: "linux",
-      home: synthHome,
-      cwd: synthCwd,
-      listOnly: true,
-      io: cap.io,
-    });
-    expect(r.exitCode).toBe(0);
-    expect(cap.stderr()).toBe("");
   });
 });
 
@@ -3443,51 +3415,6 @@ describe("runInstall --all", () => {
     // Nothing written into the file its client cannot load.
     expect(r.written).not.toContain(codexToml);
     expect(readFileSync(codexToml, "utf8")).toBe(before);
-  });
-
-  it("consolidates collision-without-flag refusals into ONE hint", async () => {
-    // Seed two of the clients --all plans on linux (claude-code, cursor) with
-    // a differing yaw-mcp entry so each sub-install collides. Non-TTY + no
-    // --force/--repair/--skip => each refuses. Under --all a refusing client
-    // prints only its own half under its header ("already has a ... entry --
-    // left untouched." and its diff -- see the "a DRIFTED entry off a TTY"
-    // describe); the SHARED half ("stdin is not a TTY" and the flags) prints
-    // once, as one hint. The run exits 2: every client that did not succeed
-    // was refused, and none failed.
-    const seeded = { mcpServers: { [ENTRY_NAME]: { command: "npx", args: ["-y", "@yawlabs/mcp"] } } };
-    writeFileSync(join(synthHome, ".claude.json"), JSON.stringify(seeded), "utf8");
-    mkdirSync(join(synthHome, ".cursor"), { recursive: true });
-    writeFileSync(join(synthHome, ".cursor", "mcp.json"), JSON.stringify(seeded), "utf8");
-
-    const cap = captureIo();
-    const r = await runInstall({
-      os: "linux",
-      home: synthHome,
-      cwd: synthCwd,
-      all: true,
-      io: cap.io,
-      oamProbe: OAM_ABSENT,
-    });
-    expect(r.exitCode).toBe(2);
-    const stderr = cap.stderr();
-    // Exactly ONE "not a TTY" line, naming both clients, with the re-run hint
-    // on the line after it. Checked on those two lines rather than all of
-    // stderr: cursor's own refusal prints its path (.cursor/mcp.json), so a
-    // whole-stderr match on "cursor" passes whether the hint names it or not.
-    const lines = stderr.split("\n");
-    const ttyLines = lines.filter((l) => /stdin is not a TTY/.test(l));
-    expect(ttyLines).toHaveLength(1);
-    expect(ttyLines[0]).toContain("(claude-code, cursor)");
-    // Byte-exact on the hint LINE, which subsumes the per-flag checks: --repair
-    // leads, each write flag says what it does to env (this hint used to name
-    // `--all --force` alone, the one copy-paste that strips a vault passphrase
-    // out of every client at once), and --skip / --dry-run still close it.
-    const hint = lines[lines.indexOf(ttyLines[0]) + 1];
-    expect(hint).toBe(
-      "  Re-run `yaw-mcp install --all --repair` to bring them up to date (keeping the string values in each " +
-        "entry's env), `--force` to overwrite them outright (dropping all of it), `--skip` to leave them " +
-        "untouched, or `--dry-run` to preview.",
-    );
   });
 
   it("--all --force overwrites colliding clients without the consolidated hint", async () => {
@@ -4033,6 +3960,14 @@ describe("runInstall — oam launch entry", () => {
         resolveOamEntry: () => "/usr/local/lib/node_modules/@yawlabs/mcp/dist/index.js",
       });
       expect(r.exitCode).toBe(0);
+      // The run DID take the oam branch the note lives in -- without this, a
+      // run that fell back to npx for any reason would pass the absence check
+      // below without ever asking whether the entry is project-local.
+      const client = JSON.parse(readFileSync(join(globalHome, ".claude.json"), "utf8"));
+      expect(client.mcpServers[ENTRY_NAME]).toEqual({
+        command: "/usr/local/bin/oam",
+        args: ["run", "--no-check", "/usr/local/lib/node_modules/@yawlabs/mcp/dist/index.js"],
+      });
       expect(r.messages.join(" ")).not.toMatch(/project-local/);
     } finally {
       rmSync(globalHome, { recursive: true, force: true });
@@ -4162,7 +4097,39 @@ describe("runInstall — preserves the user's bytes and perms", () => {
     expect(allow).toEqual(["Bash(git *)", CLAUDE_CODE_ALLOW_PATTERN]);
   });
 
-  // POSIX-only: Windows does not carry these mode bits.
+  // Install's half of the contract, on EVERY platform. atomicWriteFile carries
+  // an existing target's mode onto the replacement inode only when its caller
+  // passes NO explicit mode (atomic-write.test.ts pins that half with a mocked
+  // stat, so it runs on Windows too); any explicit mode -- even a "safe"
+  // looking 0o644 -- skips the preservation and widens a 0600 file. The
+  // on-disk test below is the end-to-end proof, but it needs POSIX mode bits
+  // and so never runs on a Windows-only workstation.
+  it("rewrites the client config without an explicit mode, so the existing mode is carried forward", async () => {
+    const clientPath = join(synthHome, ".claude.json");
+    writeFileSync(
+      clientPath,
+      JSON.stringify({ mcpServers: { "yaw-mcp-try-demo": { command: "npx", env: { API_KEY: "s" } } } }),
+    );
+    const modes: Array<number | undefined> = [];
+    atomicWriteSeam.beforeWrite = (path, mode) => {
+      if (path === clientPath) modes.push(mode);
+    };
+    const cap = captureIo();
+    const r = await runInstall({
+      clientId: "claude-code",
+      scope: "user",
+      os: "linux",
+      home: synthHome,
+      force: true,
+      io: cap.io,
+      oamProbe: OAM_ABSENT,
+    });
+    expect(r.exitCode).toBe(0);
+    expect(modes).toEqual([undefined]);
+  });
+
+  // POSIX-only: Windows does not carry these mode bits. The test above pins
+  // install's side of this on every platform.
   it.skipIf(process.platform === "win32")(
     "does not widen an owner-only client config to the umask default",
     async () => {
@@ -4431,6 +4398,9 @@ describe("runInstall — Runtime line ordering", () => {
     // target file was read, so a broken ~/.claude.json produced
     // "Runtime: node (oam is not installed...)" and THEN "not valid JSON ...
     // Refusing" -- a runtime claim for a write that never happened.
+    //
+    // Exit 1 is deliberately kept apart from the off-TTY collision refusal
+    // below, which exits 2: 1 stays "the run tried and failed".
     writeFileSync(join(synthHome, ".claude.json"), "{ this is not json");
     const cap = captureIo();
     const r = await runInstall({
@@ -4455,6 +4425,11 @@ describe("runInstall — Runtime line ordering", () => {
     // (non-TTY) with an entry already in place -- and it produced the same
     // shape: "Runtime: will run on oam ..." (or "Runtime: node (...)") above
     // "already has a ... entry and stdin is not a TTY".
+    //
+    // Exit 2, not 1, since the ship-readiness pass: a confirmation that cannot
+    // be asked for off a TTY is a usage refusal, and `remove`, `set`,
+    // `uninstall` and `secrets remove` all return 2 for exactly that. install
+    // was the outlier. 1 still means the run tried and failed.
     const initial = JSON.stringify({ mcpServers: { [ENTRY_NAME]: { command: "npx" } } }, null, 2);
     writeFileSync(join(synthHome, ".claude.json"), initial);
     const cap = captureIo();
@@ -4467,6 +4442,7 @@ describe("runInstall — Runtime line ordering", () => {
       oamProbe: OAM_ABSENT,
     });
     expect(r.exitCode).toBe(2);
+    expect(cap.stderr()).toMatch(/already has/);
     expect(cap.stderr()).toMatch(/stdin is not a TTY/);
     expect(r.messages.join("\n")).not.toMatch(/Runtime:/);
     expect(cap.stdout()).not.toMatch(/Runtime:/);
@@ -4494,6 +4470,10 @@ describe("runInstall — Runtime line ordering", () => {
     expect(r.messages.join("\n")).not.toMatch(/Runtime:/);
     expect(cap.stdout()).not.toMatch(/Runtime:/);
     expect(readFileSync(join(synthHome, ".claude.json"), "utf8")).toBe(initial);
+    // install never writes ~/.yaw-mcp/config.json on ANY path -- the token it
+    // carried is gone -- so this is a standing regression guard, not a
+    // consequence of the --skip short-circuit the test is about.
+    expect(existsSync(join(synthHome, ".yaw-mcp", "config.json"))).toBe(false);
   });
 
   it("still prints the Runtime line on a run that goes on to write", async () => {
@@ -4879,51 +4859,9 @@ describe("runInstall — idempotence (re-run over an entry that already matches)
     expect(cap.stderr()).toContain("type: would be removed");
   });
 
-  it("still patches a missing permissions.allow on an otherwise-identical entry", async () => {
-    // "Identical" is about the ENTRY, not the run: doctor sends users back to
-    // install for a missing grant too, and returning early on the entry match
-    // would make that advice a no-op that fixes nothing.
-    await seedByInstalling();
-    const settingsPath = join(synthHome, ".claude", "settings.json");
-    writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: ["Bash(git *)"] } }), "utf8");
-    const cap = captureIo();
-    const r = await runInstall({
-      clientId: "claude-code",
-      scope: "user",
-      os: "linux",
-      home: synthHome,
-      io: { ...cap.io, isTTY: false },
-      oamProbe: OAM_ABSENT,
-    });
-    expect(r.exitCode).toBe(0);
-    expect(cap.stdout()).toContain("is already correct");
-    expect(r.written).toEqual([settingsPath]);
-    const allow = (JSON.parse(readFileSync(settingsPath, "utf8")) as { permissions: { allow: string[] } }).permissions
-      .allow;
-    expect(allow).toContain(CLAUDE_CODE_ALLOW_PATTERN);
-  });
-
-  it("trims a legacy entry beside an otherwise-identical one, without a prompt", async () => {
-    await seedByInstalling();
-    const parsed = JSON.parse(readFileSync(join(synthHome, ".claude.json"), "utf8"));
-    parsed.mcpServers["yaw-mcp"] = { command: "npx", args: ["-y", "@yawlabs/mcp"] };
-    writeFileSync(join(synthHome, ".claude.json"), `${JSON.stringify(parsed, null, 2)}\n`);
-    const cap = captureIo();
-    const r = await runInstall({
-      clientId: "claude-code",
-      scope: "user",
-      os: "linux",
-      home: synthHome,
-      io: { ...cap.io, isTTY: false },
-      oamProbe: OAM_ABSENT,
-    });
-    expect(r.exitCode).toBe(0);
-    expect(cap.stdout()).toContain("is already correct");
-    expect(cap.stdout()).toMatch(/Removed the legacy "yaw-mcp" entry/);
-    const client = JSON.parse(readFileSync(join(synthHome, ".claude.json"), "utf8"));
-    expect(client.mcpServers[ENTRY_NAME]).toBeDefined();
-    expect(client.mcpServers["yaw-mcp"]).toBeUndefined();
-  });
+  // The two runs that still WRITE beside an otherwise-identical entry -- a
+  // missing permissions.allow grant and a legacy-key trim -- are pinned in the
+  // "Done line" describe below, which asserts everything they print.
 
   it("--dry-run on an identical entry previews the no-op, not an add", async () => {
     const before = await seedByInstalling();
@@ -5020,26 +4958,39 @@ describe("runInstall -- the Done line names a new server only when one was writt
   });
 
   it("a legacy-trim-only write names the change", async () => {
+    // Off a TTY and without a flag: an otherwise-identical entry is no
+    // collision, so the trim beside it needs no prompt.
     await install();
     const claudeJson = join(synthHome, ".claude.json");
     addToContainer(claudeJson, ["mcpServers"], "yaw-mcp", { command: "npx", args: ["-y", "@yawlabs/mcp"] });
     const { r, stdout } = await install();
     expect(r.exitCode).toBe(0);
     expect(r.written).toEqual([claudeJson]);
+    expect(stdout).toContain("is already correct");
     expect(stdout).toMatch(/Removed the legacy "yaw-mcp" entry/);
     expect(stdout).toContain(CHANGE_DONE);
     expect(stdout).not.toContain("new MCP server");
+    const client = JSON.parse(readFileSync(claudeJson, "utf8"));
+    expect(client.mcpServers[ENTRY_NAME]).toBeDefined();
+    expect(client.mcpServers["yaw-mcp"]).toBeUndefined();
   });
 
   it("a permissions.allow-only write names the change", async () => {
+    // "Identical" is about the ENTRY, not the run: doctor sends users back to
+    // install for a missing grant too, and returning early on the entry match
+    // would make that advice a no-op that fixes nothing.
     await install();
     const settingsPath = join(synthHome, ".claude", "settings.json");
     writeFileSync(settingsPath, JSON.stringify({ permissions: { allow: ["Bash(git *)"] } }), "utf8");
     const { r, stdout } = await install();
     expect(r.exitCode).toBe(0);
     expect(r.written).toEqual([settingsPath]);
+    expect(stdout).toContain("is already correct");
     expect(stdout).toContain(CHANGE_DONE);
     expect(stdout).not.toContain("new MCP server");
+    const allow = (JSON.parse(readFileSync(settingsPath, "utf8")) as { permissions: { allow: string[] } }).permissions
+      .allow;
+    expect(allow).toEqual(["Bash(git *)", CLAUDE_CODE_ALLOW_PATTERN]);
   });
 
   it("a legacy trim beside an entry this run replaces keeps the server wording", async () => {
@@ -5271,6 +5222,10 @@ describe("runInstall --all -- a DRIFTED entry off a TTY", () => {
     expect(stderr.split(`already has a "${ENTRY_NAME}" entry -- left untouched.`).length - 1).toBe(2);
     // ...and each of the two carries its own diff, not just its header line.
     expect(stderr.split(`    ${DIFF}\n`).length - 1).toBe(2);
+    // The half every refusing client shares prints ONCE, as the one hint
+    // above: under --all a client's own refusal leaves "stdin is not a TTY"
+    // and the flags out, so two refusals must not mean two copies of it.
+    expect(stderr.split("stdin is not a TTY").length - 1).toBe(1);
   });
 
   it("exits 1 when a real failure rides along with a refusal -- and still shows the refusal", async () => {
@@ -6606,6 +6561,8 @@ describe("Claude Code local scope -- a lower-case --project-dir drive letter", (
         os: "windows",
         out: (s) => doctorOut.push(s),
         err: () => {},
+        oamProbe: OAM_ABSENT,
+        skipRegistryCheck: true,
       });
       expect(doctorOut.join("")).toContain(`Claude Code (local): OK -- has "${ENTRY_NAME}" entry`);
 
@@ -6760,6 +6717,8 @@ describe("Claude Code local scope -- an entry under the OTHER drive-letter case"
       os: "windows",
       out: (s) => doctorOut.push(s),
       err: () => {},
+      oamProbe: OAM_ABSENT,
+      skipRegistryCheck: true,
     });
     const doctorText = doctorOut.join("");
     // Not "not configured": the entry is real, it is just under the other
@@ -6934,6 +6893,10 @@ describe.each(CLINE_PLATFORMS)("runInstall / runUninstall -- a target whose one 
       // fan-out to whichever box the suite happens to run on.
       os: targetOs,
       appData: clineAppData(home),
+      // Never the developer's real `oam --version`: the assertions here are
+      // entry-shape-agnostic, but an unpinned probe is a spawn per run whose
+      // cost (up to its timeout) is whatever the host's oam does.
+      oamProbe: OAM_ABSENT,
       suppressBundlesNote: true,
       ...extra,
     };
@@ -7979,6 +7942,11 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
 
   const mcpJson = (): string => join(project, ".mcp.json");
 
+  /** Deterministic entry: without these the real oam probe decides between an
+   *  npx and an oam entry, and "already identical" would be a fact about the
+   *  machine running the suite. Every run() starts from them. */
+  const PINNED = { os: "linux", oamProbe: OAM_ABSENT } as const;
+
   function run(raw: string, extra: Record<string, unknown> = {}) {
     writeFileSync(mcpJson(), raw);
     const cap = captureIo();
@@ -7993,6 +7961,7 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
         cwd: project,
         suppressBundlesNote: true,
         io: cap.io,
+        ...PINNED,
         ...extra,
       }),
     };
@@ -8071,6 +8040,7 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
       cwd: project,
       suppressBundlesNote: true,
       io: cap.io,
+      ...PINNED,
     });
     expect(r.exitCode).toBe(0);
     expect(readFileSync(join(home, ".claude.json"), "utf8")).toContain("// mine");
@@ -8108,10 +8078,6 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
   // Claude Code loads nothing from. These pin the gate install now runs right
   // after the read.
 
-  /** Deterministic entry: without these the real oam probe decides between an
-   *  npx and an oam entry, and "already identical" would be a fact about the
-   *  machine running the suite. */
-  const PINNED = { os: "linux", oamProbe: OAM_ABSENT } as const;
   const VALID = '{\n  "mcpServers": {\n    "other": { "command": "node" }\n  }\n}\n';
   const LEGACY_ENTRY = { command: "npx", args: ["-y", "@yawlabs/mcp"] };
 
@@ -8171,14 +8137,14 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
     // The premise, pinned: over the UNcommented bytes the entry really is
     // identical -- a preview reports the no-op. Without it, a refusal here
     // could be the collision path, not the identical one this test is about.
-    const premise = run(seeded, { ...PINNED, dryRun: true });
+    const premise = run(seeded, { dryRun: true });
     const p = await premise.result;
     expect(p.exitCode).toBe(0);
     expect(p.wouldWrite).toEqual([]);
     expect(linesOf(premise.cap.stdout())).toContain("Nothing to do: Claude Code (project) is already configured.");
 
     const commented = withComment(seeded);
-    const { cap, result } = run(commented, PINNED);
+    const { cap, result } = run(commented);
     const r = await result;
     expect(r.exitCode).toBe(1);
     expect(r.written).toEqual([]);
@@ -8191,7 +8157,7 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
   for (const legacy of LEGACY_ENTRY_NAMES) {
     it(`refuses a commented .mcp.json holding only the legacy "${legacy}" key, and leaves that key in place`, async () => {
       const commented = withComment(`${JSON.stringify({ mcpServers: { [legacy]: LEGACY_ENTRY } }, null, 2)}\n`);
-      const { cap, result } = run(commented, PINNED);
+      const { cap, result } = run(commented);
       const r = await result;
       expect(r.exitCode).toBe(1);
       expect(r.written).toEqual([]);
@@ -8215,7 +8181,7 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
     const seeded = JSON.parse(await seedByInstalling()) as { mcpServers: Record<string, unknown> };
     seeded.mcpServers["yaw-mcp"] = LEGACY_ENTRY;
     const commented = withComment(`${JSON.stringify(seeded, null, 2)}\n`);
-    const { cap, result } = run(commented, PINNED);
+    const { cap, result } = run(commented);
     const r = await result;
     expect(r.exitCode).toBe(1);
     expect(r.written).toEqual([]);
@@ -8236,7 +8202,7 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
   ] as const) {
     it(`${flag} does not get past the read gate over an identical entry`, async () => {
       const commented = withComment(await seedByInstalling());
-      const { cap, result } = run(commented, { ...PINNED, ...extra });
+      const { cap, result } = run(commented, extra);
       const r = await result;
       expect(r.exitCode).toBe(1);
       expect(r.written).toEqual([]);
@@ -8248,7 +8214,7 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
 
     it(`${flag} does not get past the read gate over a legacy-only file`, async () => {
       const commented = withComment(`${JSON.stringify({ mcpServers: { mcph: LEGACY_ENTRY } }, null, 2)}\n`);
-      const { cap, result } = run(commented, { ...PINNED, ...extra });
+      const { cap, result } = run(commented, extra);
       const r = await result;
       expect(r.exitCode).toBe(1);
       expect(r.written).toEqual([]);
@@ -8262,7 +8228,7 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
       const seeded = JSON.parse(await seedByInstalling()) as { mcpServers: Record<string, unknown> };
       seeded.mcpServers["mcp.hosting"] = LEGACY_ENTRY;
       const commented = withComment(`${JSON.stringify(seeded, null, 2)}\n`);
-      const { cap, result } = run(commented, { ...PINNED, ...extra });
+      const { cap, result } = run(commented, extra);
       const r = await result;
       expect(r.exitCode).toBe(1);
       expect(r.written).toEqual([]);
@@ -8279,7 +8245,7 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
     // doctor's CLIENTS row and import's refusal both lead with -- install must
     // name the same fault, not the unloadable one.
     const raw = '{\n  // mine\n  "mcpServers": [{ "name": "spend", "url": "https://x" }]\n}\n';
-    const { cap, result } = run(raw, PINNED);
+    const { cap, result } = run(raw);
     const r = await result;
     expect(r.exitCode).toBe(1);
     expect(r.written).toEqual([]);
@@ -8309,7 +8275,7 @@ describe("runInstall -- .mcp.json is STRICT JSON, so a commented one is refused"
     // the one non-reparable shape (a scalar, null or an empty array is
     // repaired in place, as it holds nothing to lose).
     const raw = '{\n  "mcpServers": [{ "name": "spend", "url": "https://x" }]\n}\n';
-    const { cap, result } = run(raw, PINNED);
+    const { cap, result } = run(raw);
     const r = await result;
     expect(r.exitCode).toBe(1);
     expect(r.written).toEqual([]);
