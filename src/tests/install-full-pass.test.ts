@@ -249,6 +249,26 @@ describe("uninstall --os <another OS> --dry-run", () => {
     expect(cap.stderr()).toBe("");
   });
 
+  it("names the target OS's default file, not this machine's CLAUDE_CONFIG_DIR one", async () => {
+    // RED when the preview resolves with this machine's env: the File: line
+    // printed the redirected host path verbatim as the other OS's config.
+    const parsed = parseUninstallArgs(["claude-code", "--os", other, "--dry-run"]);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const redirect = join(home, "redirected");
+    const cap = captureIo();
+    const r = await runUninstall({
+      ...parsed.options,
+      home,
+      claudeConfigDir: redirect,
+      clientEnv: { claudeConfigDir: redirect },
+      io: cap.io,
+    });
+    expect(r.exitCode).toBe(0);
+    expect(cap.stdout()).toContain("File:   ~/.claude.json\n");
+    expect(cap.stdout()).not.toContain(redirect);
+  });
+
   it("carries --scope and the user's own --project-dir into the suggested command", async () => {
     // RED with the bare `uninstall <client> --dry-run` suggestion: on the
     // other machine that reads the USER scope, a different file from the

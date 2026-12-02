@@ -38,6 +38,9 @@ const TIMING_SENSITIVE = [
   "src/tests/health-score.test.ts",
   // The same class: the grader prompt's fence strip, timed over 400 KB.
   "src/tests/reward-grader-linear.test.ts",
+  // The same kind of "stays linear" budget, on detectMissingCredentials's
+  // patterns: seven 100 KB probes, each timed.
+  "src/tests/credentials.test.ts",
   // Spawns the real powershell.exe (DPAPI) against vault-remember.ts's store
   // deadline; in the parallel run the process start alone overran it.
   "src/tests/vault-remember-dpapi.test.ts",

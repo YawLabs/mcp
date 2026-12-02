@@ -40,14 +40,23 @@ import { symlinksAvailable } from "./symlinks.js";
 // that for the whole file, so a test that creates a vault on a TTY never waits
 // on a confirmation it did not script, whether or not the suite itself runs
 // under CLAUDECODE. The tests of the display path inject `env: {}`.
-let savedAiAgent: string | undefined;
+//
+// The passphrase pair is saved here too: most describes below `delete` them
+// in their hooks without saving the value first, so this one pair is what
+// hands a developer's exported passphrase back to whatever runs after this
+// file (it matters under isolate:false, or if these tests move files).
+const FILE_ENV = ["AI_AGENT", "YAW_MCP_VAULT_PASSPHRASE", "YAW_MCP_VAULT_PASSPHRASE_NEW"] as const;
+const savedFileEnv = new Map<string, string | undefined>();
 beforeAll(() => {
-  savedAiAgent = process.env.AI_AGENT;
+  for (const k of FILE_ENV) savedFileEnv.set(k, process.env[k]);
   process.env.AI_AGENT = "secrets-cmd.test";
 });
 afterAll(() => {
-  if (savedAiAgent === undefined) delete process.env.AI_AGENT;
-  else process.env.AI_AGENT = savedAiAgent;
+  for (const k of FILE_ENV) {
+    const v = savedFileEnv.get(k);
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
 });
 
 describe("parseSecretsArgs", () => {
@@ -273,7 +282,9 @@ describe("parseSecretsArgs", () => {
   // The name character-class check used to live ONLY in setSecret, which
   // runs after the passphrase prompt, the scrypt derivation and the no-echo
   // value prompt -- so the user typed two secrets before being told the name
-  // was never valid. The parser owns it now.
+  // was never valid. The parser owns it now, and run() in src/index.ts hands
+  // a failed parse to stderr with exit 2 without calling runSecrets at all
+  // (index-dispatch.test.ts drives that path in the real CLI).
   it("rejects a set name with a space, and says what is allowed", () => {
     const r = parseSecretsArgs(["set", "my token"]);
     expect(r.ok).toBe(false);
@@ -1375,84 +1386,6 @@ describe("runSecrets -- short-passphrase warning covers the TTY paths", () => {
 });
 
 // -----------------------------------------------------------------------
-// Invalid secret name -- rejected by the PARSER, so the command body (and
-// its passphrase prompt, scrypt derivation and vault read) never runs.
-// -----------------------------------------------------------------------
-
-describe("secrets set -- invalid name fails before any prompt", () => {
-  const io = { out: vi.fn(), err: vi.fn() };
-  const stdout = { isTTY: true, write: vi.fn() } as unknown as NodeJS.WritableStream;
-  let home: string;
-
-  /** Mirror the CLI dispatcher (src/index.ts:160): parse first, and reach
-   *  runSecrets ONLY when the parse succeeded. `ran` records whether the
-   *  command body executed -- everything the finding is about (prompt,
-   *  ~100ms scrypt, vault read) lives behind it. */
-  async function dispatch(
-    argv: string[],
-    stdin: FakeTTYStdin,
-  ): Promise<{ ran: boolean; exitCode: number; error: string }> {
-    const parsed = parseSecretsArgs(argv);
-    // index.ts writes parsed.error to stderr and exits 2 on a parse failure.
-    if (!parsed.ok) return { ran: false, exitCode: 2, error: parsed.error };
-    const r = await runSecrets(
-      {
-        ...parsed.options,
-        home,
-        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout },
-      },
-      io,
-    );
-    return { ran: true, exitCode: r.exitCode, error: io.err.mock.calls.map((c) => c[0] as string).join("") };
-  }
-
-  beforeEach(async () => {
-    io.out.mockReset();
-    io.err.mockReset();
-    (stdout.write as unknown as ReturnType<typeof vi.fn>).mockReset();
-    lock();
-    delete process.env.YAW_MCP_VAULT_PASSPHRASE;
-    home = makeHome();
-    await mkdir(nodePath.join(home, ".yaw-mcp"), { recursive: true });
-  });
-
-  afterEach(() => {
-    rmSync(home, { recursive: true, force: true });
-    lock();
-  });
-
-  it('rejects `set "my token"` at parse time -- no passphrase prompt, no value prompt, vault untouched', async () => {
-    // Seed a vault so a read/write by the command body would be observable.
-    const seed = await runSecrets(
-      { action: "set", name: "github", value: "ghp_abc", passphrase: "seed-passphrase-xyz", home },
-      io,
-    );
-    expect(seed.exitCode).toBe(0);
-    const before = readFileSync(vaultPath(home), "utf8");
-    lock();
-    io.out.mockReset();
-    io.err.mockReset();
-    (stdout.write as unknown as ReturnType<typeof vi.fn>).mockReset();
-
-    // stdin is preloaded with a passphrase AND a secret value: if the check
-    // regresses to setSecret-only, the command body consumes BOTH prompts
-    // before reporting the bad name -- which is exactly the UX being fixed.
-    const stdin = new FakeTTYStdin(["seed-passphrase-xyz\r", "some-value\r"]);
-    const r = await dispatch(["set", "my token"], stdin);
-
-    expect(r.ran).toBe(false);
-    expect(r.exitCode).toBe(2);
-    expect(r.error).toMatch(/invalid secret name "my token"/);
-    expect(r.error).toMatch(/letters, digits/);
-    // Nothing was written to the terminal -- both prompts go through
-    // stdout.write, so zero calls means the user was never asked anything.
-    expect(stdout.write).not.toHaveBeenCalled();
-    // ...and the vault on disk is byte-identical: no entry, no re-save.
-    expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
-  });
-});
-
-// -----------------------------------------------------------------------
 // runSecrets rotate -- local re-encryption (no --push)
 // -----------------------------------------------------------------------
 
@@ -2092,7 +2025,7 @@ describe("runSecrets set -- overwrite confirmation and Replaced/Stored split", (
     expect(await readBack()).toBe("rotated");
   });
 
-  it("a fresh name still says Stored, and --json carries replaced:false", async () => {
+  it("--json carries replaced:false for a fresh name and true for the second write", async () => {
     const r = await runSecrets(
       { action: "set", name: "FRESH", value: "v", passphrase: CONFIRM_PASS, home, json: true, io: nonTTYIo() },
       io,
@@ -2284,13 +2217,9 @@ describe("runSecrets rotate -- abort paths leave the vault byte-identical", () =
     );
 
     expect(r.exitCode).toBe(1);
-    const line = io.err.mock.calls.map((c) => c[0] as string).find((s) => s.trim().startsWith("{"));
-    expect(line).toBeDefined();
-    const parsed = JSON.parse(line as string);
-    expect(parsed.ok).toBe(false);
-    expect(typeof parsed.error).toBe("string");
-    // No prose leaked onto stderr alongside the JSON.
-    expect(errText()).not.toContain("yaw-mcp secrets rotate:");
+    // Exactly one line, and it is JSON: errJsonLines throws on any prose line.
+    expect(errJsonLines(io)).toHaveLength(1);
+    expect(typeof errEnvelope(io).error).toBe("string");
     expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
   });
 
@@ -2366,13 +2295,9 @@ describe("runSecrets rotate -- abort paths leave the vault byte-identical", () =
     expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
   });
 
-  it('an EMPTY new passphrase ("") is treated as "none supplied", never as a key of length zero', async () => {
-    const before = await seedMulti();
-    const r = await runSecrets({ action: "rotate", passphrase: ROT_PASS, newPassphrase: "", home, io: nonTTYIo() }, io);
-    expect(r.exitCode).toBe(1);
-    expect(errText()).toContain("New passphrase required");
-    expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
-  });
+  // An EMPTY new passphrase ("") and three disagreeing new-passphrase
+  // confirmations: both refuse and write nothing, pinned with their full
+  // wording in secrets-cmd-prompts.test.ts.
 
   it("^C at the CURRENT passphrase prompt exits 130 and leaves the vault alone", async () => {
     const before = await seedMulti();
@@ -2414,29 +2339,9 @@ describe("runSecrets rotate -- abort paths leave the vault byte-identical", () =
     expect(await readBack("ALPHA", ROT_PASS)).toBe("alpha-value");
   });
 
-  it("three disagreeing new-passphrase confirmations exhaust the budget and write nothing", async () => {
-    const before = await seedMulti();
-    const stdin = new FakeTTYStdin(["new-aaa\r", "new-bbb\r", "new-aaa\r", "new-bbb\r", "new-aaa\r", "new-bbb\r"]);
-    const r = await runSecrets(
-      {
-        action: "rotate",
-        passphrase: ROT_PASS,
-        home,
-        io: { stdin: stdin as unknown as NodeJS.ReadableStream, stdout },
-      },
-      io,
-    );
-    expect(r.exitCode).toBe(1);
-    expect(promptText()).toContain("did not match");
-    expect(errText()).toContain("New passphrase required");
-    expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
-    // A typo'd rotation must not have re-keyed anything.
-    expect(await readBack("ALPHA", ROT_PASS)).toBe("alpha-value");
-  });
-
   it("an empty new-passphrase entry re-prompts, and a matching pair on the retry rotates", async () => {
     // Covers the "Passphrase cannot be empty." arm of resolveNewPassphrase,
-    // which is distinct from the mismatch arm above.
+    // which is distinct from the mismatch arm (secrets-cmd-prompts.test.ts).
     await seedMulti();
     const stdin = new FakeTTYStdin(["\r", "retry-new-passphrase\r", "retry-new-passphrase\r"]);
     const r = await runSecrets(
@@ -2580,7 +2485,6 @@ describe("runSecrets rotate -- the success path re-keys EVERY entry", () => {
     expect(err).toContain("YAW_MCP_VAULT_PASSPHRASE in THIS shell still holds the OLD passphrase");
     expect(err).toContain("restart it (restart your MCP client)");
     expect(outText()).not.toContain("will prompt");
-    delete process.env.YAW_MCP_VAULT_PASSPHRASE;
   });
 
   it("--json rotate under a set YAW_MCP_VAULT_PASSPHRASE reports passphrase_source: env", async () => {
@@ -2602,7 +2506,6 @@ describe("runSecrets rotate -- the success path re-keys EVERY entry", () => {
       path: vaultPath(home),
       passphrase_source: "env",
     });
-    delete process.env.YAW_MCP_VAULT_PASSPHRASE;
   });
 
   it("takes the NEW passphrase from YAW_MCP_VAULT_PASSPHRASE_NEW, warning when it is too short", async () => {
@@ -2669,9 +2572,9 @@ describe("runSecrets audit -- human render, filters, and read failure", () => {
     // "missing " carries a trailing pad space so it occupies the same
     // column width as "injected" -- hence three spaces before the server.
     expect(lines[1]).toMatch(/^\S+ {2}missing {3}aws {2}AWS_KEY$/);
+    // The exact-line patterns are what keep a value out: each row is a
+    // timestamp, the event, the server and the secret NAME, and nothing else.
     expect(lines[2]).toMatch(/^\S+ {2}injected {2}github {2}AWS_KEY$/);
-    // The log records names only; nothing that could be a value.
-    expect(outText()).not.toContain("ghp_");
   });
 
   it("--secret filters to one secret NAME across servers", async () => {
@@ -3040,7 +2943,7 @@ describe("runSecrets -- concurrent-writer guard", () => {
     const io = { out: vi.fn(), err: vi.fn() };
     const stderrWrites: string[] = [];
     const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
-      if (typeof chunk === "string") stderrWrites.push(chunk);
+      stderrWrites.push(String(chunk));
       return true;
     });
     setLogSurface("cli");
@@ -3848,31 +3751,10 @@ describe("runSecrets -- the prose arms and the get side channels", () => {
     expect(outText()).toBe("");
   });
 
-  it("get --json on a TTY stdout: the cleartext warning is a JSON line too, and stdout stays the envelope", async () => {
-    const seeded = await runSecrets({ action: "set", name: "GH", value: "ghp_abc", passphrase: PROSE_PASS, home }, io);
-    expect(seeded.exitCode).toBe(0);
-    lock();
-    io.out.mockReset();
-    io.err.mockReset();
-
-    const r = await runSecrets(
-      {
-        action: "get",
-        name: "GH",
-        passphrase: PROSE_PASS,
-        home,
-        json: true,
-        io: { stdin: idleStdin, stdout: ttyStdout },
-      },
-      io,
-    );
-    expect(r.exitCode).toBe(0);
-    expect(JSON.parse(outText())).toEqual({ ok: true, name: "GH", value: "ghp_abc" });
-    // The one warning in the command that had no --json branch: a pty-driven
-    // wrapper parsing stderr per SECRETS_USAGE got a prose line here.
-    expect(errJsonLines(io)).toEqual([{ warning: "cleartext-on-tty", name: "GH" }]);
-    expect(errText()).not.toContain("ghp_abc");
-  });
+  // get --json on a TTY stdout -- the cleartext warning as a JSON line, stdout
+  // still the envelope -- is pinned in the --json warnings describe ("get
+  // --json at a terminal with the RIGHT passphrase"), which also types the
+  // passphrase at the prompt.
 });
 
 // -----------------------------------------------------------------------
@@ -3882,6 +3764,18 @@ describe("runSecrets -- the prose arms and the get side channels", () => {
 // between two entries still decrypts), and until now no surface said so.
 // -----------------------------------------------------------------------
 
+/** A vault exactly as a pre-v2 build wrote it, at `home` under `passphrase`:
+ *  version 1, no kdf, no check marker, and each of `names` encrypted (as
+ *  `<name>-value`) WITHOUT the name binding. Built by hand because no code
+ *  path produces one any more. */
+async function writeV1Vault(home: string, passphrase: string, names: string[]): Promise<void> {
+  const salt = generateSalt();
+  const key = await deriveKey(passphrase, salt, LEGACY_KDF);
+  const entries: Record<string, EncryptedEntry> = {};
+  for (const n of names) entries[n] = encryptEntry(`${n}-value`, key);
+  writeFileSync(vaultPath(home), `${JSON.stringify({ version: 1, salt: salt.toString("base64"), entries })}\n`);
+}
+
 describe("runSecrets -- a schema-v1 vault is reported once per command, and only rotate upgrades it", () => {
   const io = { out: vi.fn(), err: vi.fn() };
   const V1_PASS = "legacy-passphrase-xyz";
@@ -3890,16 +3784,6 @@ describe("runSecrets -- a schema-v1 vault is reported once per command, and only
   const outText = (): string => io.out.mock.calls.map((c) => c[0] as string).join("");
   const errText = (): string => io.err.mock.calls.map((c) => c[0] as string).join("");
   const onDiskVersion = (): number => JSON.parse(readFileSync(vaultPath(home), "utf8")).version as number;
-
-  /** A vault exactly as a pre-v2 build wrote it: version 1, no kdf, no
-   *  check marker, and an entry encrypted WITHOUT the name binding. Built by
-   *  hand because no code path produces one any more. */
-  async function writeV1Vault(): Promise<void> {
-    const salt = generateSalt();
-    const key = await deriveKey(V1_PASS, salt, LEGACY_KDF);
-    const legacy = { version: 1, salt: salt.toString("base64"), entries: { GH: encryptEntry("ghp_legacy", key) } };
-    writeFileSync(vaultPath(home), `${JSON.stringify(legacy, null, 2)}\n`, "utf8");
-  }
 
   beforeEach(async () => {
     io.out.mockReset();
@@ -3915,13 +3799,11 @@ describe("runSecrets -- a schema-v1 vault is reported once per command, and only
     lock();
   });
 
-  it("list, get and set each say the vault is behind and name rotate as the upgrade", async () => {
-    await writeV1Vault();
-    for (const opts of [
-      { action: "list" as const },
-      { action: "get" as const, name: "GH", passphrase: V1_PASS },
-      { action: "set" as const, name: "NEW", value: "v", passphrase: V1_PASS },
-    ]) {
+  it("list and get each say the vault is behind and name rotate as the upgrade", async () => {
+    // `set` is pinned on its own below ("set prints the schema-behind notice
+    // exactly once, and the file it wrote is still v1").
+    await writeV1Vault(home, V1_PASS, ["GH"]);
+    for (const opts of [{ action: "list" as const }, { action: "get" as const, name: "GH", passphrase: V1_PASS }]) {
       io.err.mockReset();
       lock();
       const r = await runSecrets({ ...opts, home }, io);
@@ -3929,13 +3811,10 @@ describe("runSecrets -- a schema-v1 vault is reported once per command, and only
       expect(errText(), opts.action).toContain("schema v1");
       expect(errText(), opts.action).toContain("yaw-mcp secrets rotate");
     }
-    // ...and `set` really did leave the file at v1: the notice is the ONLY
-    // thing that changed, which is exactly why it has to be printed.
-    expect(onDiskVersion()).toBe(1);
   });
 
   it("keeps --json stdout a single envelope with the notice on stderr as its own JSON line", async () => {
-    await writeV1Vault();
+    await writeV1Vault(home, V1_PASS, ["GH"]);
     const r = await runSecrets({ action: "list", home, json: true }, io);
     expect(r.exitCode).toBe(0);
     // One parseable line on stdout -- list's envelope is compact like every
@@ -3963,7 +3842,7 @@ describe("runSecrets -- a schema-v1 vault is reported once per command, and only
     // error envelope goes to stderr under --json. A prose notice ahead of the
     // `{"ok":false,...}` envelope broke every wrapper that JSON.parses the
     // stream -- for every failing list/get/set/remove, on every pre-v2 vault.
-    await writeV1Vault();
+    await writeV1Vault(home, V1_PASS, ["GH"]);
     const r = await runSecrets({ action: "get", name: "NOPE", home, json: true }, io);
     expect(r.exitCode).toBe(1);
     expect(outText()).toBe("");
@@ -3982,7 +3861,7 @@ describe("runSecrets -- a schema-v1 vault is reported once per command, and only
   });
 
   it("rotate rewrites the file at the current schema without nagging, and the notice stops", async () => {
-    await writeV1Vault();
+    await writeV1Vault(home, V1_PASS, ["GH"]);
     const r = await runSecrets(
       { action: "rotate", passphrase: V1_PASS, newPassphrase: "rotated-passphrase-xyz", home },
       io,
@@ -4497,7 +4376,7 @@ describe("runSecrets reset", () => {
     writeFileSync(vaultPath(home), "{ not json at all");
     const stderrWrites: string[] = [];
     const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
-      if (typeof chunk === "string") stderrWrites.push(chunk);
+      stderrWrites.push(String(chunk));
       return true;
     });
     setLogSurface("cli");
@@ -4929,7 +4808,7 @@ describe("runSecrets --json -- every stderr line is a JSON object", () => {
       writeFileSync(vaultPath(home), `${JSON.stringify(onDisk, null, 2)}\n`, "utf8");
       stderrWrites = [];
       spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
-        if (typeof chunk === "string") stderrWrites.push(chunk);
+        stderrWrites.push(String(chunk));
         return true;
       });
       setLogSurface("cli");
@@ -5001,7 +4880,7 @@ describe("runSecrets --json -- every stderr line is a JSON object", () => {
     writeFileSync(vaultPath(home), "{ not json at all");
     const stderrWrites: string[] = [];
     const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
-      if (typeof chunk === "string") stderrWrites.push(chunk);
+      stderrWrites.push(String(chunk));
       return true;
     });
     setLogSurface("cli");
@@ -5061,16 +4940,6 @@ describe("runSecrets set on a legacy vault -- the two things it has to say", () 
   const promptText = (): string =>
     (stdout.write as unknown as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0] as string).join("");
 
-  /** A vault as a pre-v2 build wrote it: version 1, no kdf, no check marker,
-   *  `names` encrypted WITHOUT the name binding. */
-  async function writeV1Vault(names: string[]): Promise<void> {
-    const salt = generateSalt();
-    const key = await deriveKey(V1_PASS, salt, LEGACY_KDF);
-    const entries: Record<string, EncryptedEntry> = {};
-    for (const n of names) entries[n] = encryptEntry(`${n}-value`, key);
-    writeFileSync(vaultPath(home), `${JSON.stringify({ version: 1, salt: salt.toString("base64"), entries })}\n`);
-  }
-
   beforeEach(async () => {
     io.out.mockReset();
     io.err.mockReset();
@@ -5087,7 +4956,7 @@ describe("runSecrets set on a legacy vault -- the two things it has to say", () 
   });
 
   it("set prints the schema-behind notice exactly once, and the file it wrote is still v1", async () => {
-    await writeV1Vault(["GH"]);
+    await writeV1Vault(home, V1_PASS, ["GH"]);
     const r = await runSecrets({ action: "set", name: "NEW", value: "v", passphrase: V1_PASS, home }, io);
     expect(r.exitCode).toBe(0);
     const notices = errText()
@@ -5107,7 +4976,7 @@ describe("runSecrets set on a legacy vault -- the two things it has to say", () 
     // remove the only entry: a check-less vault with no entries is left,
     // which unlock() cannot verify anything against -- the next set
     // re-establishes the passphrase through the confirm-twice prompt.
-    await writeV1Vault(["GH"]);
+    await writeV1Vault(home, V1_PASS, ["GH"]);
     const removed = await runSecrets({ action: "remove", name: "GH", passphrase: V1_PASS, force: true, home }, io);
     expect(removed.exitCode).toBe(0);
     lock();
@@ -5143,7 +5012,7 @@ describe("runSecrets set on a legacy vault -- the two things it has to say", () 
     // The note used to be written BEFORE the prompt, so a terminal that would
     // not enter raw mode -- no prompt, a NO_ECHO refusal -- still got a line
     // about "the one you enter now" on stdout with nothing to enter.
-    await writeV1Vault(["GH"]);
+    await writeV1Vault(home, V1_PASS, ["GH"]);
     expect(
       (await runSecrets({ action: "remove", name: "GH", passphrase: V1_PASS, force: true, home }, io)).exitCode,
     ).toBe(0);
