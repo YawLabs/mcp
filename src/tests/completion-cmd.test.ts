@@ -392,8 +392,22 @@ describe("renderScript — powershell", () => {
 
   it("covers every spec'd subcommand in the switch block", () => {
     const s = renderScript("powershell");
-    for (const sub of SUBCOMMAND_NAMES) {
-      expect(s).toContain(`'${sub}'`);
+    // Scope the assertion to the per-subcommand branch. A whole-script
+    // `toContain(<name>)` could not fail for the reason named: renderPowershell
+    // also emits every name in the `$argIndex -lt 0` subcommand list, so the
+    // check passed even with every switch branch deleted. Match the branch
+    // shape `simulatePowershell` parses, and pin its flags line -- the part the
+    // case actually contributes -- so a dropped or drifted branch fails here.
+    for (const spec of SUBCOMMAND_SPEC) {
+      const branch = s.match(new RegExp(`\\n    '${spec.name}' \\{\\n([\\s\\S]*?)\\n    \\}`));
+      expect(branch, `no switch branch for "${spec.name}"`).not.toBeNull();
+      const flagLine = (branch as RegExpMatchArray)[1]
+        .split("\n")
+        .map((l) => l.trim())
+        .find((l) => l.startsWith("$completions += @("));
+      expect(flagLine, `"${spec.name}" branch carries no flags line`).toBe(
+        `$completions += @(${spec.flags.map((f) => `'${f}'`).join(", ")})`,
+      );
     }
   });
 
@@ -868,37 +882,89 @@ describe("secrets recovery <TAB> offers its subcommands in every shell", () => {
   });
 
   // The bash script itself, run by bash: what COMPREPLY holds for a line.
-  const bash = spawnSync("bash", ["--version"], { encoding: "utf8" });
-  it.skipIf(bash.status !== 0)("bash: new/remove after `secrets recovery`, never after `secrets set`", () => {
-    const dir = mkdtempSync(join(tmpdir(), "yaw-mcp-completion-"));
-    try {
-      const file = join(dir, "run.sh");
-      const probe = (words: string[]): string =>
-        [
-          `COMP_WORDS=(${words.map((w) => `"${w}"`).join(" ")})`,
-          `COMP_CWORD=${words.length - 1}`,
-          "COMPREPLY=()",
-          "_yaw-mcp",
-          'echo "${COMPREPLY[*]}"',
-        ].join("\n");
-      writeFileSync(
-        file,
-        [
-          renderScript("bash"),
-          probe(["yaw-mcp", "secrets", "recovery", ""]),
-          probe(["yaw-mcp", "secrets", "recovery", "re"]),
-          probe(["yaw-mcp", "secrets", "set", ""]),
-        ].join("\n"),
-      );
-      const r = spawnSync("bash", [file], { encoding: "utf8" });
-      expect(r.status, r.stderr).toBe(0);
-      const [recovery, partial, set] = r.stdout.trim().split(/\r?\n/);
-      expect(recovery).toBe("new remove");
-      expect(partial).toBe("remove");
-      expect(set.split(" ")).not.toContain("new");
-      expect(set.split(" ")).toContain("--value");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  //
+  // Resolved explicitly rather than trusting `spawnSync("bash")` to PATH order:
+  // on win32 C:\Windows\System32\bash.exe (the WSL launcher) is a real PATH
+  // entry, so where it wins the test either skips with no signal (no distro) or
+  // fails on the Windows temp path it is handed (distro present). Prefer a
+  // Git-for-Windows bash, never the System32 / WindowsApps launchers.
+  const bashPath = usableBash();
+  if (bashPath === undefined) {
+    // Visible in the run output: a silent skip here hides that the ONLY test
+    // that actually executes a generated script did not run at all.
+    console.warn(
+      "[completion-cmd.test] no usable bash found (WSL's System32 launcher is not one); the script-executing bash test is SKIPPED",
+    );
+  }
+  it.skipIf(bashPath === undefined)(
+    `bash${bashPath === undefined ? " [SKIPPED: no usable bash]" : ` (${bashPath})`}: new/remove after 'secrets recovery', never after 'secrets set'`,
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), "yaw-mcp-completion-"));
+      try {
+        const file = join(dir, "run.sh");
+        const probe = (words: string[]): string =>
+          [
+            `COMP_WORDS=(${words.map((w) => `"${w}"`).join(" ")})`,
+            `COMP_CWORD=${words.length - 1}`,
+            "COMPREPLY=()",
+            "_yaw-mcp",
+            'echo "${COMPREPLY[*]}"',
+          ].join("\n");
+        writeFileSync(
+          file,
+          [
+            renderScript("bash"),
+            probe(["yaw-mcp", "secrets", "recovery", ""]),
+            probe(["yaw-mcp", "secrets", "recovery", "re"]),
+            probe(["yaw-mcp", "secrets", "set", ""]),
+          ].join("\n"),
+        );
+        const r = spawnSync(bashPath as string, [file], { encoding: "utf8" });
+        expect(r.status, r.stderr).toBe(0);
+        const [recovery, partial, set] = r.stdout.trim().split(/\r?\n/);
+        expect(recovery).toBe("new remove");
+        expect(partial).toBe("remove");
+        expect(set.split(" ")).not.toContain("new");
+        expect(set.split(" ")).toContain("--value");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    // Spawns a real shell; the vitest default (30s) is reachable when the
+    // suite runs its heavier files in parallel on a loaded box.
+    60_000,
+  );
 });
+
+/**
+ * A bash that can run a generated script: a Git-for-Windows (or native POSIX)
+ * bash, verified by `--version`. The WSL stub at C:\Windows\System32\bash.exe
+ * is excluded on purpose -- it is a launcher, not a shell for a native script,
+ * and letting PATH decide is what made this test skip-or-fail by accident.
+ */
+function usableBash(): string | undefined {
+  const wslBash = /[\\/](?:System32|WindowsApps)[\\/]bash\.exe$/i;
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    const where = spawnSync("where", ["bash"], { encoding: "utf8" });
+    for (const line of (where.stdout ?? "").split(/\r?\n/)) {
+      const p = line.trim();
+      if (p && !wslBash.test(p)) candidates.push(p);
+    }
+    // Known Git-for-Windows roots, in case `where` itself is unavailable.
+    for (const root of [
+      process.env.ProgramFiles,
+      process.env["ProgramFiles(x86)"],
+      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Programs") : undefined,
+    ]) {
+      if (root) candidates.push(join(root, "Git", "usr", "bin", "bash.exe"));
+    }
+  } else {
+    candidates.push("bash");
+  }
+  for (const candidate of candidates) {
+    const probe = spawnSync(candidate, ["--version"], { encoding: "utf8" });
+    if (probe.status === 0) return candidate;
+  }
+  return undefined;
+}

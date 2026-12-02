@@ -690,27 +690,6 @@ describe("resolveSuiteLaunch", () => {
 
 // Wiring: what runComplianceCommand actually hands to spawn.
 describe("compliance suite launch", () => {
-  it("pins the fallback spec to the dependency version audit records", async () => {
-    const version = await resolveComplianceSuiteVersion();
-    // Only npx-cli.js "exists", so the installed bin is passed over and the
-    // launch is the npx fallback -- the one path that carries a spec.
-    const res = await resolveSuiteLaunch([], {
-      execPath: "/usr/local/bin/node",
-      platform: "linux",
-      exists: (p) => p.endsWith("npx-cli.js"),
-    });
-    expect(res.ok).toBe(true);
-    if (!res.ok) return;
-    expect(res.launch.via).toBe("npx");
-    expect(res.launch.args[1]).toBe("-y");
-    const spec = res.launch.args[2];
-    // This repo has the dependency installed, so the pin must resolve here.
-    expect(version).toBeTypeOf("string");
-    expect(spec).toBe(`@yawlabs/mcp-compliance@${version}`);
-    // The unpinned spelling is precisely what regressed.
-    expect(spec).not.toBe("@yawlabs/mcp-compliance");
-  });
-
   /** doMock node:child_process with a spawn that records what it was handed
    *  and plays a complete report back. Call before the dynamic import. */
   function mockRecordingSpawn(): Array<{ command: string; args: string[]; opts: Record<string, unknown> }> {

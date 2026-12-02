@@ -1241,12 +1241,14 @@ describe("runAudit obeys the allow/deny policy", () => {
     return { code: r.exitCode, started, err: io.err.join("") };
   }
 
+  // Only the two refusals with no stricter standalone twin below live here.
+  // A blocked namespace, an identity entry and a broken policy file are each
+  // covered by one of the standalone tests further down, which assert the same
+  // exit code plus more specific text -- keeping a table row for them too only
+  // repeated the same config through the same helper.
   it.each([
-    ["a blocked namespace", '{ "blocked": ["ssh"] }', "ssh", "not allowed by the project profile"],
     ["the same server under another namespace", '{ "blocked": ["ssh"] }', "ssh2", "command:/srv/ssh.js"],
-    ["an identity entry", '{ "blocked": ["command:/srv/ssh.js"] }', "ssh", "not allowed"],
     ["an empty allow-list", '{ "installNudge": true, "servers": [] }', "ssh", "not allowed"],
-    ["a broken policy file", "{", "ssh", "no MCP server may start"],
   ])("does not start the server for %s", async (_name, config, namespace, text) => {
     const r = await audit(config, namespace);
     expect(r.code).toBe(2);
@@ -1261,6 +1263,7 @@ describe("runAudit obeys the allow/deny policy", () => {
     // spawnGateRefusalText is the one it has to agree with).
     const r = await audit('{ "blocked": ["command:/srv/ssh.js"] }');
     expect(r.code).toBe(2);
+    expect(r.started).toBe(false);
     expect(r.err).toContain('the same server as a "blocked" entry');
     expect(r.err).toContain("Remove that blocked entry to allow it");
     expect(r.err).toContain("listing it in `servers` does not");
@@ -1270,6 +1273,7 @@ describe("runAudit obeys the allow/deny policy", () => {
   it("a plain namespace deny keeps the generic allow-list remedy", async () => {
     const r = await audit('{ "blocked": ["ssh"] }');
     expect(r.code).toBe(2);
+    expect(r.started).toBe(false);
     expect(r.err).toContain("Change `servers` or `blocked` there to allow it");
     expect(r.err).not.toContain("Remove that blocked entry");
   });
@@ -1277,6 +1281,7 @@ describe("runAudit obeys the allow/deny policy", () => {
   it("a broken policy file points at the file message, not at the lists", async () => {
     const r = await audit("{");
     expect(r.code).toBe(2);
+    expect(r.started).toBe(false);
     expect(r.err).toContain("no MCP server may start");
     expect(r.err).not.toContain("Change `servers` or `blocked` there");
   });
