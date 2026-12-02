@@ -5947,14 +5947,25 @@ export class ConnectServer {
       //
       // Every joiner that can carry a prompt is checked, not only the one
       // that claimed the namespace. Their callbacks run back to back when the
-      // attempt settles: the first re-run clears askDeferred as it starts, so
-      // a later joiner reads the re-run already in flight as the same signal
-      // and joins it through activateOne.
+      // attempt settles: the first re-run registers its own attempt, so a
+      // later joiner joins THAT instead of opening a second prompt.
       const leg = this.inputLegFor(progress);
-      if (!fromPrewarm && this.prewarmActivations.has(inflight) && leg && this.elicitationCapability(leg)) {
+      if (!fromPrewarm && leg && this.elicitationCapability(leg)) {
         return inflight.then((r) => {
           if (r.ok || r.capped || r.refused) return r;
-          if (!this.askDeferred.has(namespace) && !this.activationInflight.has(namespace)) return r;
+          // Whether THIS attempt stopped where a prompt would have gone, read
+          // after it settled. askDeferred alone is not enough: an explicit
+          // activate clears it when it starts its own attempt, so a mark left
+          // by an EARLIER activation is still set here and says nothing about
+          // the failure just received -- re-running on it would spawn a server
+          // the failure did not ask for. A pre-warm attempt carries its own
+          // evidence; a background one that gave up where a prompt goes is
+          // exactly the attempt that set the mark and left it standing.
+          if (!this.askDeferred.has(namespace) && !this.prewarmActivations.has(inflight)) return r;
+          // A re-run under another joiner's request is already in flight: the
+          // prompt this joiner would ask for has been asked, so join it.
+          const rerun = this.activationInflight.get(namespace);
+          if (rerun !== undefined && rerun !== inflight) return rerun;
           return this.activateOne(namespace, progress);
         });
       }
@@ -6714,7 +6725,13 @@ export class ConnectServer {
     const leg = this.inputLegFor(progress);
     const answer = this.takeSecretAnswer(leg, credentialAskSubject(namespace));
     if (answer?.kind === "credential") {
-      if (answer.entry.kind !== "submitted") return this.credentialEntryRefusal(namespace, missing, answer.entry);
+      // prewarmOwned, exactly as the 2025 path below passes it: a decline that
+      // arrives HERE -- the answer to a prompt a previous round posted -- must
+      // not latch the namespace for the session either when pre-warm raised
+      // that prompt and still owns it.
+      if (answer.entry.kind !== "submitted") {
+        return this.credentialEntryRefusal(namespace, missing, answer.entry, this.prewarmOwns(namespace, fromPrewarm));
+      }
       isElicitRetry = true;
     }
 
@@ -7159,7 +7176,16 @@ export class ConnectServer {
       if (this.vaultPassphraseVerified && lastError.reason === "invalid") {
         return this.vaultRekeyedRefusal(namespace, lastError);
       }
-      return null;
+      // The asking is over, but this server was never the problem: the vault
+      // is still locked and nothing was typed. Falling through to the give-up
+      // path would log the stale "vault locked" error, book an
+      // activationFailures penalty that down-ranks the server in dispatch, and
+      // word the reply as a spawn failure -- none of which a retry can act on.
+      // Say what ended the asking instead, the way the rejected and
+      // unreachable branches do. Reachable without a latch now that a
+      // dismissed prompt spends its attempt without ending anything: two
+      // dismissals exhaust the budget.
+      return this.vaultAskingOverRefusal(namespace, lastError);
     }
     // Keyed on who is waiting NOW, not on how the attempt started: an
     // explicit activate that joined this pre-warm attempt claimed the
@@ -7262,6 +7288,24 @@ export class ConnectServer {
   // refuse.
   private vaultAskingEnded(): boolean {
     return this.vaultPassphraseElicited || this.vaultPassphrasePrompts >= MAX_VAULT_PASSPHRASE_PROMPTS;
+  }
+
+  // The result for a vault-locked server whose asking this session has ENDED
+  // (vaultAskingEnded) without the prompt having been answered -- the budget is
+  // spent, or the latch is down, and the passphrase available to yaw-mcp still
+  // does not open the vault. Same reasoning as vaultPassphraseRejected and
+  // vaultPassphraseUnreachable: nothing is wrong with the server, so the
+  // give-up path's "spawn failed" would be a lie and its activationFailures
+  // entry would down-rank a healthy server in dispatch.
+  private vaultAskingOverRefusal(
+    namespace: string,
+    lastError: VaultPassphraseRequiredError,
+  ): { ok: false; message: string; isChanged: false } {
+    return {
+      ok: false,
+      isChanged: false,
+      message: `Could not load "${namespace}": your local secret vault, which ${vaultRefsClause(lastError)} references, is still locked, and yaw-mcp will not ask for the passphrase again this session. Set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env and restart this MCP client, or run \`yaw-mcp secrets unlock\` in a terminal.`,
+    };
   }
 
   // The result for a passphrase the user typed that the vault gave nothing to

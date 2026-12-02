@@ -4,6 +4,16 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Fixed -- dismissing a secret prompt no longer locks the vault for the session**
+
+Closing the vault-passphrase or missing-credential prompt without answering (Esc, or the dialog's own close control) used to count as a decline: one reflexive dismissal of the startup prompt left every vault-backed server failing with "vault locked" until the client restarted. A dismissal now uses up only that one attempt, so a later activate asks again while the attempt budget lasts. Declining is still a decision and still ends the asking.
+
+A prompt the startup pre-warm raised, for a server you have not called yet, is treated differently in both cases: declining or dismissing it stops only pre-warm from asking again, and activating a server yourself still prompts. And a vault passphrase that could not be checked -- the vault changed while the prompt was open -- no longer uses up your last attempt, so the "activate again" the reply promises is honoured even at the budget.
+
+**Fixed -- a locked vault that will not be asked about again says so**
+
+When the vault passphrase attempt budget ran out, or a latch was down, an activation of a vault-backed server fell through to the generic failure path: it reported "spawn failed" against a server that never ran, and booked an activation failure that down-ranked the server in `mcp_connect_dispatch` for the life of the entry. It now says the vault is still locked and that yaw-mcp will not ask again this session, and points at `YAW_MCP_VAULT_PASSPHRASE` or `yaw-mcp secrets unlock`, with no failure booked.
+
 **Fixed -- a relative or space-padded `CLAUDE_CONFIG_DIR` no longer gives Claude Code and typed a relative config path**
 
 `CLAUDE_CONFIG_DIR` is now trimmed and resolved to an absolute path the same way as every other variable that moves a client config (`CODEX_HOME`, `CONTINUE_GLOBAL_DIR`, the `CLINE_*` variables, `TYPED_CLI_BUNDLE`). Before this, a relative value such as `CLAUDE_CONFIG_DIR=.claude-work`, or a value with extra spaces around it, gave Claude Code and typed a relative or space-named `.claude.json` / `settings.json` path, which install, doctor and heal then each resolved against their own working directory. A value made only of spaces now counts as unset. A Yaw Mode overlay is still recognised when its `CLAUDE_CONFIG_DIR` is spelled with a trailing `/.` or a `dir/..` segment.

@@ -50,7 +50,7 @@ vi.mock("../secret-entry-page.js", async (importOriginal) => {
 
 import type { SecretEntryPageOptions } from "../secret-entry-page.js";
 import { loadVault, lock } from "../secrets-vault.js";
-import { ConnectServer } from "../server.js";
+import { ConnectServer, MAX_VAULT_PASSPHRASE_PROMPTS } from "../server.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "../types.js";
 import {
   clearSessionVaultPassphrase,
@@ -210,6 +210,34 @@ describe("a dismissed or pre-warm vault prompt does not lock the vault for the s
 
     expect((await priv.activateOne("gh")).ok).toBe(true);
     expect(priv.server.elicitInput).toHaveBeenCalledTimes(2);
+  });
+
+  it("once the budget is spent, a locked vault says so instead of reporting a spawn failure", async () => {
+    vaultBacked();
+    // The pages submit nothing, so neither cancel spends the budget early --
+    // they ARE what spends it, one attempt each, without latching.
+    passphrasePages(priv);
+    priv.server.elicitInput = vi.fn().mockResolvedValue({ action: "cancel" });
+
+    await priv.activateOne("gh");
+    await priv.activateOne("gh");
+    expect(priv.vaultPassphrasePrompts).toBe(MAX_VAULT_PASSPHRASE_PROMPTS);
+    expect(priv.vaultPassphraseElicited).toBe(false);
+
+    // Each dismissed attempt still runs the activation, which fails and books
+    // its own entry; clear it so the one checked below can only have come from
+    // the gated call.
+    priv.activationFailures.delete("gh");
+
+    // Third activate: the gate refuses before any prompt.
+    const third = await priv.activateOne("gh");
+    expect(priv.server.elicitInput).toHaveBeenCalledTimes(MAX_VAULT_PASSPHRASE_PROMPTS);
+    expect(third.ok).toBe(false);
+    expect(third.message).toContain("will not ask for the passphrase again this session");
+    expect(third.message).toContain("YAW_MCP_VAULT_PASSPHRASE");
+    expect(third.message).not.toContain("Failed to load");
+    // Nothing is wrong with the server, so no dispatch penalty either.
+    expect(priv.activationFailures.has("gh")).toBe(false);
   });
 
   it("a decline of an EXPLICIT activate's prompt still ends the asking", async () => {
