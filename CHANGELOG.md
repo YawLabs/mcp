@@ -10,6 +10,18 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 0.23.0 adds no new launch surface: `oam run --help` (and `oam --help`) is byte-identical to 0.22.0's, and the 26-case real-oam contract suite passes on it unchanged, so every flag on the hostable allowlist and every exclusion still holds. What it adds is runtime -- V8 15.0.245.89, upstream 15.0.245.2 plus 180 backported security and stability fixes (so `process.versions.v8` reads `15.0.245.89-oam`, was `15.0.245.2-rusty`), and an event-loop fix that holds V8 tasks and I/O until a timers phase has run (YawLabs/oam#501) -- so the floor moves for those, not to reach a flag.
 
+**Fixed -- a git token secret is unlocked the way a server session unlocks it**
+
+`yaw-mcp add --git --git-token-secret`, `update` and `sidecars install` read the token out of your vault with whatever passphrase the process already held, and otherwise refused with "Set YAW_MCP_VAULT_PASSPHRASE for this command" -- so at a terminal there was nothing to type and no way to sign in. They now open the vault the way a server session does: a device signed in with `yaw-mcp secrets unlock` reads the token without the variable, that remembered unlock also stands in for a stale or wrong `YAW_MCP_VAULT_PASSPHRASE`, and otherwise the command asks for the passphrase on the terminal. One answer serves every entry of that command and is remembered, so the next command does not ask either; Ctrl+C at the prompt exits 130 and stops the run. The locked-vault messages name `yaw-mcp secrets unlock` only where this machine can remember an unlock (an OS credential store, and remembering not turned off), and otherwise name only `YAW_MCP_VAULT_PASSPHRASE`.
+
+**Fixed -- a git child killed by a signal is no longer reported as "git is not installed"**
+
+A `git ls-remote` or `git clone` killed by a signal (OOM, Ctrl+C in the process group) exits with a null code and prints nothing, which yaw-mcp read as a spawn failure -- the one case that means git is missing -- and told the user to install git even though `git --version` had just answered. Only a git that could not be started is reported that way now; a killed child reports the signal.
+
+**Fixed -- a failed `git rev-list` no longer reports an update as 0 commits**
+
+`update` printed "(0 commits)" between an old pin and a different new commit when `git rev-list --count` failed or printed nothing, because an empty answer parses as 0. The count is now reported only when the command succeeds and prints one.
+
 ## 1.2.5
 
 **Fixed -- a tool's own name from discover now routes through exec and tools/call**
