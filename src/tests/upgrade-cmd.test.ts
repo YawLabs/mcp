@@ -2375,9 +2375,15 @@ describe("runUpgrade", () => {
         argvPath: "/usr/lib/node_modules/@yawlabs/mcp/dist/index.js",
         fetchLatest: async () => "0.45.0",
         // VITEST="" lifts every isTestSandbox gate, not just the probe's:
-        // inject the prefix and SEA checks so they do not read this machine.
+        // inject the prefix, SEA and bundled-pin checks so they do not read
+        // this machine. The pin matters here -- a global method reads it
+        // before the registry probe, and a real bundled-pin.json (a machine
+        // running Yaw Terminal) would make the copy match the pin, so the
+        // version line reads "matches ... bundles" and the exit code is 0
+        // instead of the stale 1 this test pins.
         runningPrefix: async () => null,
         isSea: () => false,
+        bundledPin: async () => null,
         out: io.push,
         err: io.pushErr,
       });

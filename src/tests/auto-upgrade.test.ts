@@ -1448,7 +1448,13 @@ describe("runsUnderNpmConfigPrefix", () => {
  *  `npmPrefixImpl` belongs here for the same reason: with the guard off the
  *  shared npmGlobalPrefix no longer answers null, so a stale global-npm run
  *  would spawn `npm prefix -g` through the mocked child_process and arm its
- *  3 s kill timer against a fake child that never closes. */
+ *  3 s kill timer against a fake child that never closes. `bundledPinImpl`
+ *  is here for the same class of reason: it is read BEFORE the registry
+ *  probe for a global method, and on a machine where Yaw Terminal wrote a
+ *  real bundled-pin.json it answers a version, so the pin branch returns
+ *  before the fetch these tests exist to exercise -- leaving the registry
+ *  untouched and every fetch assertion red. Injecting null makes the suite
+ *  independent of whether this machine runs Yaw Terminal. */
 const REAL_FETCH_DEPS = {
   checkedRecentlyImpl: () => null,
   recordCheckImpl: () => {},
@@ -1456,6 +1462,7 @@ const REAL_FETCH_DEPS = {
   recordAttemptImpl: () => {},
   acquireLockImpl: () => () => {},
   npmPrefixImpl: async () => null,
+  bundledPinImpl: () => null,
 };
 
 /** Minimal duck-typed stand-in for the two members fetchLatestVersion uses. */
