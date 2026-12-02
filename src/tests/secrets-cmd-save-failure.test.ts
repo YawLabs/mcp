@@ -102,7 +102,7 @@ describe("runSecrets -- a failed vault write stays inside the command's error en
     injected.code = null;
     injected.message = null;
     lock();
-    delete process.env.YAW_MCP_VAULT_PASSPHRASE;
+    vi.stubEnv("YAW_MCP_VAULT_PASSPHRASE", undefined);
     home = mkdtempSync(join(tmpdir(), "yaw-mcp-savefail-"));
     // A successful `set` walks up from cwd for a project bundles.json (see
     // secretConsumers); from the checkout that reaches the REAL ~/.yaw-mcp.
@@ -111,6 +111,7 @@ describe("runSecrets -- a failed vault write stays inside the command's error en
 
   afterEach(() => {
     vi.mocked(process.cwd).mockRestore();
+    vi.unstubAllEnvs();
     injected.code = null;
     injected.message = null;
     rmSync(home, { recursive: true, force: true });
@@ -199,19 +200,15 @@ describe("runSecrets -- a failed vault write stays inside the command's error en
   it("keeps the envelope last when a warning line precedes it (a short env passphrase)", async () => {
     // The warning fires at the passphrase step, ahead of the failed write:
     // the documented shape, and the one a join-and-parse helper choked on.
-    process.env.YAW_MCP_VAULT_PASSPHRASE = "abc";
-    try {
-      injected.code = "EACCES";
-      const r = await runSecrets({ action: "set", name: "GH", value: "ghp", home, json: true }, io);
-      expect(r.exitCode).toBe(1);
-      const lines = errLines();
-      expect(lines).toHaveLength(2);
-      expect(lines[0]).toMatchObject({ warning: "short-passphrase", subject: "YAW_MCP_VAULT_PASSPHRASE" });
-      expect(errJson().error).toContain("EACCES");
-      expect(io.out).not.toHaveBeenCalled();
-    } finally {
-      delete process.env.YAW_MCP_VAULT_PASSPHRASE;
-    }
+    vi.stubEnv("YAW_MCP_VAULT_PASSPHRASE", "abc");
+    injected.code = "EACCES";
+    const r = await runSecrets({ action: "set", name: "GH", value: "ghp", home, json: true }, io);
+    expect(r.exitCode).toBe(1);
+    const lines = errLines();
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({ warning: "short-passphrase", subject: "YAW_MCP_VAULT_PASSPHRASE" });
+    expect(errJson().error).toContain("EACCES");
+    expect(io.out).not.toHaveBeenCalled();
   });
 
   it("falls back to the error MESSAGE when the write failure carries no errno", async () => {
@@ -249,13 +246,14 @@ describe("runSecrets -- a failed vault read names the vault file", () => {
     io.err.mockReset();
     injected.loadCode = null;
     lock();
-    delete process.env.YAW_MCP_VAULT_PASSPHRASE;
+    vi.stubEnv("YAW_MCP_VAULT_PASSPHRASE", undefined);
     home = mkdtempSync(join(tmpdir(), "yaw-mcp-readfail-"));
     vi.spyOn(process, "cwd").mockReturnValue(home);
   });
 
   afterEach(() => {
     vi.mocked(process.cwd).mockRestore();
+    vi.unstubAllEnvs();
     injected.loadCode = null;
     rmSync(home, { recursive: true, force: true });
     lock();
