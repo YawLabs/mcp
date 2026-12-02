@@ -128,6 +128,45 @@ describe("parseImportArgs", () => {
       expect(r.error).toBe(IMPORT_USAGE);
     }
   });
+
+  it("refuses --scope outside user|project|local, and --scope with no value", () => {
+    // import's OWN --scope switch, not parseSiteFlag's: dropping the
+    // allow-list down to a presence check would let "global" through and
+    // resolve a scope no client reads, and the run would report success
+    // against a file nothing loads.
+    for (const argv of [
+      ["claude-code", "--scope", "global"],
+      ["claude-code", "--scope"],
+    ]) {
+      const r = parseImportArgs(argv);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error).toBe(`yaw-mcp import: --scope requires user|project|local\n${IMPORT_USAGE}`);
+    }
+  });
+
+  it("refuses --project-dir with no value, and with a flag-like token", () => {
+    // `--project-dir --dry-run` is what an unset shell variable produces.
+    // Taking "--dry-run" as the directory would resolve the scope under a path
+    // literally named --dry-run and swallow the flag, so the run would look
+    // like it worked while reading a config nobody has.
+    for (const argv of [
+      ["claude-code", "--project-dir"],
+      ["claude-code", "--project-dir", "--dry-run"],
+    ]) {
+      const r = parseImportArgs(argv);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error).toBe(`yaw-mcp import: --project-dir requires a value\n${IMPORT_USAGE}`);
+    }
+  });
+
+  it("refuses an unknown flag instead of reading it as a client name", () => {
+    // Without the `-` branch a typo'd flag falls through to the positional
+    // list, and the run answers "unknown client \"--bogus\"" -- sending the
+    // user to the client list for what is a flag problem.
+    const r = parseImportArgs(["claude-code", "--bogus"]);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toBe(`yaw-mcp import: unknown flag "--bogus"\n${IMPORT_USAGE}`);
+  });
 });
 
 describe("runImport -- a client yaw-mcp cannot configure on this OS", () => {
@@ -1578,6 +1617,53 @@ describe("runImport -- one unusable key must not abort every other removal", () 
     expect(Object.keys(after.mcpServers).sort()).toEqual(["", "mcp"]);
     // Named, so the user knows which key to fix.
     expect(cap.errText()).toContain(`yaw-mcp import: could not be removed from ${path}: "" (`);
+  });
+
+  it("lists every unremovable key and says --those entries-- when there are two", async () => {
+    // Two keys the splicer refuses, so the note goes PLURAL. The second shape
+    // is a key the file spells twice: a JSON object may do that, and the
+    // splicer edits the FIRST definition while every reader takes the LAST, so
+    // the facade refuses the removal rather than deleting a definition nothing
+    // reads. Only the singular wording was pinned before, which left the
+    // join("; ") and both plural pronouns free to regress into "that entry".
+    const path = join(synthHome, ".claude.json");
+    writeFileSync(
+      path,
+      `{
+  "mcpServers": {
+    "mcp": { "command": "npx", "args": ["-y", "@yawlabs/mcp@latest"] },
+    "": { "command": "ghost" },
+    "github": { "command": "npx", "args": ["-y", "gh"] },
+    "github": { "command": "npx", "args": ["-y", "gh2"] },
+    "linear": { "command": "npx", "args": ["-y", "lin"] }
+  }
+}
+`,
+    );
+    const cap = capture();
+    const r = await runImport({
+      clientId: "claude-code",
+      home: synthHome,
+      cwd: synthCwd,
+      removeOriginals: true,
+      ...cap,
+    });
+    expect(r.exitCode).toBe(0);
+    // Both keys, in the order they were asked for, joined by "; ".
+    expect(cap.errText()).toContain(
+      `yaw-mcp import: could not be removed from ${path}: "" (${path} could not be edited (removeJsoncEntry: entryName must be a non-empty key)); github (`,
+    );
+    expect(cap.errText()).toContain("Remove those entries by hand");
+    expect(cap.errText()).toContain("Claude Code would otherwise keep launching them alongside yaw-mcp.");
+    // The one key it could take out still went, and both refused ones stayed.
+    // Read as BYTES: JSON.parse keeps only the last of a repeated key, so it
+    // would report one "github" whether the splicer left both definitions or
+    // deleted one of them.
+    expect(cap.text()).toContain(`Removed 1 entry from ${path}.`);
+    const after = readFileSync(path, "utf8");
+    expect(after).toContain('"args": ["-y", "gh"]');
+    expect(after).toContain('"args": ["-y", "gh2"]');
+    expect(after).not.toContain("lin");
   });
 });
 

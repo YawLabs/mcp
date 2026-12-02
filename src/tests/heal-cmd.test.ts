@@ -25,7 +25,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runHeal } from "../heal-cmd.js";
+import { parseHealArgs, runHeal } from "../heal-cmd.js";
 import {
   type FailedHeal,
   type HealedEntry,
@@ -150,6 +150,62 @@ describe("runHeal -- a stale entry the sweep could not re-point", () => {
         `  cursor (user): ${CLAUDE}\n    still -> ${GONE}\n    failed to write ${CLAUDE}: EIO\n` +
         "Each still names a launch file that no longer exists, so its client cannot start yaw-mcp -- fix what each entry's last line says, then re-run `yaw-mcp heal`.\n",
     );
+  });
+});
+
+describe("runHeal -- the sweep itself throws", () => {
+  it("prints the reason on stderr, writes nothing to stdout, and exits 1", async () => {
+    // The sweep catches a per-file problem itself, so reaching runHeal's catch
+    // means the whole run went wrong. This line is its ONLY surface: the app
+    // maps any non-zero exit to a benign "skipped (exit N)" -- the same line an
+    // older broker that does not know this verb prints -- so an unreported
+    // throw would read as a no-op forever. Both arms of the message are pinned:
+    // an Error's own text, and String(e) for anything else thrown.
+    let io = captureStreams();
+    const { exitCode } = await runHeal({}, async () => {
+      throw new Error("boom");
+    });
+    expect(exitCode).toBe(1);
+    expect(io.stdout()).toBe("");
+    expect(io.stderr()).toBe("yaw-mcp heal: boom\n");
+
+    vi.restoreAllMocks();
+    io = captureStreams();
+    const plain = await runHeal({}, async () => {
+      throw "plain";
+    });
+    expect(plain.exitCode).toBe(1);
+    expect(io.stdout()).toBe("");
+    expect(io.stderr()).toBe("yaw-mcp heal: plain\n");
+  });
+});
+
+describe("parseHealArgs -- the flag table the dispatcher reads", () => {
+  it("--help and -h ask for help; an unknown option names itself above the usage; the three real flags each parse", () => {
+    // `help: true` is what sends a help request to the exit-0 usage path while
+    // every other refusal exits 2, so a typo'd flag MUST come back without it --
+    // and with the offending flag named above the usage, since USAGE alone
+    // would leave the user hunting for what was rejected. USAGE is not
+    // exported, so both assertions key on the opening line of each string.
+    for (const arg of ["--help", "-h"]) {
+      const r = parseHealArgs([arg]);
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.help).toBe(true);
+        expect(r.error.startsWith("Usage: yaw-mcp heal")).toBe(true);
+      }
+    }
+
+    const bogus = parseHealArgs(["--bogus"]);
+    expect(bogus.ok).toBe(false);
+    if (!bogus.ok) {
+      expect(bogus.error.startsWith("yaw-mcp heal: unknown option --bogus")).toBe(true);
+      expect(bogus.help).toBeUndefined();
+    }
+
+    expect(parseHealArgs(["--json"])).toEqual({ ok: true, options: { json: true } });
+    expect(parseHealArgs(["--dry-run"])).toEqual({ ok: true, options: { dryRun: true } });
+    expect(parseHealArgs(["--quiet"])).toEqual({ ok: true, options: { quiet: true } });
   });
 });
 
