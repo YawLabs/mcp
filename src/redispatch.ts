@@ -86,6 +86,15 @@ function contentTokens(intentTokens: readonly string[]): Set<string> {
 // and "fetch" carry the verbs an intent uses to say what it wants done, so
 // "search for login bug docs" -> brave-search names no server, and a
 // re-dispatch to confluence for the same task is still brave-search's miss.
+//
+// This is only HALF the exemption: detectMiss also requires the NEW intent to
+// name the server it went to. Several namespaces are ordinary English words as
+// well -- "git", "memory", "time" and "notion" are all real bundled namespaces
+// -- so "check the git history for the login bug" contains "git" without asking
+// for the git server, and exempting on presence alone silently dropped every
+// real miss for those servers. Requiring the new intent to name the new server
+// keeps them: a genuine switch of servers is what introduces the second name,
+// while a sibling task on another server names neither.
 function namesOwnServer(namespace: string, tokens: Set<string>): boolean {
   return tokenize(namespace).some((t) => !ACTION_VERBS.has(t) && !GENERIC_PRODUCT_WORDS.has(t) && tokens.has(t));
 }
@@ -201,8 +210,14 @@ export class RedispatchTracker {
       if (rec.namespace === newNamespace) continue;
       // Must have been tried-and-abandoned.
       if (!rec.cleanReply || rec.furtherUse) continue;
-      // Asked for by name -> the route was right, whatever came next.
-      if (rec.namedOwnServer) continue;
+      // Asked for by name AND the new intent names the server it went to: a
+      // real swap of one named server for another, not a sibling task. Both
+      // halves matter. On presence alone, any ordinary-word namespace ("git",
+      // "memory", "time", "notion" are all real ones) exempts every miss for
+      // that server, because the word is in the intent without being asked
+      // for; requiring the NEW intent to name the NEW server keeps those,
+      // since a genuine switch is what introduces the second name.
+      if (rec.namedOwnServer && namesOwnServer(newNamespace, newSet)) continue;
       // Time window: gate on the timestamps, not array position.
       if (now - rec.time > WINDOW_MS) continue;
       // Legitimate multi-server chain -> not a miss.

@@ -92,11 +92,34 @@ describe("RedispatchTracker", () => {
     expect(u.detectMiss("github", tokenize("fetch the login bug report from github"), 2000, noExclude)).toEqual({
       loser: "fetch",
     });
-    // The non-generic half of a namespace still names it.
+    // The non-generic half of a namespace still names it -- but only when the
+    // NEW intent names the NEW server too (see the sibling-task test above).
     const v = new RedispatchTracker();
     v.push("brave-search", tokenize("brave search for login bug docs"), 1000);
     v.markReply("brave-search", true);
     expect(v.detectMiss("confluence", tokenize("search confluence for login bug docs"), 2000, noExclude)).toBeNull();
+  });
+
+  it("still books a miss when an ordinary-word namespace is not asked for", () => {
+    // "git", "memory", "time" and "notion" are real bundled namespaces that are
+    // also ordinary English words. Exempting a record on the mere PRESENCE of
+    // its namespace token dropped every miss for them: "check the git history
+    // for the login bug" contains "git" without asking for the git server.
+    // The exemption needs the new intent to name the server it went to as well.
+    const pairs: Array<[string, string, string]> = [
+      ["git", "check the git history for the login bug", "linear"],
+      ["memory", "remember the login bug in memory", "linear"],
+      ["time", "list the issues from last time", "linear"],
+      ["notion", "the notion of a login bug", "linear"],
+    ];
+    for (const [ns, intent, newNs] of pairs) {
+      const t = new RedispatchTracker();
+      t.push(ns, tokenize(intent), 1000);
+      t.markReply(ns, true);
+      // The same intent re-dispatched to a different server, nothing renamed:
+      // the earlier server did its job on a task the model then re-routed.
+      expect(t.detectMiss(newNs, tokenize(intent), 2000, noExclude), ns).toEqual({ loser: ns });
+    }
   });
 
   it("markReply grades the record for ITS namespace, not the newest dispatch", () => {

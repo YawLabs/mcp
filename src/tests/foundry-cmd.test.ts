@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fallbackToolsFor } from "../fallback-tools.js";
 import { FOUNDRY_FILENAME } from "../foundry.js";
@@ -309,6 +309,27 @@ describe("runFoundryExport", () => {
     expect(errs.join("")).toContain("pass --out <path>");
     expect(existsSync(join(dir, "src"))).toBe(false);
     expect(read).toBe(false);
+  });
+
+  it("refuses the default --out spelled with the other separator too", async () => {
+    // DEFAULT_OUT is built with path.join, so on Windows it carries
+    // backslashes while the usage text prints forward slashes -- a maintainer
+    // typing what the usage shows would slip past a raw string compare and
+    // recreate the stray tree. The guard compares normalized paths.
+    const errs: string[] = [];
+    const r = await runFoundryExport({
+      out: DEFAULT_OUT.split(sep).join("/"),
+      cap: 500,
+      json: false,
+      cwd: dir,
+      readTraces: () => JSON.stringify({ tokens: ["issue", "pull"], chosen: "github" }),
+      loadServers: async () => SERVERS,
+      write: () => {},
+      writeErr: (s) => errs.push(s),
+    });
+    expect(r.exitCode).toBe(1);
+    expect(errs.join("")).toContain("pass --out <path>");
+    expect(existsSync(join(dir, "src"))).toBe(false);
   });
 
   it("isRepoRoot knows this checkout and nothing else", () => {

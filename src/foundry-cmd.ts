@@ -247,9 +247,12 @@ export async function runFoundryExport(opts: FoundryExportOptions): Promise<{ ex
   };
 
   // Checked before any work, so a maintainer in the wrong directory learns it
-  // without a stray fixture tree to clean up.
+  // without a stray fixture tree to clean up. Compared NORMALIZED: DEFAULT_OUT
+  // is built with path.join, so on Windows it carries backslashes and a
+  // maintainer typing the same path with forward slashes -- exactly what the
+  // usage text prints -- would slip past a raw string compare.
   const cwd = opts.cwd ?? process.cwd();
-  if (opts.out === DEFAULT_OUT && !isRepoRoot(cwd)) {
+  if (path.normalize(opts.out) === path.normalize(DEFAULT_OUT) && !isRepoRoot(cwd)) {
     printErr(
       `yaw-mcp foundry: the default --out (${DEFAULT_OUT}) is relative to the yaw-mcp repo root, and ${cwd} is not one. Run from the repo root, or pass --out <path>.`,
     );
