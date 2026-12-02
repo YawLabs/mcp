@@ -18,7 +18,14 @@ export default async function setup(project: TestProject): Promise<(() => Promis
   // the warn lines a "warns" test asserts and makes a "does NOT warn" test pass
   // vacuously. A test that wants the variable stubs it itself. Done before the
   // early returns below so every run gets it, bundle or not.
+  //
+  // An ambient LOG_LEVEL goes too, for the files that assert info/warn lines
+  // WITHOUT pinning the level (oam-spawn.test.ts's captureNotices,
+  // captureStderr and captureStderrLines, persistence.test.ts): logger.ts
+  // reads it per call, so a shell exporting LOG_LEVEL=error turned those red
+  // (and =warn the info-notice ones). A file that wants a level sets it itself.
   delete process.env.YAW_MCP_LOG_LEVEL;
+  delete process.env.LOG_LEVEL;
   // Both projects inherit this file through `extends: true`. vitest runs the
   // ROOT project's global setup on every run and merges what the root provides
   // into each project's context, so the root builds and the projects return --

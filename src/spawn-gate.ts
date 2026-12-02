@@ -62,8 +62,11 @@ export function resolveMinCompliance(env: NodeJS.ProcessEnv = process.env): Comp
 
 /**
  * The policy gates every SPAWN path shares, in one place and one order:
- * disabled, then project profile, then the YAW_MCP_MIN_COMPLIANCE floor.
- * Returns the refusal, or null when the server clears all three.
+ * disabled, then policy-invalid (a broken policy file refuses every server),
+ * then the project profile's allow/deny, then the YAW_MCP_MIN_COMPLIANCE
+ * floor. Returns the FIRST refusal, or null when the server clears all four --
+ * so a disabled server reports "disabled" even while a policy file is broken,
+ * and a broken policy file masks a profile deny.
  *
  * `allServers` is the configured server list: a deny written against one
  * namespace extends to every server with the same launch identity, which only

@@ -130,8 +130,9 @@ export function normalizeForCompare(p: string): string {
  * `C:\Users\jeff`, and rendering it as `~\-old\...` names a path the user does
  * not have. A home that is a filesystem root already ends in one.
  *
- * `sep` is the separator to RENDER with, which need not be the host's:
- * `install --list --os linux` on Windows lists another OS's layout. Every
+ * `sep` is the separator to RENDER with, which need not be the host's: only
+ * runInstall's any-os/home test seam reaches here with a foreign one, since
+ * the CLI's cross-OS `--list` prints each row's `display` instead. Every
  * HOST separator in the tail is rewritten to it, and only those -- on POSIX a
  * backslash is a legal filename character, so it survives.
  */

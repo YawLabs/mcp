@@ -279,11 +279,11 @@ describe("detectMissingCredentials", () => {
       const found = detectMissingCredentials(body + tail);
       const elapsed = performance.now() - t0;
       // Measured standalone on a Windows ARM64 box: 0.5-3.5 ms per probe for
-      // all five patterns. This file runs in the parallel "unit" project (see
-      // vitest.config.ts), where a run can be ~4x oversubscribed, so the
-      // budget leaves ~300x headroom over the linear cost. A second optional
-      // gap placed straight after pattern 4's gap after "set" took ~18 s on
-      // the first probe alone.
+      // all five patterns, so the budget leaves ~300x headroom over the linear
+      // cost. This file is in TIMING_SENSITIVE (vitest.config.ts), so the
+      // budget is measured serialized, not inside the ~4x oversubscribed
+      // parallel run. A second optional gap placed straight after pattern 4's
+      // gap after "set" took ~18 s on the first probe alone.
       expect(elapsed, label).toBeLessThan(1000);
       expect(found, label).toEqual(["GITHUB_TOKEN"]);
     }
@@ -408,7 +408,6 @@ describe("detectMissingCredentials -- only credential-shaped names elicit", () =
   });
 
   it("still elicits for the real credential shapes", () => {
-    expect(detectMissingCredentials("GITHUB_TOKEN is required")).toEqual(["GITHUB_TOKEN"]);
     expect(detectMissingCredentials("AWS_SECRET_ACCESS_KEY must be set")).toEqual(["AWS_SECRET_ACCESS_KEY"]);
     expect(detectMissingCredentials("Missing env var GITHUBTOKEN")).toEqual(["GITHUBTOKEN"]);
     expect(detectMissingCredentials("STRIPE_API_KEY is empty")).toEqual(["STRIPE_API_KEY"]);
@@ -421,8 +420,8 @@ describe("detectMissingCredentials -- only credential-shaped names elicit", () =
     // in the list, but it is also the head of an ordinary one.
     expect(detectMissingCredentials("TOKENIZER_PATH is required")).toEqual([]);
     expect(detectMissingCredentials("SECRETARY_EMAIL is not set")).toEqual([]);
-    // ...while the underscore-free shapes the fallback exists for still elicit.
-    expect(detectMissingCredentials("Missing env var GITHUBTOKEN")).toEqual(["GITHUBTOKEN"]);
+    // ...while the underscore-free shapes the fallback exists for still elicit
+    // (GITHUBTOKEN is pinned with the real credential shapes above).
     expect(detectMissingCredentials("MYPASSWORD is required")).toEqual(["MYPASSWORD"]);
   });
 
@@ -440,9 +439,8 @@ describe("detectMissingCredentials -- only credential-shaped names elicit", () =
     // AUTHTOKEN ends in TOKEN.
     expect(detectMissingCredentials("MY_AUTHTOKEN is required")).toEqual(["MY_AUTHTOKEN"]);
     // Suffix, not substring: the noun at the HEAD of a segment is an
-    // ordinary word, and these must keep refusing.
-    expect(detectMissingCredentials("TOKENIZER_PATH is required")).toEqual([]);
-    expect(detectMissingCredentials("SECRETARY_EMAIL is not set")).toEqual([]);
+    // ordinary word, and those keep refusing (TOKENIZER_PATH and
+    // SECRETARY_EMAIL are pinned with the underscore gate above).
     // KEY is kept off the suffix rule: English words end in it. -KEY
     // compounds are enumerated instead (SECRETKEY above).
     // MONKEY_CAGE also contains "KEY" as a substring but not as a segment.

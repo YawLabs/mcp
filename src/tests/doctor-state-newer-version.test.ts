@@ -71,12 +71,49 @@ describe("doctor STATE -- a state file this build cannot read", () => {
   });
 
   it("an OLDER or version-less file keeps the reset-learning advice", async () => {
-    for (const version of [0, undefined, "2"]) {
+    // The string is this build's OWN number, so "right number, wrong type" is
+    // what it tests whatever STATE_SCHEMA_VERSION becomes.
+    for (const version of [0, undefined, String(STATE_SCHEMA_VERSION)]) {
       const section = await stateSection(version);
       expect(section, String(version)).toContain(
         "fix:    `yaw-mcp reset-learning` to drop the old file -- learning will rebuild on use",
       );
       expect(section, String(version)).not.toContain("newer yaw-mcp");
     }
+  });
+
+  it("names a non-number version with its type, so the mismatch line never names two equal versions", async () => {
+    // Printed raw, the string "2" against a v2 build read "file is v2, this
+    // yaw-mcp reads v2".
+    const section = await stateSection(String(STATE_SCHEMA_VERSION));
+    expect(section).toContain(
+      `status: schema mismatch (file is v"${STATE_SCHEMA_VERSION}" (a string), this yaw-mcp reads v${STATE_SCHEMA_VERSION})`,
+    );
+    expect(await stateSection(undefined)).toContain(
+      `status: schema mismatch (file is v?, this yaw-mcp reads v${STATE_SCHEMA_VERSION})`,
+    );
+  });
+
+  it("--json state.detail carries the same wording as the status line", async () => {
+    writeFileSync(
+      join(home, ".yaw-mcp", STATE_FILENAME),
+      JSON.stringify({ version: String(STATE_SCHEMA_VERSION), savedAt: Date.now(), learning: {}, packHistory: [] }),
+    );
+    const r = await runDoctor({
+      cwd,
+      home,
+      env: {},
+      os: "linux",
+      json: true,
+      out: () => {},
+      err: () => {},
+      oamProbe: oamNotInstalled,
+      skipRegistryCheck: true,
+    });
+    const parsed = JSON.parse(r.lines[0]);
+    expect(parsed.state.status).toBe("stale-version");
+    expect(parsed.state.detail).toBe(
+      `file is v"${STATE_SCHEMA_VERSION}" (a string), this yaw-mcp reads v${STATE_SCHEMA_VERSION}`,
+    );
   });
 });

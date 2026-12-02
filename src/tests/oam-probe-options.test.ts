@@ -363,7 +363,7 @@ describe("probeOam default runner", () => {
     }
   });
 
-  it("refuses a build-tree OAM_BIN spelled RELATIVELY, which has no persistable absolute form", async () => {
+  it("refuses a build-tree OAM_BIN spelled RELATIVELY, which has no persistable absolute form", async (ctx) => {
     // resolveBinAbsolute answers null for a relative path with a separator
     // (it is not a PATH lookup and not fit to persist), and the gate used to
     // require that answer to be non-null -- so `OAM_BIN=./target/release/oam`
@@ -371,11 +371,14 @@ describe("probeOam default runner", () => {
     // the gate has to look there too.
     const root = join(tmpdir(), `yaw-mcp-buildtree-rel-${process.pid}`);
     const dir = join(root, "target", "release");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "oam.exe"), "", { mode: 0o755 });
     const rel = relative(process.cwd(), join(dir, "oam.exe"));
     // A temp dir on another drive has no relative spelling; nothing to pin.
-    if (isAbsolute(rel)) return;
+    // ctx.skip(), not a bare `return`: that reported a zero-assertion PASS
+    // (migrate.test.ts's note on the same anti-pattern). Decided before the
+    // fixture exists, so a skip leaves nothing behind to clean up.
+    if (isAbsolute(rel)) ctx.skip("the temp dir has no relative spelling from the cwd (another drive)");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "oam.exe"), "", { mode: 0o755 });
     process.env.OAM_BIN = rel;
     try {
       const probe = await probeOam();
@@ -801,5 +804,26 @@ describe("probeOam per-binary verdict cache (default runner)", () => {
     const second = await probeOam();
     expect(second.failure).toBe("build-tree");
     expect(spawnCalls).toHaveLength(0);
+  });
+
+  it("re-asks a remembered BELOW-MIN answer, so `oam self-update` behind an unchanged shim is noticed", async () => {
+    // A PATH shim or wrapper keeps its own size and mtime when the runtime it
+    // execs is updated, so the cache identity matches across the very update
+    // the below-min warn tells the user to run. Trusting the cached old
+    // version would keep the machine on node until the entry aged out.
+    stdoutChunks = ["oam 0.0.1\n"];
+    const first = await probeOam();
+    expect(first.belowMin).toBe(true);
+    expect(spawnCalls).toHaveLength(1);
+    await waitForCacheFile();
+
+    // The user updates; the file PATH resolves to is byte-for-byte the same.
+    resetOamBinCache();
+    spawnCalls.length = 0;
+    stdoutChunks = ["oam 9.9.9\n"];
+    const second = await probeOam();
+    expect(spawnCalls).toHaveLength(1);
+    expect(second.belowMin).toBe(false);
+    expect(second.version).toBe("9.9.9");
   });
 });

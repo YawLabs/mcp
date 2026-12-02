@@ -465,20 +465,34 @@ async function callOnce(
   // `<namespace>_<tool>` and both halves are arguments, so nothing has to run
   // for this answer -- and a denied tool must not cost a spawn.
   //
-  // The tool name is normalized WITHOUT the server's tool list here, which the
-  // connect has not fetched yet: with no list to exact-match against,
-  // normalizeToolName strips a leading `<namespace>_`, so `gh_search` and
-  // `search` both resolve to the same wire name and a deny cannot be stepped
-  // around by retyping the argument. The post-connect check below is the one
-  // that runs against the REAL list, and covers the case this one gets wrong
-  // (a server whose own tool is genuinely called `gh_search`).
-  const preSpawnWire = `${namespace}_${normalizeToolName(namespace, toolArg)}`;
-  if (isToolDenied(preSpawnWire, toolPolicy?.blockedTools)) {
+  // The connect has not fetched the server's tool list yet, so an argument
+  // that starts with `<namespace>_` has two readings: the prefix stripped
+  // (`gh_search` meaning `search`, wire `gh_search`) or the server's own name
+  // (puppeteer's `puppeteer_navigate`, wire `puppeteer_puppeteer_navigate`,
+  // #232). Both are checked and either deny refuses, so neither retyping the
+  // argument nor a server whose own names embed its namespace gets a denied
+  // tool a spawn. The post-connect check below runs against the REAL list.
+  const strippedName = normalizeToolName(namespace, toolArg);
+  const strippedWire = `${namespace}_${strippedName}`;
+  const ownNameWire = `${namespace}_${toolArg}`;
+  const deniedSource = () => displaySafe(blockedToolsSource(profile));
+  if (isToolDenied(strippedWire, toolPolicy?.blockedTools)) {
     return fail(
       2,
-      `yaw-mcp call: tool "${displaySafe(preSpawnWire)}" is blocked by the "blockedTools" list in ${displaySafe(
-        blockedToolsSource(profile),
-      )}. Nothing was started.`,
+      `yaw-mcp call: tool "${displaySafe(strippedWire)}" is blocked by the "blockedTools" list in ${deniedSource()}. Nothing was started.`,
+    );
+  }
+  if (ownNameWire !== strippedWire && isToolDenied(ownNameWire, toolPolicy?.blockedTools)) {
+    // Only the OTHER reading matched: say which, because "gh_gh_status is
+    // blocked" names a tool the user never typed and that may not exist.
+    // Still a refusal -- the reading cannot be ruled out before the spawn.
+    return fail(
+      2,
+      `yaw-mcp call: "${displaySafe(toolArg)}" was also read as ${displaySafe(namespace)}'s own tool name "${displaySafe(
+        toolArg,
+      )}", served as "${displaySafe(ownNameWire)}", which is blocked by the "blockedTools" list in ${deniedSource()}. Both readings are checked before the server's tool list is known. Nothing was started. If you meant the tool "${displaySafe(
+        strippedName,
+      )}" (served as "${displaySafe(strippedWire)}"), pass the bare name: yaw-mcp call ${displaySafe(namespace)} ${displaySafe(strippedName)}`,
     );
   }
 
@@ -506,8 +520,8 @@ async function callOnce(
       }
       // The deny, again, against the name that was actually resolved. The
       // pre-spawn check above cannot see the tool list, so this is the one
-      // that is authoritative -- and it is why an exact-match tool whose name
-      // embeds the namespace is still covered.
+      // that is authoritative; the resolved name is always one of the two
+      // readings checked there, which makes this the backstop.
       if (isToolDenied(tool.namespacedName, toolPolicy?.blockedTools)) {
         // Upstream-sourced too: `namespacedName` is `<namespace>_<the name the
         // server advertised>`, and a wildcard deny matches one carrying

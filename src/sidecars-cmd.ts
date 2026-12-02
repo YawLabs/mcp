@@ -57,15 +57,7 @@ import { buildPinnedGitEntries, type GitBuildContext, type GitEntryReport } from
 import { stripInternalSecretsFromEnv } from "./internal-secret-env.js";
 import { type LoadLocalBundlesResult, loadLocalBundles, localBundlesPath } from "./local-bundles.js";
 import { createStreamWriter } from "./logger.js";
-import {
-  isRegistrySpec,
-  nodeLaunchKind,
-  npxSpec,
-  type OamProbe,
-  packageName,
-  probeOam,
-  specConstraint,
-} from "./oam-spawn.js";
+import { classifyNpxLaunch, nodeLaunchKind, type OamProbe, probeOam } from "./oam-spawn.js";
 import { sidecarsNodeModules, sidecarsRoot, userConfigDir } from "./paths.js";
 import { isInteractivePrompt, type YesNoOptions } from "./readline-question.js";
 import type { UpstreamServerConfig } from "./types.js";
@@ -76,7 +68,8 @@ import type { UpstreamServerConfig } from "./types.js";
 // re-export hides paths.ts as the actual owner.
 export { sidecarsNodeModules, sidecarsRoot } from "./paths.js";
 
-// isRegistrySpec is imported from oam-spawn.ts rather than reimplemented here.
+// isRegistrySpec is reached through oam-spawn.ts's classifyNpxLaunch rather
+// than reimplemented here.
 // The two files want it for DIFFERENT reasons -- oam-spawn needs a package NAME
 // it can use as an on-disk lookup key, this file needs one it can use as a
 // dependency KEY in a generated manifest -- but the predicate that answers both
@@ -161,27 +154,28 @@ export function collectSidecarSpecs(servers: Array<Partial<UpstreamServerConfig>
   const byPkg = new Map<string, SidecarSpec>();
   for (const s of servers) {
     if (!isLocalNpxServer(s)) continue;
-    // Which argument is the package spec is oam-spawn's rule, not a second copy
-    // of it: this collector and the two skip collectors PARTITION the same
-    // server set into "installed" and "skipped", so a rule that lives in two
-    // places can drop a server out of both reports with nothing to say why.
-    const spec = npxSpec(s.args ?? []);
-    if (spec === null) continue;
-    // A git or path spec cannot be a dependency key; including it would make
-    // npm reject the manifest and fail the install for every other package
-    // too. See isRegistrySpec.
-    if (!isRegistrySpec(spec)) continue;
-    // A version RANGE (`^1.2.3`, `1.x`) is refused by rewriteForOam everywhere
-    // -- honouring it needs a semver resolver oam-spawn deliberately does not
-    // carry -- so the server spawns through npx and never looks at the managed
-    // tree. Installing it anyway put a package in a tree nothing reads while
-    // "These versions are now fixed" claimed the opposite for it, which is the
-    // install/spawn drift this module's header says must not happen.
-    // collectRangeSpecs reports it instead.
-    if (specConstraint(spec).kind === "range") continue;
-    // Never empty: isRegistrySpec above only passes a spec whose name part
-    // matched a non-empty name pattern, so there is nothing to guard here.
-    const pkg = packageName(spec);
+    // Which argument is the package spec, and which specs a rewrite can host,
+    // is oam-spawn's gate sequence (classifyNpxLaunch), not a second copy of
+    // it: this collector and the two skip collectors PARTITION the same server
+    // set into "installed" and "skipped", so a rule that lives in two places
+    // can drop a server out of both reports with nothing to say why. Only
+    // "hostable" is installed. The refusals it passes over:
+    // - non-registry-spec: a git or path spec cannot be a dependency key;
+    //   including it would make npm reject the manifest and fail the install
+    //   for every other package too. See isRegistrySpec.
+    // - version-range: a RANGE (`^1.2.3`, `1.x`) is refused by rewriteForOam
+    //   everywhere -- honouring it needs a semver resolver oam-spawn
+    //   deliberately does not carry -- so the server spawns through npx and
+    //   never looks at the managed tree. Installing it anyway put a package in
+    //   a tree nothing reads while "These versions are now fixed" claimed the
+    //   opposite for it, which is the install/spawn drift this module's header
+    //   says must not happen. collectRangeSpecs reports it instead.
+    // - no-spec / flag-spec: the first positional is not reliably the package.
+    const launch = classifyNpxLaunch(s.args ?? []);
+    if (launch.kind !== "hostable") continue;
+    // Never empty: isRegistrySpec inside the classification only passes a spec
+    // whose name part matched a non-empty name pattern.
+    const { spec, pkg } = launch;
     const existing = byPkg.get(pkg);
     if (existing) {
       if (s.namespace && !existing.namespaces.includes(s.namespace)) existing.namespaces.push(s.namespace);
@@ -211,10 +205,10 @@ export function collectNonRegistrySpecs(
   const out: Array<{ namespace: string; spec: string }> = [];
   for (const s of servers) {
     if (!isLocalNpxServer(s)) continue;
-    // Same shared rule as collectSidecarSpecs -- see the note there.
-    const spec = npxSpec(s.args ?? []);
-    if (spec === null || isRegistrySpec(spec)) continue;
-    out.push({ namespace: s.namespace ?? "(unnamed)", spec });
+    // Same shared gate sequence as collectSidecarSpecs -- see the note there.
+    const launch = classifyNpxLaunch(s.args ?? []);
+    if (launch.kind !== "non-registry-spec") continue;
+    out.push({ namespace: s.namespace ?? "(unnamed)", spec: launch.spec });
   }
   return out;
 }
@@ -240,9 +234,9 @@ export function collectRangeSpecs(
   const out: Array<{ namespace: string; spec: string }> = [];
   for (const s of servers) {
     if (!isLocalNpxServer(s)) continue;
-    const spec = npxSpec(s.args ?? []);
-    if (spec === null || !isRegistrySpec(spec) || specConstraint(spec).kind !== "range") continue;
-    out.push({ namespace: s.namespace ?? "(unnamed)", spec });
+    const launch = classifyNpxLaunch(s.args ?? []);
+    if (launch.kind !== "version-range") continue;
+    out.push({ namespace: s.namespace ?? "(unnamed)", spec: launch.spec });
   }
   return out;
 }

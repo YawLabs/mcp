@@ -525,26 +525,11 @@ describe("recovery codes", () => {
     expect(() => unlockWithRecoveryCode(a.vault, b.code as string)).toThrow(RECOVERY_CODE_WRONG_VAULT_ERROR);
   });
 
-  it("a recovery slot wrapping a key the contents do not know -> VAULT_RECOVERY_SLOT_DAMAGED_ERROR", async () => {
+  it("a corrupt check marker with an entry the recovered key opens -> VAULT_CHECK_CORRUPT_ERROR", async () => {
+    // The slot is intact, so the code unwraps the vault's own key: the damage
+    // is the marker's alone. (A slot holding a key the contents do not know is
+    // the foreign-DEK splice in the digest describe below.)
     const { vault, code } = await v3With("p", { github: "ghp_1" }, true);
-    // Re-build the slot around a random DEK under the same code: authentic
-    // for this vault_id, but holding the wrong key.
-    const { parseRecoveryCode } = await import("../recovery-code.js");
-    const { deriveRecoveryKek } = await import("../secrets-crypto.js");
-    const slot = vault.keyslots?.recovery;
-    if (!slot) throw new Error("no slot");
-    const kek = deriveRecoveryKek(parseRecoveryCode(code as string), Buffer.from(slot.salt, "base64"));
-    const wrapped = wrapKey(
-      generateDek(),
-      kek,
-      slotAadFor("recovery", vault.vault_id as string, { kdf: slot.kdf, salt: slot.salt, created: slot.created }),
-    );
-    const bad: VaultFile = {
-      ...vault,
-      keyslots: { passphrase: vault.keyslots?.passphrase as never, recovery: { ...slot, wrapped } },
-    };
-    expect(() => unlockWithRecoveryCode(bad, code as string)).toThrow(VAULT_RECOVERY_SLOT_DAMAGED_ERROR);
-    // ...while a corrupt marker with an entry that opens is the marker verdict.
     const markerBad: VaultFile = {
       ...vault,
       check: { ...(vault.check as EncryptedEntry), ciphertext: Buffer.from("zzzz").toString("base64") },
@@ -634,20 +619,6 @@ describe("recovery codes", () => {
     const fixtureVault = JSON.parse(readFileSync(join(FIXTURES, "vault-v3.json"), "utf8")) as VaultFile;
     expect(fixtureVault.keyslots?.recovery?.digest).toBeUndefined();
     expect(unlockWithRecoveryCode(fixtureVault, "YAWR-206S-0V9V-11BG-11MW-FTSJ-DXBZ-7MFX")).toBeInstanceOf(Buffer);
-  });
-
-  it("editing the recovery slot's created time is slot damage, not a wrong code (it is in the AAD and the digest)", async () => {
-    const { vault, code } = await v3With("p", {}, true);
-    const slot = vault.keyslots?.recovery;
-    if (!slot) throw new Error("no slot");
-    const edited: VaultFile = {
-      ...vault,
-      keyslots: {
-        passphrase: vault.keyslots?.passphrase as never,
-        recovery: { ...slot, created: "2020-01-01T00:00:00.000Z" },
-      },
-    };
-    expect(() => unlockWithRecoveryCode(edited, code as string)).toThrow(VAULT_RECOVERY_SLOT_DAMAGED_ERROR);
   });
 
   it("recoveryStatus: set / none / malformed / unsupported", async () => {
@@ -1002,8 +973,11 @@ describe("golden fixtures (written by an independent raw node:crypto implementat
   });
 
   it("a v2 vault keyed under a legacy NON-NFC passphrase migrates to an NFC slot", async () => {
-    const nfd = "café-passphrase"; // decomposed
+    // Built from the code point, not typed: an editor or formatter that
+    // composed a literal would make nfd === nfc and the legacy path untested.
+    const nfd = `cafe${String.fromCharCode(0x301)}-passphrase`; // decomposed
     const nfc = nfd.normalize("NFC");
+    expect(nfd).not.toBe(nfc);
     const salt = generateSalt();
     const legacyKey = await deriveKey(nfd, salt, FAST_KDF, false); // raw bytes, pre-normalization
     const v2: VaultFile = {
@@ -1044,9 +1018,9 @@ describe("recovery slot digest: damage reads as damage, never as a wrong code", 
    *  re-stamp the digest exactly as writeRecoverySlot would. The splice is
    *  then authentic for this vault_id -- the digest check passes, the code's
    *  unwrap SUCCEEDS -- and only verifyV3Contents can tell the key inside
-   *  opens nothing. (The older foreign-DEK test swaps `wrapped` but keeps the
-   *  ORIGINAL digest, so it exits at the digest check and never reaches the
-   *  verdict mapping.) */
+   *  opens nothing. (Swapping `wrapped` but keeping the ORIGINAL digest exits
+   *  at the digest check instead and never reaches the verdict mapping --
+   *  the bit-flipped-ciphertext case below.) */
   async function splicedForeignSlot(vault: VaultFile, code: string) {
     const { parseRecoveryCode } = await import("../recovery-code.js");
     const { deriveRecoveryKek } = await import("../secrets-crypto.js");

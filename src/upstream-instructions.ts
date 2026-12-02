@@ -49,7 +49,7 @@
 //      broker exists to conserve, and pushing the fence header far enough up
 //      the reply is itself an attack on the framing. Defence: a hard byte
 //      ceiling on what is stored and rendered, with the cut announced inside
-//      the payload.
+//      the payload (the announcement counts against the ceiling).
 //
 // What is deliberately NOT done: the text is not scanned for injection-shaped
 // phrases. A blocklist of "ignore previous instructions" and its cousins is
@@ -68,7 +68,8 @@ import { cutToBytes } from "./result-cap.js";
  *  it if a real server is seen to be cut; do not raise it on the theory that
  *  more is better, because every byte here is spent once per activation on
  *  text yaw-mcp did not write. Applied at capture, so it bounds the stored
- *  value and not only the rendered one. */
+ *  value and not only the rendered one -- cut notice included: a cut payload
+ *  is shortened by the notice's length so the two together fit. */
 export const MAX_UPSTREAM_INSTRUCTIONS_BYTES = 2000;
 
 /** Marks the start of a fenced block. */
@@ -123,6 +124,7 @@ const NEUTRALIZED = "[redacted-marker]";
 /** Stands in for the bytes a cut removed. Inside the payload, so it can never
  *  be mistaken for the fence's own framing. */
 const TRUNCATION_NOTICE = "\n[cut: the server sent more than the instructions ceiling allows]";
+const TRUNCATION_NOTICE_BYTES = Buffer.byteLength(TRUNCATION_NOTICE, "utf8");
 
 /** Characters that let text hide from, or reorder itself for, a reader.
  *
@@ -170,8 +172,10 @@ export function sanitizeUpstreamInstructions(raw: string | undefined): string | 
   text = text.replace(FORGED_MARKERS, NEUTRALIZED);
   text = text.trim();
   if (text.length === 0) return undefined;
-  const cut = cutToBytes(text, MAX_UPSTREAM_INSTRUCTIONS_BYTES);
-  return cut === text ? text : cut + TRUNCATION_NOTICE;
+  if (Buffer.byteLength(text, "utf8") <= MAX_UPSTREAM_INSTRUCTIONS_BYTES) return text;
+  // The notice counts against the ceiling: the payload is cut short by its
+  // length, so what is stored -- notice included -- never exceeds the MAX.
+  return cutToBytes(text, MAX_UPSTREAM_INSTRUCTIONS_BYTES - TRUNCATION_NOTICE_BYTES) + TRUNCATION_NOTICE;
 }
 
 /** Wrap sanitized instructions in an attributed, delimited block.

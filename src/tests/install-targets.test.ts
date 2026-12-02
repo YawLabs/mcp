@@ -1745,7 +1745,7 @@ describe("resolveInstallSites", () => {
 });
 
 describe("isProjectLocalEntry -- case is folded only where the filesystem folds it", () => {
-  // The same policy as heal's `norm` and uninstall's `samePathKey`. Folding
+  // The same policy as heal's `norm`. Folding
   // unconditionally called `/opt/Yaw` and `/opt/yaw` one tree on Linux, where
   // they are two, so a checkout under one earned the other's note.
   const entry = "/home/j/Repo/node_modules/@yawlabs/mcp/dist/index.js";
