@@ -90,6 +90,37 @@ describe("healthFactor", () => {
       ),
     ).toBe(0.5);
   });
+
+  it("applies the error-rate penalty when there is no activation failure", () => {
+    // The cases above all end at 0.5 with a recent failure, which an
+    // implementation returning activationFailureFactor alone also satisfies.
+    // 2 of 10 errors with no failure is the error-rate half on its own.
+    expect(healthFactor({ totalCalls: 10, errorCount: 2, totalLatencyMs: 10, ...ZERO_BYTES }, undefined)).toBeCloseTo(
+      0.8,
+    );
+    // A stale failure (past the TTL) is no failure: still the error rate.
+    const now = 1_000_000;
+    expect(
+      healthFactor(
+        { totalCalls: 10, errorCount: 2, totalLatencyMs: 10, ...ZERO_BYTES },
+        { at: now - ACTIVATION_FAILURE_TTL_MS - 1, message: "x" },
+        now,
+      ),
+    ).toBeCloseTo(0.8);
+  });
+
+  it("takes the minimum of two unequal signals, not their product", () => {
+    const now = 1_000_000;
+    // Error rate 0.8, recent activation failure 0.5: the worse one wins, and
+    // the two do not compound to 0.4.
+    expect(
+      healthFactor(
+        { totalCalls: 10, errorCount: 2, totalLatencyMs: 10, ...ZERO_BYTES },
+        { at: now, message: "x" },
+        now,
+      ),
+    ).toBe(0.5);
+  });
 });
 
 describe("formatHealthWarning", () => {
@@ -138,16 +169,12 @@ describe("formatHealthWarning", () => {
     expect(w).toBe("warn: 3 of 10 calls failed: 503 Service Unavailable");
   });
 
+  // The exact line also pins that no recency window is claimed: the counters
+  // never decay, so totalCalls is the all-time total for the process, not a
+  // rolling window, and the line must not say "of the last M".
   it("omits the tail message when there is no lastErrorMessage", () => {
     const w = formatHealthWarning({ totalCalls: 10, errorCount: 4, totalLatencyMs: 5, ...ZERO_BYTES }, undefined);
     expect(w).toBe("warn: 4 of 10 calls failed");
-  });
-
-  // The counters never decay, so totalCalls is the all-time total for the
-  // process, not a rolling window. The line must not say "of the last M".
-  it("does not claim a recency window the counters do not carry", () => {
-    const w = formatHealthWarning({ totalCalls: 10, errorCount: 4, totalLatencyMs: 5, ...ZERO_BYTES }, undefined);
-    expect(w).not.toContain("of last");
   });
 
   it("reports a recent activation failure in preference to error rate", () => {
@@ -182,13 +209,14 @@ describe("formatHealthWarning", () => {
   });
 
   it("collapses whitespace and truncates very long error messages", () => {
-    const long = "x".repeat(500);
+    const long = `spawn\n\n\t  failed ${"x".repeat(500)}`;
     const w = formatHealthWarning(
       { totalCalls: 10, errorCount: 5, totalLatencyMs: 5, ...ZERO_BYTES, lastErrorMessage: long },
       undefined,
     );
+    // The newline/tab run comes out as one space.
+    expect(w).toContain("5 of 10 calls failed: spawn failed xxx");
     // 120-char cap (117 + "...") on the tail, not on the warning prefix.
-    expect(w).toContain("5 of 10 calls failed");
     expect(w!.endsWith("...")).toBe(true);
     expect(w!.length).toBeLessThan("warn: 5 of 10 calls failed: ".length + 125);
   });
@@ -492,8 +520,8 @@ describe("formatHealthWarning -- credential scrubbing", () => {
   });
 
   it("still redacts a credential-shaped blob after a bare-word scheme", () => {
-    // The shape gate must not reopen the scheme-word leak rule 1 exists for.
-    expect(scrubForWarning("Authorization: Token abc123def456")).toBe("Authorization: <redacted>");
+    // The shape gate must not reopen the scheme-word leak rule 1 exists for
+    // (`Authorization: Token ...` is pinned in the non-bearer-scheme test).
     expect(scrubForWarning("key abcdefghijklmnopqrstuvwx")).toBe("<redacted>");
     expect(scrubForWarning("token 12345678")).toBe("<redacted>");
     expect(scrubForWarning("Basic YWxhZGRpbjpvcGVuc2VzYW1l")).toBe("<redacted>");
@@ -501,9 +529,6 @@ describe("formatHealthWarning -- credential scrubbing", () => {
     // short all-letter bearer token is still caught.
     expect(scrubForWarning("Bearer abcdefghij")).toBe("<redacted>");
     expect(scrubForWarning("HMAC abcdefghij")).toBe("<redacted>");
-    // A short, letters-only Basic blob is below the shape gate, but in its
-    // natural header position rule 2 still redacts the whole clause.
-    expect(scrubForWarning("Authorization: Basic dXNlcjpwYXNz")).toBe("Authorization: <redacted>");
   });
 
   it("redacts a quoted value in either quote style, body only", () => {
@@ -719,10 +744,10 @@ describe("formatHealthWarning -- credential scrubbing", () => {
     expect(scrubForWarning("password=hunter host=db")).toBe("password=<redacted> host=db");
     expect(scrubForWarning("?api_key=deadbeef&user=bob")).toBe("?api_key=<redacted>&user=bob");
     expect(scrubForWarning('{"token": "abcdef", "x":1}')).toBe('{"token": "<redacted>", "x":1}');
-    // Two secrets on one line: BOTH go, not just the last.
-    expect(scrubForWarning("PASSWORD=letmein API_KEY=zzzzzzzzzz")).toBe("PASSWORD=<redacted> API_KEY=<redacted>");
-    // Worst case in production: remoteFailureDetail collapses an error to ONE
-    // line, so under the old gate every pair but the last had a tail.
+    // Two secrets on one line, BOTH redacted, is pinned by "redacts every
+    // pair on a line". Worst case in production: remoteFailureDetail
+    // collapses an error to ONE line, so under the old gate every pair but
+    // the last had a tail.
     expect(scrubForWarning("401: token=hunter Authorization: Bearer eyJhbGciOiJIUzI1NiJ9")).toBe(
       "401: token=<redacted> Authorization: <redacted>",
     );

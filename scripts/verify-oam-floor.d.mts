@@ -23,6 +23,7 @@ export function isPrerelease(v: string): boolean;
 export function readFloor(srcText: string, srcName?: string): string;
 export function resolveOamBin(env: NodeJS.ProcessEnv, platform?: NodeJS.Platform): { bin: string; explicit: boolean };
 export function installCommand(platform?: NodeJS.Platform): string;
+export function today(): string;
 export function oamVersion(bin: string, deps?: { spawn?: typeof spawn; timeoutMs?: number }): Promise<string>;
 
 export interface ProbeResult {

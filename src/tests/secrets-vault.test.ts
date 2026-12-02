@@ -225,6 +225,8 @@ describe("secrets-vault: set/get/list/remove", () => {
     // setSecret stamps vault.check, so a wrong passphrase is detected at
     // unlock time (no longer a silent bad-key derivation).
     await expect(unlock(vault, "hunter3")).rejects.toThrow(/wrong passphrase/i);
+    // ...and the wrongly-derived key was never cached.
+    expect(isUnlocked()).toBe(false);
   });
 
   it("inherited Object.prototype members are not vault entries", async () => {
@@ -1074,7 +1076,8 @@ describe("secrets-vault v2: recorded KDF parameters", () => {
       entries: {},
     };
     writeFileSync(path, `${JSON.stringify(atCap)}\n`);
-    await expect(loadVault(path)).resolves.toBeDefined();
+    // Not toBeDefined(): loadVault resolves null for "no vault", which passes it.
+    await expect(loadVault(path)).resolves.toMatchObject({ kdf: { N: 1 << 18, r: 8, p: 1 } });
   });
 
   it("refuses an N/r pair node's scrypt rejects, at load rather than as a raw error from unlock", async () => {
@@ -1371,23 +1374,14 @@ describe("checkVaultPassphrase", () => {
   });
 });
 
-describe("newVault and createVaultV3({recovery:false}): only the second verifies passphrases", () => {
-  it("newVault carries no marker (any passphrase opens it); a fresh v3 vault's marker pins the one it was given", async () => {
+describe("newVault verifies no passphrase", () => {
+  it("newVault carries no marker, so any passphrase opens it", async () => {
+    // Its counterpart -- createVaultV3({recovery:false}) pins the passphrase
+    // it was given, and has no recovery slot -- is in secrets-vault-v3.test.ts
+    // ("createVaultV3 without recovery").
     const bare = newVault();
     expect(bare.check).toBeUndefined();
     await expect(unlock(bare, "anything")).resolves.toBeInstanceOf(Buffer);
-    lock();
-
-    const stamped = (await createVaultV3("chosen-at-reset", { recovery: false })).vault;
-    expect(stamped.entries).toEqual({});
-    expect(stamped.version).toBe(SECRETS_SCHEMA_VERSION);
-    // A v3 vault: the cost factor lives in the passphrase slot, and there is
-    // no recovery slot (recovery was explicitly declined).
-    expect(stamped.keyslots?.passphrase.kdf).toEqual(DEFAULT_KDF);
-    expect(stamped.keyslots?.recovery).toBeUndefined();
-    expect(stamped.check).toBeDefined();
-    await expect(unlock(stamped, "something-else")).rejects.toThrow(/wrong passphrase/i);
-    await expect(unlock(stamped, "chosen-at-reset")).resolves.toBeInstanceOf(Buffer);
   });
 });
 
@@ -1396,8 +1390,13 @@ describe("a golden v1 vault, written once under the historical derivation", () =
   // p=1, keylen 32; AES-256-GCM with a 12-byte IV and no AAD -- and checked in
   // as literals. Every other legacy fixture in the suite derives its key from
   // LEGACY_KDF at test time, so an edit of that constant re-keys the fixture
-  // with it and still passes. This one cannot move: it is the only test that
-  // sees a re-key of the kdf-less vaults already on users' disks.
+  // with it and still passes. This one cannot move, so it sees a re-key of the
+  // kdf-less vaults already on users' disks. It is not alone in that: the
+  // checked-in fixtures/vault-v1.json (secrets-vault-v3.test.ts) is a golden
+  // v1 vault too, and secrets-crypto.test.ts pins deriveKey's default against
+  // literal scrypt parameters on this same salt. What only THIS one covers is
+  // a check-less v1 vault -- no marker, so a wrong passphrase is caught by
+  // the entry it fails to open; the fixture carries a check.
   const GOLDEN_V1 = {
     version: 1,
     salt: "gCHjA2qy+iUTFVuKxdHLnw==",
@@ -1737,8 +1736,16 @@ describe("rekeyVault: a derivation failure still clears the plaintext map", () =
     // An invalid default makes the new-key derivation throw (deriveKey
     // validates its params) after every entry has been decrypted.
     setDefaultKdfForTesting({ N: 3, r: 8, p: 1 });
-    const clear = vi.spyOn(Map.prototype, "clear");
+    // Record what each clear() emptied: any Map in the process may be cleared
+    // meanwhile, so the assertion has to name rekeyVault's plaintext map by
+    // its contents -- the one entry it decrypted.
+    const cleared: string[][] = [];
+    const realClear = Map.prototype.clear;
+    vi.spyOn(Map.prototype, "clear").mockImplementation(function (this: Map<unknown, unknown>) {
+      cleared.push([...this.keys()].map(String));
+      realClear.call(this);
+    });
     await expect(rekeyVault(vault, key, "new-pass", { recovery: false })).rejects.toThrow(/invalid kdf parameters/);
-    expect(clear).toHaveBeenCalled();
+    expect(cleared).toContainEqual(["github"]);
   });
 });

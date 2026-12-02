@@ -13,7 +13,6 @@ import nodePath from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   formatRecoveryCode,
-  generateRecoverySecret,
   RECOVERY_CODE_TYPO_ERROR,
   RECOVERY_CODE_WRONG_VAULT_ERROR,
   recoveryCodeGroups,
@@ -2097,7 +2096,12 @@ describe("secrets audit renders vault events", () => {
 
 // ---------------------------------------------------------------------------
 describe("an argument refusal never echoes a recovery code", () => {
-  const code = formatRecoveryCode(generateRecoverySecret());
+  // A FIXED secret, not a random one: each group is asserted absent from the
+  // upper-cased refusal prose, which holds dozens of four-letter runs that are
+  // valid groups (PASS, NAME, TYPE, ...), so a random code failed every case
+  // about once in a few thousand runs. These groups (2TB9, D5MP, JTB9, JTWA)
+  // are no English word's.
+  const code = formatRecoveryCode(Buffer.alloc(16, 0x5a));
   const groups = recoveryCodeGroups(code);
   const bare = groups.join("").toLowerCase();
   const typo = `${code.slice(0, -1)}${code.endsWith("0") ? "1" : "0"}`;

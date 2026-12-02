@@ -175,11 +175,14 @@ describe("an exhausted prompt at a terminal says what happened", () => {
       "one-pass\r",
       "two-pass\r",
     ]);
-    const r = await runSecrets({ action: "rotate", home, io: ttyIo(stdin) }, io);
+    const tty = ttyIo(stdin);
+    const r = await runSecrets({ action: "rotate", home, io: tty }, io);
     expect(r.exitCode).toBe(1);
+    expect(tty.stdout.text()).toContain("Passphrases did not match. Try again.");
     expect(errText()).toContain("New passphrase required (and must be confirmed). No passphrase was set after 3");
     expect(errText()).toContain("or set YAW_MCP_VAULT_PASSPHRASE_NEW.");
     expect(errText()).not.toContain("run from a TTY");
+    // A typo'd rotation re-keys nothing.
     expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
   });
 
@@ -206,32 +209,20 @@ describe("an exhausted prompt at a terminal says what happened", () => {
     expect(errText()).not.toContain("run from a TTY");
   });
 
-  it("rotate with an empty newPassphrase hook says the same", async () => {
+  it("rotate with an empty newPassphrase hook says the same, and never re-keys to a zero-length passphrase", async () => {
     await seedVault();
+    const before = readFileSync(vaultPath(home), "utf8");
     const r = await runSecrets({ action: "rotate", passphrase: PASS, newPassphrase: "", home }, io);
     expect(r.exitCode).toBe(1);
     expect(errText()).toContain(
       "New passphrase required (and must be confirmed). The passphrase supplied by the caller is empty.",
     );
+    expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
   });
 
-  it("off a TTY the advice is unchanged", async () => {
-    await seedVault();
-    const r = await runSecrets(
-      {
-        action: "set",
-        name: "X",
-        value: "v",
-        home,
-        io: { stdin: { isTTY: false } as unknown as NodeJS.ReadableStream, stdout: sink(false) },
-      },
-      io,
-    );
-    expect(r.exitCode).toBe(1);
-    expect(errText()).toContain(
-      "Set YAW_MCP_VAULT_PASSPHRASE or run from a TTY so we can prompt (neither stdin nor stdout is a TTY).",
-    );
-  });
+  // Off a TTY the plain advice is unchanged: pinned, beside its MSYS
+  // counterpart, in secrets-cmd.test.ts ("keeps the plain TTY wording when
+  // MSYSTEM is not set").
 });
 
 // ---------------------------------------------------------------------------
@@ -505,7 +496,8 @@ describe("secrets-cmd.ts source shape", () => {
   it("spells the opts.io-else-process stream fallback in exactly one place", () => {
     expect(src.match(/opts\.io\?\.stdin \?\? process\.stdin/g)?.length).toBe(1);
     expect(src.match(/opts\.io\?\.stdout \?\? process\.stdout/g)?.length).toBe(1);
-    expect(src.match(/(?<!opts\.)\bio\?\.std(in|out) \?\? process/g)).toBeNull();
+    expect(src.match(/opts\.io\?\.stderr \?\? process\.stderr/g)?.length).toBe(1);
+    expect(src.match(/(?<!opts\.)\bio\?\.std(in|out|err) \?\? process/g)).toBeNull();
   });
 
   it("the header comment describes reset's confirmation gate alongside remove and set", () => {
