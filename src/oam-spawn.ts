@@ -296,7 +296,7 @@ export function npxSpecIndex(args: readonly string[]): number {
  * floor that is too high costs a fallback, while one that is too low hosts
  * production sidecars on a build the check never ran on.
  */
-export const MIN_OAM_VERSION = "0.22.0";
+export const MIN_OAM_VERSION = "0.23.0";
 
 /** The oam installer one-liners, as oamjs.org publishes them. Both install the
  *  current release, which always satisfies MIN_OAM_VERSION. */
@@ -1681,10 +1681,11 @@ const HEAP_MB = POSITIVE_INT;
  * Node runtime flags yaw-mcp carries from a `node` launch onto `oam run`, each
  * VERIFIED against a real oam by running `oam run <flag> probe.js` beside
  * `node <flag> probe.js` and comparing what the flag changed. First against
- * oam 0.19.5 (then the floor) on 2026-11-09; re-measured against 0.22.0 (the
- * current floor, its Node-26-target work having reworked both execArgv and
- * the flag tables) on 2026-11-28, with the local node at v26.13.1 -- the
- * parity target oam 0.22.0 pins. On every oam at or above the floor the
+ * oam 0.19.5 (then the floor) on 2026-11-09; re-measured against 0.22.0 (then
+ * the floor, its Node-26-target work having reworked both execArgv and the
+ * flag tables) on 2026-11-28, with the local node at v26.13.1 -- the parity
+ * target oam 0.22.0 pins -- and re-run on 0.23.0 (the floor since 2026-12-02),
+ * where every flag behaved the same. On every oam at or above the floor the
  * oam-runtime-contract test confirms each one is accepted and kept in
  * execArgv. oam accepts more (its NODE_STYLE_FLAGS,
  * crates/oam_cli/src/main.rs); this list is the subset whose behavior matched

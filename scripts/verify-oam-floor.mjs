@@ -538,8 +538,11 @@ export function raiseFloorText(f) {
 // The run
 // ---------------------------------------------------------------------------
 
-/** Today as YYYY-MM-DD, local time -- the day the operator ran it. */
-function today() {
+/** Today as YYYY-MM-DD, local time -- the day the operator ran it. Exported so
+ *  the tests can pin the local-time rule: a UTC stamp would name yesterday or
+ *  tomorrow for an operator working near midnight, in the changelog block this
+ *  is written into. */
+export function today() {
   const d = new Date();
   const p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;

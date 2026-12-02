@@ -4,6 +4,12 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Changed -- the oam floor moves to 0.23.0**
+
+`npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.23.0 through `oam run` on 2026-12-02 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.22.0. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.
+
+0.23.0 adds no new launch surface: `oam run --help` (and `oam --help`) is byte-identical to 0.22.0's, and the 26-case real-oam contract suite passes on it unchanged, so every flag on the hostable allowlist and every exclusion still holds. What it adds is runtime -- V8 15.0.245.89, upstream 15.0.245.2 plus 180 backported security and stability fixes (so `process.versions.v8` reads `15.0.245.89-oam`, was `15.0.245.2-rusty`), and an event-loop fix that holds V8 tasks and I/O until a timers phase has run (YawLabs/oam#501) -- so the floor moves for those, not to reach a flag.
+
 ## 1.2.5
 
 **Fixed -- a tool's own name from discover now routes through exec and tools/call**
