@@ -1286,8 +1286,11 @@ class PassphraseCancelledError extends Error {}
 
 /** The terminal prompt behind GitBuildContext.askPassphrase: a no-echo read on
  *  this process's own stdin, prompt on stderr (stdout may be a pipe the
- *  caller reads), only when both are a TTY. null when no prompt is possible
- *  (or the terminal would not turn echo off). */
+ *  caller reads). The ends judged are the ones the prompt uses, not the
+ *  consent prompt's -- which asks on stdout, and is why `ctx.interactive`
+ *  (isInteractivePrompt, stdin+stdout) cannot decide this one on its own. A
+ *  caller that asks passes its own streams; this default reads process.std*.
+ *  null when no prompt is possible (or the terminal would not turn echo off). */
 async function askPassphraseOnTTY(name: string): Promise<string | null | "cancelled"> {
   if (process.stdin.isTTY !== true || process.stderr.isTTY !== true) return null;
   const days = rememberedUnlockDays();
@@ -1332,8 +1335,14 @@ export function lockedVaultRemedy(where: string): string {
  *  as in the broker), and last `ask`: the terminal prompt on an interactive
  *  run. A passphrase typed there serves the rest of this process (the
  *  session passphrase) and is remembered like `secrets unlock`'s, so the
- *  next command does not ask again either. A failure names the secret and the
- *  fix. */
+ *  next command does not ask again either.
+ *
+ *  A passphrase that does not open the vault is a QUESTION, not a dead end:
+ *  as the broker does (upstream.ts turns it into a typed prompt), it falls
+ *  through to `ask` rather than failing, so a stale YAW_MCP_VAULT_PASSPHRASE
+ *  does not make an interactive run unrecoverable. Only the two failures no
+ *  passphrase can answer -- a damaged check marker and a damaged passphrase
+ *  slot -- are raised where they are found. */
 async function readVaultSecret(
   name: string,
   home: string,
@@ -1358,11 +1367,19 @@ async function readVaultSecret(
     }
   }
   if (!key) key = await recallVaultUnlock(path, vault);
-  if (!key && wrong !== null) throw wrong;
   if (!key) {
     const typed = ask ? await ask(name) : null;
     if (typed === "cancelled") throw new PassphraseCancelledError("cancelled at the vault passphrase prompt.");
     if (typed === null) {
+      // Nothing could ask. A passphrase that was available and did NOT open
+      // the vault is the more useful thing to report -- telling the user to
+      // set YAW_MCP_VAULT_PASSPHRASE is advice they have already taken. The
+      // raw unlock error names neither the secret nor a fix, so both go here.
+      if (wrong !== null) {
+        throw new Error(
+          `the passphrase available to yaw-mcp does not unlock your vault, so the git token in secret "${name}" cannot be read (${(wrong as Error).message}). ${lockedVaultRemedy("for this command")}.`,
+        );
+      }
       throw new Error(
         `the vault is locked, so the git token in secret "${name}" cannot be read. ${lockedVaultRemedy("for this command")}.`,
       );

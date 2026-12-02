@@ -558,7 +558,8 @@ async function offerGitBuild(
   const failed = reports.filter((r) => r.status === "failed" || r.status === "refused" || r.status === "needs-consent");
   for (const r of failed) printErr(`yaw-mcp trust: ${r.error ?? `${r.namespace} did not build`}`);
   if (reports.some((r) => r.status === "cancelled")) {
-    // Ctrl+C at a repo's consent prompt: the builder stopped there.
+    // Ctrl+C at a repo's consent prompt or at the vault passphrase prompt:
+    // the builder stopped there.
     printErr("yaw-mcp trust: Cancelled. The file is approved; build it later with: yaw-mcp sidecars install");
     return 130;
   }

@@ -1374,6 +1374,33 @@ describe("prepareGit", () => {
       expect(r.message).not.toContain("ghp_vaultvalue");
     });
 
+    it("a stale env passphrase is asked about, not fatal, on an interactive run", async () => {
+      // The broker turns a passphrase that does not open the vault into a
+      // prompt (upstream.ts, reason "invalid"); the CLI has to do the same or
+      // a stale YAW_MCP_VAULT_PASSPHRASE makes the command unrecoverable at a
+      // terminal.
+      await seedVault({ GH_READ: "ghp_vaultvalue" });
+      process.env.YAW_MCP_VAULT_PASSPHRASE = "stale-wrong-passphrase";
+      const { r, asked } = await prepareAsking(true, PASS);
+      expect(asked).toEqual(["GH_READ"]);
+      if (!r.ok) throw new Error(r.message);
+      expect(r.run.token?.value).toBe("ghp_vaultvalue");
+    });
+
+    it("a stale env passphrase with nothing to ask names the secret and the fix", async () => {
+      await seedVault({ GH_READ: "ghp_vaultvalue" });
+      process.env.YAW_MCP_VAULT_PASSPHRASE = "stale-wrong-passphrase";
+      const { r } = await prepareAsking(false, PASS);
+      expect(r).toMatchObject({ ok: false, exitCode: 1 });
+      if (r.ok) return;
+      // Not the bare unlock error, which names neither.
+      expect(r.message).toContain(
+        'the passphrase available to yaw-mcp does not unlock your vault, so the git token in secret "GH_READ" cannot be read',
+      );
+      expect(r.message).toContain("Set YAW_MCP_VAULT_PASSPHRASE for this command.");
+      expect(r.message).not.toContain("ghp_vaultvalue");
+    });
+
     it("reads the token from an unlocked vault and marks it for redaction", async () => {
       await seedVault({ GH_READ: "ghp_vaultvalue" });
       process.env.YAW_MCP_VAULT_PASSPHRASE = PASS;

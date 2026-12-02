@@ -493,8 +493,9 @@ function render(value: unknown): string {
  *
  *  Never called with undefined: both callers have already ruled an absent
  *  field out. Not client-config-values.ts's describeValueShape (the
- *  install/doctor wording): an `env` value here can be an object, which that
- *  one would call "a object". */
+ *  install/doctor wording), which says more about a value than an error here
+ *  needs: it counts an array's elements ("an array of 3", "an empty array")
+ *  and its `a ${t}` fallback calls an object "a object". */
 function describeFieldShape(value: unknown): string {
   if (value === null) return "null";
   if (Array.isArray(value)) return "an array";
