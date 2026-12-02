@@ -190,8 +190,11 @@ describe("a verified passphrase the vault later rejects (re-keyed)", () => {
     vi.mocked(connectToUpstream).mockRejectedValue(vaultError("gh", "invalid"));
 
     await priv.activateOne("gh");
+    // The first activate already gave up and booked a failure; clear it, so
+    // the one checked below can only have come from the SECOND call.
+    priv.activationFailures.delete("gh");
     const again = await priv.activateOne("gh");
-    expect(again.message).not.toContain("re-keyed");
+    expect(again.message).toBe('Failed to load "gh": vault locked (invalid)');
     expect(priv.activationFailures.has("gh")).toBe(true);
   });
 });

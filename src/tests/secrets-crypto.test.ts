@@ -39,10 +39,11 @@ afterEach(() => {
 
 describe("LEGACY_KDF is a historical fact, pinned by value", () => {
   it("is exactly the v1 compile-time constant, and frozen", () => {
-    // Every "legacy vault" fixture in the suite derives its key FROM this
-    // constant at test time, so an edit of the literal re-keys the fixtures
-    // along with every real v1 vault and those tests stay green. Only a
-    // literal comparison (and the golden vault in secrets-vault.test.ts)
+    // Most "legacy vault" fixtures in the suite derive their key FROM this
+    // constant at test time, so an edit of the literal re-keys them along
+    // with every real v1 vault and those tests stay green. Only a literal
+    // comparison (and the golden v1 vaults written outside the module: the
+    // inline one in secrets-vault.test.ts and fixtures/vault-v1.json)
     // notices. THESE VALUES MUST NEVER CHANGE -- see the constant's doc.
     expect(LEGACY_KDF).toEqual({ N: 32768, r: 8, p: 1 });
     expect(Object.isFrozen(LEGACY_KDF)).toBe(true);

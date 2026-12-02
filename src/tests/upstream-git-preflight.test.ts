@@ -253,4 +253,22 @@ describe("failed-build tail quoting", () => {
     expect(record?.tail).toContain("\n...\n");
     expect(record?.tail.length).toBeLessThan(700); // 600 + the elision marker
   });
+
+  it("normalizes CRLF, lone CR and tabs instead of turning them into '?'", async () => {
+    // A build on Windows writes CRLF. The printable-ASCII filter used to run
+    // first and render every line ending as `?` and every tab indent as `?`.
+    mkdirSync(join(home, ".yaw-mcp", "git", "acme_tools"), { recursive: true });
+    writeFileSync(
+      gitFailedPath("acme_tools", COMMIT, home),
+      JSON.stringify({
+        commit: COMMIT,
+        at: "2026-11-04T00:00:00Z",
+        step: "build",
+        tail: "error TS2304: cannot find name\r\n\tat src/a.ts:1\r\nold mac line\rlast é\r\n",
+      }),
+    );
+    const record = await readGitFailedRecord(gitFailedPath("acme_tools", COMMIT, home));
+    // Non-ASCII is still replaced; only the whitespace is spared.
+    expect(record?.tail).toBe("error TS2304: cannot find name\n  at src/a.ts:1\nold mac line\nlast ?");
+  });
 });

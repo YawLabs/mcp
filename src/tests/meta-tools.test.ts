@@ -262,6 +262,18 @@ describe("mcp_connect_exec description matches what handleExec does", () => {
     expect(d).toContain("a server-cap refusal is only knowable when the step is reached");
   });
 
+  it("says a bare tool name only one server has is accepted (#232)", () => {
+    // Drift tripwire for resolveToolInput: discover shows a server's own tool
+    // names, and handleExec resolves such a name when exactly one server has
+    // it (an ambiguous one is refused with the candidates named).
+    expect(META_TOOLS.exec.description).toContain(
+      "Each `tool` is a namespaced name, or a bare one only one server has",
+    );
+    expect(META_TOOLS.exec.inputSchema.properties.steps.items.properties.tool.description).toContain(
+      "or a bare one only one server has",
+    );
+  });
+
   it("declares the step item schema closed so a misspelled `arguments` key is not silently legal", () => {
     // Without this a step written as {tool, arguments:{...}} reads as a legal
     // extension and dispatches the tool with no arguments at all.

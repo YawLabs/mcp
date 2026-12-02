@@ -1,6 +1,6 @@
 import { scrubForWarning } from "./health-score.js";
 import { log } from "./logger.js";
-import { LITE_META_TOOL_NAMES, META_TOOLS } from "./meta-tools.js";
+import { LITE_META_TOOL_NAMES, META_TOOL_NAMES, META_TOOLS } from "./meta-tools.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "./types.js";
 import { resolveTimeoutEnv } from "./upstream.js";
 
@@ -354,6 +354,68 @@ export function buildToolRoutes(
   }
 
   return routes;
+}
+
+/** What a tool name a caller typed resolves to. */
+export type ToolInputResolution =
+  | { kind: "route"; wire: string }
+  | { kind: "ambiguous"; candidates: string[] }
+  | { kind: "unknown" };
+
+/** Resolve the tool name a caller passed to exec or tools/call to the wire
+ *  name it routes under. The served name is always `${namespace}_${upstream}`,
+ *  but discover's `known tools:` line and a server's own docs name the BARE
+ *  upstream tool (puppeteer's own tools are already called
+ *  `puppeteer_navigate`, served as `puppeteer_puppeteer_navigate`), so a model
+ *  that passes the name it was shown hit "Unknown tool" (#232).
+ *
+ *  A known route always wins unchanged, so no served name ever shifts meaning.
+ *  Otherwise `name` is taken as an INPUT ALIAS: the upstream name of a tool in
+ *  exactly one server's live or cached tool list (`inventory`: namespace ->
+ *  upstream tool names, the same sets buildToolRoutes builds from). It
+ *  resolves only when that server's wire name is a route of that server; two
+ *  or more owners are ambiguous and resolve to nothing, so a name that means
+ *  two tools never silently picks one. Callers run every deny check on the
+ *  RESOLVED wire name, so an alias cannot step around blockedTools.
+ *
+ *  Two more cases are left unresolved, so they take exactly the path they
+ *  took before aliases existed:
+ *
+ *  - The wire name is one of yaw-mcp's own meta-tool names (namespace
+ *    `mcp_connect` + tool `health`). The meta-tool shadows that route on every
+ *    entry point, so nothing could reach the upstream tool by its wire name;
+ *    an alias must not open a back door to it. Such a server is not counted
+ *    as an owner at all, so it is never named as an ambiguity candidate.
+ *  - The name starts with `<N>_` for an installed namespace N (`installed`:
+ *    every configured namespace, active or not and whatever the profile
+ *    allows, plus anything connected) that does not own it. `git_status` is the
+ *    served name of git's `status`, even while git's tools are not known yet;
+ *    resolving it to another server that happens to have an upstream tool
+ *    literally named git_status would call the wrong server, and would skip
+ *    the deferred-route / pre-warm handling the name was meant for. */
+export function resolveToolInput(
+  name: string,
+  routes: Map<string, ToolRoute>,
+  inventory: Iterable<[namespace: string, upstreamNames: readonly string[]]>,
+  installed: Iterable<string> = [],
+): ToolInputResolution {
+  if (routes.has(name)) return { kind: "route", wire: name };
+  const owners: string[] = [];
+  for (const [namespace, upstreamNames] of inventory) {
+    // Cast: META_TOOL_NAMES is typed over the literal meta-tool names. An
+    // owner whose wire name is a meta-tool's is no owner: its tool is
+    // unreachable, so it is neither a resolution nor a candidate to name.
+    if ((META_TOOL_NAMES as Set<string>).has(`${namespace}_${name}`)) continue;
+    if (upstreamNames.includes(name) && !owners.includes(namespace)) owners.push(namespace);
+  }
+  if (owners.length === 0) return { kind: "unknown" };
+  for (const namespace of installed) {
+    if (!owners.includes(namespace) && name.startsWith(`${namespace}_`)) return { kind: "unknown" };
+  }
+  if (owners.length > 1) return { kind: "ambiguous", candidates: owners.map((ns) => `${ns}_${name}`).sort() };
+  const wire = `${owners[0]}_${name}`;
+  if (routes.get(wire)?.namespace === owners[0]) return { kind: "route", wire };
+  return { kind: "unknown" };
 }
 
 /** One resources/list entry as this proxy publishes it. `title` and `_meta`

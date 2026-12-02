@@ -385,16 +385,17 @@ describe("runSecrets set -- servers that reference the name", () => {
 
     // Existing vault, a new name: no consumers notice -- only the loader's
     // own warning about the file, which used to go to process.stderr through
-    // the logger and now arrives on io.err.
+    // the logger and now arrives on io.err. Its exact wording is pinned in
+    // secrets-cmd-bundles-warnings.test.ts; here it only has to be that one
+    // line.
     io.out.mockReset();
     io.err.mockReset();
     lock();
     expect(await set("OTHER")).toBe(0);
     expect(outText()).toBe('Stored secret "OTHER".\n');
     err = errText();
-    expect(err).toBe(
-      `yaw-mcp secrets: warning -- bundles.json is not valid JSON; ignoring (${bundlesPath()}; at line 1, column 3).\n`,
-    );
+    expect(err.trimEnd().split("\n")).toHaveLength(1);
+    expect(err).toContain(`bundles.json is not valid JSON; ignoring (${bundlesPath()}`);
 
     io.out.mockReset();
     io.err.mockReset();

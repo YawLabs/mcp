@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CURRENT_OS } from "../install-targets.js";
 import {
+  classifyNpxLaunch,
   compareVersions,
   createProbeCollector,
   describeNodeFlagRefusal,
@@ -19,7 +20,6 @@ import {
   nodeLaunchKind,
   npmCacheDir,
   npxCacheNodeModules,
-  npxSpec,
   npxSpecIndex,
   npxUnderNode,
   OAM_HOSTABLE_NODE_BOOLEAN_FLAGS,
@@ -1277,7 +1277,10 @@ describe("npxUnderNode", () => {
     }
   });
 
-  it("an injected call never writes the memo", () => {
+  // Every memo test below (write, read, evict, PER PATH, the Path/PATH fold)
+  // goes through callAsOamBroker or the same defaulted shape, so it needs a
+  // Windows host for the same real-existsSync reason as the two above.
+  winHostOnly("an injected call never writes the memo", () => {
     // The WRITE half of the opts guard: an injected call (exists injected --
     // the one opt that cannot default in a test, since the memo engages only
     // when EVERY opt is defaulted) against fixture A must not seed the memo,
@@ -1305,38 +1308,53 @@ describe("npxUnderNode", () => {
     }
   });
 
-  it("an injected call never reads the memo", () => {
-    // Prime the memo through the memo shape (fixture A; the beforeEach started
-    // it cold, so the prime's fresh walk seeds it with A). Then inject
-    // everything and point at fixture B: the rewrite must come back as B's
-    // node + cli. A's paths would mean the memo answered -- exactly the
-    // failure an injected opt must never reach, and what makes this test go
-    // RED if the opts guard is dropped from the memo read.
-    const fxA = nodeInstall();
-    const fxB = nodeInstall();
+  winHostOnly("an injected call never reads the memo", () => {
+    // Prime the memo through the memo shape, then remove node.exe so a FRESH
+    // walk over that same PATH finds nothing (the memo-proof trick above). An
+    // injected call on the SAME PATH -- same memo key -- must resolve fresh
+    // and come back bare npx; the rewrite would mean the memo answered it.
+    // Same key on purpose: a different PATH misses the memo whether or not
+    // the read is guarded, and proves nothing.
+    const fx = nodeInstall();
     try {
-      expect(callAsOamBroker(dirname(fxA.nodeBin), "npx", npxArgs)).toEqual({
-        command: winNormalize(fxA.nodeBin, "win32"),
-        args: [winNormalize(fxA.cli, "win32"), ...npxArgs],
-      });
+      expect(callAsOamBroker(dirname(fx.nodeBin), "npx", npxArgs).command).toBe(winNormalize(fx.nodeBin, "win32"));
+      rmSync(fx.nodeBin);
       expect(
         npxUnderNode("npx", npxArgs, {
           platform: "win32",
           execPath: oamExec,
-          env: fxB.env,
-          exists: (p) => p === winNormalize(fxB.cli, "win32"),
+          env: { PATH: dirname(fx.nodeBin), PATHEXT: ".com;.exe" },
+          exists: (p) => p === winNormalize(fx.cli, "win32"),
         }),
-      ).toEqual({
-        command: winNormalize(fxB.nodeBin, "win32"),
-        args: [winNormalize(fxB.cli, "win32"), ...npxArgs],
-      });
+      ).toEqual({ command: "npx", args: npxArgs });
     } finally {
-      fxA.cleanup();
-      fxB.cleanup();
+      fx.cleanup();
     }
   });
 
-  it("memoizes PER PATH: two servers whose envs disagree resolve independently", () => {
+  winHostOnly("an injected call never evicts a memo entry", () => {
+    // The revalidation's DELETE is memo access too: an injected `exists`
+    // answering false for everything must not drop the production entry it
+    // shares a key with. Prime, remove node.exe (so only a memo hit can still
+    // answer the rewrite), run the injected call, then the memo shape again:
+    // the entry must still be there.
+    const fx = nodeInstall();
+    try {
+      expect(callAsOamBroker(dirname(fx.nodeBin), "npx", npxArgs).command).toBe(winNormalize(fx.nodeBin, "win32"));
+      rmSync(fx.nodeBin);
+      npxUnderNode("npx", npxArgs, {
+        platform: "win32",
+        execPath: oamExec,
+        env: { PATH: dirname(fx.nodeBin), PATHEXT: ".com;.exe" },
+        exists: () => false,
+      });
+      expect(callAsOamBroker(dirname(fx.nodeBin), "npx", npxArgs).command).toBe(winNormalize(fx.nodeBin, "win32"));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  winHostOnly("memoizes PER PATH: two servers whose envs disagree resolve independently", () => {
     // The memo is keyed by the env's PATH (#230), not process-global: server A
     // pins node 18 on its PATH, server B uses the broker's default. A keyless
     // memo would answer the second server with the first server's node.
@@ -1357,7 +1375,7 @@ describe("npxUnderNode", () => {
     }
   });
 
-  it("one memo entry per PATH whatever spelling the key arrives under (Path/PATH fold)", () => {
+  winHostOnly("one memo entry per PATH whatever spelling the key arrives under (Path/PATH fold)", () => {
     // Windows delivers the variable as `Path`, mergeChildEnv emits `PATH`, and
     // a hand-built env could carry either (or lowercase). npxMemoKey folds the
     // spellings to one, so a broker started with `Path` and a server merged to
@@ -1555,8 +1573,9 @@ describe("rewriteForOam", () => {
       "--env-file-if-exists=.env",
     ];
     it("lists exactly the allowlist, so adding an unverified flag fails here", () => {
-      // An addition must land in `hostable` (and so in the real-oam contract
-      // test) or this fails; only a removal was caught before.
+      // An addition must land in `hostable` or this fails; only a removal was
+      // caught before. The real-oam contract test keeps its own list, pinned
+      // against the same allowlist by its never-skipped coverage case.
       const names = new Set(hostable.map((f) => f.split("=")[0]));
       expect([...names].sort()).toEqual(
         [...OAM_HOSTABLE_NODE_BOOLEAN_FLAGS, ...OAM_HOSTABLE_NODE_VALUE_FLAGS.keys()].sort(),
@@ -2737,11 +2756,12 @@ describe("npmCacheDir", () => {
   });
 });
 
-describe("npxSpecIndex / npxSpec", () => {
-  // One rule, three callers: rewriteForOam plus the two collectors in
-  // sidecars-cmd that PARTITION the same server set into installed/skipped. The
-  // rule used to be written twice more, in a whole-list-filter shape whose argv
-  // half was the 0.74.2 bug (a server's own trailing `--yes` was eaten).
+describe("npxSpecIndex / classifyNpxLaunch", () => {
+  // One rule, reached through classifyNpxLaunch by both rewrites, doctor's
+  // report and the three sidecars-cmd collectors that PARTITION the same server
+  // set into installed/skipped. The rule used to be written twice more, in a
+  // whole-list-filter shape whose argv half was the 0.74.2 bug (a server's own
+  // trailing `--yes` was eaten).
 
   it("finds the first argument npx does not consume itself", () => {
     expect(npxSpecIndex(["-y", "@yawlabs/fetch-mcp@latest"])).toBe(1);
@@ -2766,10 +2786,35 @@ describe("npxSpecIndex / npxSpec", () => {
   it("refuses a leading flag yaw-mcp does not parse", () => {
     // `npx --package x -- y` and friends: the first survivor is a flag, not a
     // package name, and treating it as one would install a nonsense dependency.
-    expect(npxSpec(["--package", "x"])).toBeNull();
-    expect(npxSpec(["-y", "-p", "x"])).toBeNull();
-    expect(npxSpec([])).toBeNull();
-    expect(npxSpec(["-y", "pkg", "--verbose"])).toBe("pkg");
+    expect(classifyNpxLaunch(["--package", "x"])).toEqual({ kind: "flag-spec", flag: "--package" });
+    expect(classifyNpxLaunch(["-y", "-p", "x"])).toEqual({ kind: "flag-spec", flag: "-p" });
+    expect(classifyNpxLaunch([])).toEqual({ kind: "no-spec" });
+    expect(classifyNpxLaunch(["-y", "pkg", "--verbose"])).toEqual({
+      kind: "hostable",
+      spec: "pkg",
+      pkg: "pkg",
+      wantVersion: null,
+      rest: ["--verbose"],
+    });
+  });
+
+  it("carries the spec as configured on every shape a report quotes", () => {
+    // sidecars-cmd's collectors print and key on the configured spec, so the
+    // classification hands it back rather than leaving them to re-derive it.
+    expect(classifyNpxLaunch(["-y", "./local-server"])).toEqual({ kind: "non-registry-spec", spec: "./local-server" });
+    expect(classifyNpxLaunch(["-y", "pkg@^1.2.3"])).toEqual({
+      kind: "version-range",
+      spec: "pkg@^1.2.3",
+      pkg: "pkg",
+      range: "^1.2.3",
+    });
+    expect(classifyNpxLaunch(["@scope/pkg@1.2.3", "--yes"])).toEqual({
+      kind: "hostable",
+      spec: "@scope/pkg@1.2.3",
+      pkg: "@scope/pkg",
+      wantVersion: "1.2.3",
+      rest: ["--yes"],
+    });
   });
 });
 
@@ -3454,20 +3499,6 @@ describe("probeOam timeout", () => {
     }
   });
 
-  it("falls back to node when the probe times out", async () => {
-    // The spawn's deadline rejects with `code: "ETIMEDOUT"` -- the shape
-    // execFileSync used to throw, kept so probeOam's catch is unchanged -- and
-    // that catch must produce the same result as "oam is not installed".
-    const probe = await probeOam(async () => {
-      const err = new Error("spawnSync oam ETIMEDOUT") as Error & { code?: string };
-      err.code = "ETIMEDOUT";
-      throw err;
-    });
-    expect(probe.bin).toBeNull();
-    expect(probe.version).toBeNull();
-    expect(probe.belowMin).toBe(false);
-  });
-
   it("leaves an opted-in server on its original node/npx command after a timeout", async () => {
     const probe = await probeOam(async () => {
       const err = new Error("spawnSync oam ETIMEDOUT") as Error & { code?: string };
@@ -3509,7 +3540,9 @@ describe("probeOam timeout", () => {
 
   it("falls back only after the retry times out as well, and stops there", async () => {
     // Exactly one retry: a wedged binary costs two probe windows, not an
-    // unbounded run of them.
+    // unbounded run of them. The spawn's deadline rejects with `code:
+    // "ETIMEDOUT"` -- the shape execFileSync used to throw, kept so probeOam's
+    // catch is unchanged -- and the fallback is node, like an absent oam.
     let calls = 0;
     const probe = await probeOam(async () => {
       calls++;
@@ -3519,6 +3552,8 @@ describe("probeOam timeout", () => {
     });
     expect(calls).toBe(2);
     expect(probe.bin).toBeNull();
+    expect(probe.version).toBeNull();
+    expect(probe.belowMin).toBe(false);
     expect(probe.failure).toBe("timeout");
   });
 
@@ -3602,18 +3637,9 @@ describe("probeOam timeout diagnostics", () => {
     expect(lines.filter((l) => l.level === "warn")).toEqual([]);
   });
 
-  it("stays silent when oam is simply not installed", async () => {
-    // ENOENT is the routine node-only setup; logging it would be noise on
-    // every machine without oam.
-    const lines = await captureStderr(() =>
-      probeOam(async () => {
-        const err = new Error("spawnSync oam ENOENT") as Error & { code?: string };
-        err.code = "ENOENT";
-        throw err;
-      }),
-    );
-    expect(lines).toEqual([]);
-  });
+  // "Stays silent when oam is simply not installed" lives in
+  // oam-spawn-probe-log.test.ts, which asserts it at DEBUG level (so nothing
+  // at all is logged) along with the unclassified failure fields.
 
   it("warns when the probe fails for any reason other than 'not installed'", async () => {
     // A present-but-broken oam -- exits non-zero on --version, is killed by a
@@ -3812,7 +3838,7 @@ describe("MIN_OAM_VERSION freshness floor", () => {
   /** The ratchet. ONE literal, and the title is built from it, so the two
    *  cannot say different numbers -- the title used to name 0.13.0 while the
    *  body asserted 0.13.1. */
-  const FLOOR = "0.22.0";
+  const FLOOR = "0.23.0";
 
   it(`is at least ${FLOOR} (bump this literal when you bump the floor)`, () => {
     // POLICY (see the constant's doc): the floor is the last oam release the

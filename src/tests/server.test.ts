@@ -983,6 +983,10 @@ describe("ConnectServer", () => {
       expect(text).toContain("Overlapping tools (same bare name in multiple servers):");
       expect(text).toContain("read_file — available in: fs, github");
       expect(text).toContain("use mcp_connect_dispatch to disambiguate");
+      // Each overlap is also refused as ambiguous by exec and tools/call
+      // (#232, which also count cached servers), so the block says what to
+      // pass instead.
+      expect(text).toContain("A bare name listed here is ambiguous: call it by its full <namespace>_<tool> name.");
     });
 
     it("suppresses the overlaps block when no bare names collide", () => {

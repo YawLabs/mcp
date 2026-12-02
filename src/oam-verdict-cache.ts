@@ -8,7 +8,12 @@
 // and each of those hosted its sidecars on node for the rest of its life. The
 // answer it was waiting for never changes for a given binary, so it is asked
 // once per binary and remembered here; a self-update or a different OAM_BIN
-// changes the identity and is probed afresh.
+// changes the identity and is probed afresh. Two bounds cover the case where
+// the identity does NOT change -- PATH resolving to a wrapper or shim whose
+// bytes stay put while the runtime behind it is updated: an entry lapses after
+// OAM_VERDICT_MAX_AGE_MS, and the caller (oam-spawn.ts probeOam) never trusts a
+// cached answer below MIN_OAM_VERSION, so an update is noticed on the next
+// launch rather than the next day.
 //
 // What is stored is only what a CLEAN `--version` exit printed (the parsed
 // version, or null when nothing version-shaped came out). Timeouts, non-zero
@@ -110,14 +115,27 @@ function keyOf(p: string): string {
   return process.platform === "win32" ? p.toLowerCase() : p;
 }
 
+/** How long a verdict stands even while the identity still matches. The
+ *  identity is the file PATH resolves to, and that is not always the runtime:
+ *  a wrapper script or a shim whose own bytes never change keeps the same
+ *  size and mtime across `oam self-update` (or a downgrade) of the binary it
+ *  execs, so without an age bound a stale answer would stand forever. A day
+ *  keeps the cold-start saving (one probe per binary per day, not per launch)
+ *  while bounding how long such a shim can be described wrongly. */
+export const OAM_VERDICT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 /**
  * The remembered `--version` answer for this exact binary: a version string,
  * null for "exited cleanly with nothing parsable", or undefined for a miss.
+ * An entry older than OAM_VERDICT_MAX_AGE_MS -- or one whose probedAt does not
+ * parse, or lies in the future -- is a miss: the next write replaces it.
  */
-export function readOamVerdict(id: OamBinaryIdentity): string | null | undefined {
+export function readOamVerdict(id: OamBinaryIdentity, now: number = Date.now()): string | null | undefined {
   if (isPersistenceDisabled()) return undefined;
   const entry = readFileEntries()[keyOf(id.path)];
   if (!entry || entry.size !== id.size || entry.mtimeMs !== id.mtimeMs) return undefined;
+  const age = now - Date.parse(entry.probedAt);
+  if (!(age >= 0 && age <= OAM_VERDICT_MAX_AGE_MS)) return undefined;
   return entry.version;
 }
 

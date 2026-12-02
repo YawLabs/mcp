@@ -2451,3 +2451,327 @@ describe("ConnectServer.start() -- the 2026-07-28 session", () => {
     });
   });
 });
+
+describe("ConnectServer -- a bare upstream tool name routes (#232)", () => {
+  // puppeteer's own tools are already called puppeteer_navigate etc., and the
+  // served name is always `${namespace}_${upstream}`, so the wire name is
+  // puppeteer_puppeteer_navigate. discover's `known tools:` line shows the
+  // bare name, and exec / tools/call used to answer "Unknown tool" for it --
+  // even for a cached-but-unloaded server exec promises to load on first use.
+  const learnedAt = Date.now() - 60_000;
+
+  function writeCache(toolCache: Record<string, string[]>): void {
+    writeState({
+      version: 2,
+      savedAt: Date.now(),
+      learning: {},
+      packHistory: [],
+      toolCache: Object.fromEntries(
+        Object.entries(toolCache).map(([ns, names]) => [ns, { tools: names.map((name) => ({ name })), learnedAt }]),
+      ),
+    });
+  }
+
+  /** Every upstream answers with its namespace and the upstream tool name it
+   *  was asked for, so a test can see which tool a call really reached. */
+  function echoUpstreams(toolsByNs: Record<string, string[]>): void {
+    vi.mocked(connectToUpstream).mockImplementation((async (config: UpstreamServerConfig) => {
+      const conn = fakeConnection(config, toolsByNs[config.namespace] ?? []);
+      (conn.client as { callTool: unknown }).callTool = vi.fn(async (req: { name: string }) => ({
+        content: [{ type: "text", text: `${config.namespace} ran ${req.name}` }],
+      }));
+      return conn;
+    }) as unknown as typeof connectToUpstream);
+  }
+
+  const PUPPETEER = ["puppeteer_navigate", "puppeteer_screenshot"];
+
+  it("discover names a tool that routes, exec loads the cached server on the bare name, and tools/call takes both", async () => {
+    writeBundles(synthHome, [serverEntry("puppeteer")]);
+    writeCache({ puppeteer: PUPPETEER });
+    echoUpstreams({ puppeteer: PUPPETEER });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    expect(spawnedNamespaces()).toEqual([]);
+
+    // discover still lists the server's own names, and its footer names the
+    // wire form with a worked example that is a real route.
+    const discover = priv.handleDiscover().content[0].text as string;
+    expect(discover).toContain("known tools: puppeteer_navigate, puppeteer_screenshot");
+    expect(discover).toContain("call one as <namespace>_<tool> (e.g. puppeteer_puppeteer_navigate)");
+    expect(priv.toolRoutes.get("puppeteer_puppeteer_navigate")).toMatchObject({ deferred: true });
+
+    // exec on the bare name discover showed: the cached server loads on first
+    // use and the upstream's own puppeteer_navigate runs.
+    const res = await priv.handleToolCall("mcp_connect_exec", {
+      steps: [{ id: "a", tool: "puppeteer_navigate", args: {} }],
+    });
+    const parsed = JSON.parse(res.content[0].text);
+    expect(parsed.ok).toBe(true);
+    expect(JSON.stringify(parsed)).toContain("puppeteer ran puppeteer_navigate");
+    expect(spawnedNamespaces()).toEqual(["puppeteer"]);
+
+    // After the load, tools/call through the real handler takes the wire name
+    // and the bare alias alike, and both reach the same upstream tool.
+    const call = priv.server._requestHandlers.get("tools/call");
+    const ctx = { mcpReq: { requestState: () => undefined } };
+    for (const name of ["puppeteer_puppeteer_screenshot", "puppeteer_screenshot"]) {
+      const out = await call({ method: "tools/call", params: { name, arguments: {} } }, ctx);
+      expect(out.isError).toBeFalsy();
+      expect(out.content[0].text).toBe("puppeteer ran puppeteer_screenshot");
+    }
+    // The served names did not move.
+    expect(priv.toolRoutes.has("puppeteer_puppeteer_navigate")).toBe(true);
+    expect(priv.toolRoutes.has("puppeteer_navigate")).toBe(false);
+  });
+
+  it("refuses a bare name two servers have, naming both wire names, and loads neither", async () => {
+    writeBundles(synthHome, [serverEntry("a"), serverEntry("b")]);
+    writeCache({ a: ["shared_tool", "only_a"], b: ["shared_tool"] });
+    echoUpstreams({ a: ["shared_tool", "only_a"], b: ["shared_tool"] });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+
+    const res = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "shared_tool", args: {} }] });
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toBe(
+      'exec: step "0": Tool "shared_tool" is ambiguous: more than one server has a tool by that name. Call it by its full name: a_shared_tool, b_shared_tool. No step ran.',
+    );
+    const direct = await priv.handleToolCall("shared_tool", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain("Call it by its full name: a_shared_tool, b_shared_tool.");
+    expect(spawnedNamespaces()).toEqual([]);
+
+    // A name only one of them has still resolves.
+    const unique = await priv.handleToolCall("only_a", {});
+    expect(unique.isError).toBeFalsy();
+    expect(unique.content[0].text).toBe("a ran only_a");
+  });
+
+  it("a blockedTools deny on the wire name also refuses the bare alias, before anything spawns", async () => {
+    writeBundles(synthHome, [serverEntry("puppeteer")]);
+    writeCache({ puppeteer: PUPPETEER });
+    echoUpstreams({ puppeteer: PUPPETEER });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    priv.profile = { path: "/synthetic/config.json", blockedTools: ["puppeteer_puppeteer_navigate"] };
+
+    const viaExec = await priv.handleToolCall("mcp_connect_exec", {
+      steps: [{ tool: "puppeteer_navigate", args: {} }],
+    });
+    expect(viaExec.isError).toBe(true);
+    expect(viaExec.content[0].text).toContain(
+      'exec: step "0": tool "puppeteer_puppeteer_navigate" is blocked by the "blockedTools" list',
+    );
+    const direct = await priv.handleToolCall("puppeteer_navigate", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain('Tool "puppeteer_puppeteer_navigate" is blocked');
+    expect(spawnedNamespaces()).toEqual([]);
+  });
+
+  it("discover's footer example skips a blocked tool", async () => {
+    writeBundles(synthHome, [serverEntry("puppeteer")]);
+    writeCache({ puppeteer: PUPPETEER });
+    echoUpstreams({ puppeteer: PUPPETEER });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    priv.profile = { path: "/synthetic/config.json", blockedTools: ["puppeteer_puppeteer_navigate"] };
+
+    const discover = priv.handleDiscover().content[0].text as string;
+    expect(discover).toContain("puppeteer_navigate [blocked]");
+    expect(discover).toContain("(e.g. puppeteer_puppeteer_screenshot)");
+  });
+
+  it("discover offers no callable example for a server known only from the bundled list", async () => {
+    // github-mcp-server has a bundled fallback list (fallback-tools.ts) that
+    // feeds ranking but never builds a route, so nothing on it can be called
+    // until the server is activated.
+    writeBundles(synthHome, [serverEntry("github", { command: "github-mcp-server", args: [] })]);
+    vi.mocked(connectToUpstream).mockRejectedValue(new Error("no docker here"));
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    expect(priv.toolRoutes.size).toBe(0);
+
+    const discover = priv.handleDiscover("create an issue").content[0].text as string;
+    expect(discover).toContain("• github →");
+    expect(discover).not.toContain("Tool names above are the server's own");
+  });
+
+  it("an alias that flattens to a meta-tool's name resolves nowhere, on tools/call and exec alike", async () => {
+    // The meta-tool shadows mcp_connect_health on every entry point, so the
+    // upstream tool behind it is unreachable by its wire name; the bare alias
+    // must not be a back door to it either.
+    writeBundles(synthHome, [serverEntry("mcp_connect")]);
+    writeCache({ mcp_connect: ["health"] });
+    echoUpstreams({ mcp_connect: ["health"] });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    expect(priv.toolRoutes.get("mcp_connect_health")).toMatchObject({ namespace: "mcp_connect" });
+
+    // Cold: neither path spawns the server.
+    const direct = await priv.handleToolCall("health", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain("Unknown tool: health.");
+    const viaExec = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "health", args: {} }] });
+    expect(viaExec.isError).toBe(true);
+    expect(viaExec.content[0].text).not.toContain("mcp_connect ran");
+    expect(spawnedNamespaces()).toEqual([]);
+
+    // Live: loaded, the upstream tool is still never called through the alias.
+    await priv.handleToolCall("mcp_connect_activate", { server: "mcp_connect" });
+    const callTool = priv.connections.get("mcp_connect").client.callTool;
+    const call = priv.server._requestHandlers.get("tools/call");
+    const ctx = { mcpReq: { requestState: () => undefined } };
+    const live = await call({ method: "tools/call", params: { name: "health", arguments: {} } }, ctx);
+    expect(live.isError).toBe(true);
+    const liveExec = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "health", args: {} }] });
+    expect(liveExec.isError).toBe(true);
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
+  it("a name prefixed by another installed namespace does not resolve to a server that merely has it", async () => {
+    // repo's upstream tool is literally named git_status (served
+    // repo_git_status); git is installed but its tools are not known yet.
+    // git_status is git's served name for `status`, so it must not reach repo.
+    writeBundles(synthHome, [serverEntry("repo"), serverEntry("git")]);
+    writeCache({ repo: ["git_status"] });
+    vi.mocked(connectToUpstream).mockRejectedValue(new Error("not now"));
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    vi.mocked(connectToUpstream).mockClear();
+    echoUpstreams({ repo: ["git_status"] });
+    expect(priv.toolRoutes.get("repo_git_status")).toMatchObject({ namespace: "repo" });
+
+    const direct = await priv.handleToolCall("git_status", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain("Unknown tool: git_status.");
+    const viaExec = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "git_status", args: {} }] });
+    expect(viaExec.isError).toBe(true);
+    expect(JSON.stringify(viaExec)).not.toContain("repo ran");
+    expect(spawnedNamespaces()).toEqual([]);
+
+    // The served name still reaches repo.
+    const served = await priv.handleToolCall("repo_git_status", {});
+    expect(served.content[0].text).toBe("repo ran git_status");
+  });
+
+  it("a name prefixed by a DISABLED server's namespace does not resolve to a server that merely has it", async () => {
+    // git is configured but switched off (isActive: false). On main
+    // git_status was Unknown tool; it must not now reach repo's tool, which
+    // only happens to be spelled that way.
+    writeBundles(synthHome, [serverEntry("repo"), serverEntry("git", { isActive: false })]);
+    writeCache({ repo: ["git_status"] });
+    vi.mocked(connectToUpstream).mockRejectedValue(new Error("not now"));
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    vi.mocked(connectToUpstream).mockClear();
+    echoUpstreams({ repo: ["git_status"] });
+    expect(priv.toolRoutes.get("repo_git_status")).toMatchObject({ namespace: "repo" });
+
+    const direct = await priv.handleToolCall("git_status", {});
+    expect(direct.isError).toBe(true);
+    expect(direct.content[0].text).toContain("Unknown tool: git_status.");
+    const viaExec = await priv.handleToolCall("mcp_connect_exec", { steps: [{ tool: "git_status", args: {} }] });
+    expect(viaExec.isError).toBe(true);
+    expect(JSON.stringify(viaExec)).not.toContain("repo ran");
+    expect(spawnedNamespaces()).toEqual([]);
+  });
+
+  it("tools/call on the bare alias finds the outputSchema advertised for the wire name", async () => {
+    writeBundles(synthHome, [serverEntry("puppeteer")]);
+    writeCache({ puppeteer: PUPPETEER });
+    echoUpstreams({ puppeteer: PUPPETEER });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    await priv.handleToolCall("puppeteer_screenshot", {});
+    const schema = { type: "object", properties: { path: { type: "string" } } };
+    priv.connections
+      .get("puppeteer")
+      .tools.find((t: { name: string }) => t.name === "puppeteer_screenshot").outputSchema = schema;
+
+    expect(priv.advertisedOutputSchema("puppeteer_puppeteer_screenshot")).toBe(schema);
+    expect(priv.advertisedOutputSchema("puppeteer_screenshot")).toBe(schema);
+  });
+
+  /** Upstreams gated per namespace, so a test can land exec while the startup
+   *  pre-warm is still learning one server and has finished another. */
+  function gatedByNamespace(gated: string): { release: () => void; callTool: ReturnType<typeof vi.fn> } {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "ran" }] });
+    vi.mocked(connectToUpstream).mockImplementation((async (config: UpstreamServerConfig) => {
+      if (config.namespace === gated) await gate;
+      const conn = fakeConnection(config, config.namespace === "puppeteer" ? PUPPETEER : ["live"]);
+      (conn.client as { callTool: unknown }).callTool = callTool;
+      return conn;
+    }) as unknown as typeof connectToUpstream);
+    return { release, callTool };
+  }
+
+  it("an alias that only resolves after the pre-warm rebuild meets the deny preflight; no step runs", async () => {
+    // Nothing cached: puppeteer is learned by the pre-warm, which is still
+    // sweeping (slow hangs) when exec arrives, so only exec's own rebuild
+    // makes the alias resolve.
+    writeBundles(synthHome, [serverEntry("puppeteer"), serverEntry("slow")]);
+    const { release, callTool } = gatedByNamespace("slow");
+    const saved = ConnectServer.STARTUP_PREWARM_WAIT_MS;
+    ConnectServer.STARTUP_PREWARM_WAIT_MS = 100;
+    try {
+      const { priv, prewarmed } = await startServer();
+      await vi.waitFor(() => expect(priv.toolCache.has("puppeteer")).toBe(true));
+      priv.profile = { path: "/synthetic/config.json", blockedTools: ["puppeteer_puppeteer_navigate"] };
+      const res = await priv.handleToolCall("mcp_connect_exec", {
+        steps: [
+          { tool: "puppeteer_puppeteer_screenshot", args: {} },
+          { tool: "puppeteer_navigate", args: {} },
+        ],
+      });
+      expect(res.isError).toBe(true);
+      expect(res.content[0].text).toContain(
+        'exec: step "1": tool "puppeteer_puppeteer_navigate" is blocked by the "blockedTools" list',
+      );
+      expect(res.content[0].text).toContain("no step ran.");
+      expect(callTool).not.toHaveBeenCalled();
+      release();
+      await prewarmed;
+    } finally {
+      ConnectServer.STARTUP_PREWARM_WAIT_MS = saved;
+      release();
+    }
+  });
+
+  it("an alias that only resolves after the pre-warm wait meets the deny preflight; no step runs", async () => {
+    // puppeteer is still being learned when exec arrives; the alias's
+    // puppeteer_ prefix names that namespace, so exec waits for the sweep.
+    writeBundles(synthHome, [serverEntry("fast"), serverEntry("puppeteer")]);
+    const { release, callTool } = gatedByNamespace("puppeteer");
+    const { priv, prewarmed } = await startServer();
+    await vi.waitFor(() => expect(priv.toolCache.has("fast")).toBe(true));
+    priv.profile = { path: "/synthetic/config.json", blockedTools: ["puppeteer_puppeteer_navigate"] };
+    const pending = priv.handleToolCall("mcp_connect_exec", {
+      steps: [
+        { tool: "fast_live", args: {} },
+        { tool: "puppeteer_navigate", args: {} },
+      ],
+    });
+    release();
+    const res = await pending;
+    await prewarmed;
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toContain(
+      'exec: step "1": tool "puppeteer_puppeteer_navigate" is blocked by the "blockedTools" list',
+    );
+    expect(callTool).not.toHaveBeenCalled();
+  });
+});

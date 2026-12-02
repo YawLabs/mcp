@@ -14,6 +14,9 @@ import {
 const FENCE_OPEN = "<<<BEGIN UPSTREAM SERVER TEXT";
 const FENCE_CLOSE = "<<<END UPSTREAM SERVER TEXT";
 const BROKER_VOICE = "[yaw-mcp]";
+/** The module's cut notice (ASCII, so its length is its byte count). Spelled
+ *  here for the same reason as the markers above: it is private on purpose. */
+const CUT_NOTICE = "\n[cut: the server sent more than the instructions ceiling allows]";
 
 describe("sanitizeUpstreamInstructions", () => {
   it("passes ordinary guidance through unchanged", () => {
@@ -166,14 +169,14 @@ describe("sanitizeUpstreamInstructions", () => {
   });
 
   it("bounds the length and says so in the payload", () => {
-    const clean = sanitizeUpstreamInstructions("A".repeat(MAX_UPSTREAM_INSTRUCTIONS_BYTES * 3));
+    const clean = sanitizeUpstreamInstructions("A".repeat(MAX_UPSTREAM_INSTRUCTIONS_BYTES * 3)) ?? "";
 
-    // The cut notice rides along, so the bound is a little over the ceiling by
-    // design -- announcing the cut beats a silent truncation that reads to a
-    // model as a complete document.
-    expect(clean).toContain("[cut: the server sent more than the instructions ceiling allows]");
-    expect(clean?.startsWith("A".repeat(MAX_UPSTREAM_INSTRUCTIONS_BYTES))).toBe(true);
-    expect(clean).not.toContain("A".repeat(MAX_UPSTREAM_INSTRUCTIONS_BYTES + 1));
+    // The cut is announced -- that beats a silent truncation that reads to a
+    // model as a complete document -- and the notice counts against the
+    // ceiling: the stored value, notice included, is AT the bound, not over.
+    expect(clean.endsWith(CUT_NOTICE)).toBe(true);
+    expect(Buffer.byteLength(clean, "utf8")).toBe(MAX_UPSTREAM_INSTRUCTIONS_BYTES);
+    expect(clean.slice(0, -CUT_NOTICE.length)).toBe("A".repeat(MAX_UPSTREAM_INSTRUCTIONS_BYTES - CUT_NOTICE.length));
   });
 
   it("does not cut text that fits", () => {
@@ -185,8 +188,18 @@ describe("sanitizeUpstreamInstructions", () => {
     // The ceiling counts UTF-8 bytes and these are 3 bytes each, so the cut
     // lands mid-character unless it is boundary-aware. A severed sequence
     // decodes to a replacement char, and a model reads a corrupted final word.
-    const clean = sanitizeUpstreamInstructions("中".repeat(MAX_UPSTREAM_INSTRUCTIONS_BYTES));
+    const clean = sanitizeUpstreamInstructions("中".repeat(MAX_UPSTREAM_INSTRUCTIONS_BYTES)) ?? "";
     expect(clean).not.toContain("\uFFFD");
+    // ...and the bound is in BYTES, not characters: a character-count cut
+    // (2000 of these is 6000 bytes) or no cut at all would still pass the
+    // check above. The kept text is the whole characters that fit in the room
+    // the notice leaves, so it falls short of that room by under one character.
+    expect(clean.endsWith(CUT_NOTICE)).toBe(true);
+    const keptBytes = Buffer.byteLength(clean.slice(0, -CUT_NOTICE.length), "utf8");
+    const room = MAX_UPSTREAM_INSTRUCTIONS_BYTES - CUT_NOTICE.length;
+    expect(keptBytes).toBeLessThanOrEqual(room);
+    expect(keptBytes).toBeGreaterThan(room - 3);
+    expect(Buffer.byteLength(clean, "utf8")).toBeLessThanOrEqual(MAX_UPSTREAM_INSTRUCTIONS_BYTES);
   });
 
   it("returns undefined for nothing, and for text that was only hidden characters", () => {

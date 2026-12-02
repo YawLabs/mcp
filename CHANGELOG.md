@@ -4,6 +4,52 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Changed -- the oam floor moves to 0.23.0**
+
+`npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.23.0 through `oam run` on 2026-12-02 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.22.0. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.
+
+0.23.0 adds no new launch surface: `oam run --help` (and `oam --help`) is byte-identical to 0.22.0's, and the 26-case real-oam contract suite passes on it unchanged, so every flag on the hostable allowlist and every exclusion still holds. What it adds is runtime -- V8 15.0.245.89, upstream 15.0.245.2 plus 180 backported security and stability fixes (so `process.versions.v8` reads `15.0.245.89-oam`, was `15.0.245.2-rusty`), and an event-loop fix that holds V8 tasks and I/O until a timers phase has run (YawLabs/oam#501) -- so the floor moves for those, not to reach a flag.
+
+## 1.2.5
+
+**Fixed -- a tool's own name from discover now routes through exec and tools/call**
+
+A served tool is named `<namespace>_<tool>`, so a server whose own tools already carry its name is served as, for example, `puppeteer_puppeteer_navigate`. `mcp_connect_discover` lists a server's tools by their own names (`puppeteer_navigate`), and passing that name to `mcp_connect_exec` or `tools/call` used to fail with "Unknown tool", even for a cached server that exec says it loads on first use. Both now accept a bare tool name that only one enabled server has (loaded, or cached but not loaded, which is then loaded on first use) and call that server's tool. A bare name that two or more servers have is refused, naming each full name to use instead. A bare name that starts with another installed server's namespace (`git_status` while `git` is still loading, disabled, or blocked by the project profile) is left to that server, and a server whose tool's full name is one of yaw-mcp's own `mcp_connect_*` tools is neither resolved to nor named in that refusal. Served names do not change, and a `blockedTools` entry on the full name also blocks the bare name. discover now ends any listing of tool names with a line giving the `<namespace>_<tool>` form, with an example from the list, and its "Overlapping tools" block says those bare names need the full name.
+
+**Fixed -- an oam brought up to the minimum version is used after the next restart, not a day later**
+
+yaw-mcp remembers each oam binary's `oam --version` answer across processes, keyed on the size and mtime of the file `oam` resolves to on PATH. When that file is a shim or wrapper, it keeps its size and mtime while `oam self-update` replaces the runtime behind it, so a machine told "oam is installed but below the minimum supported version ... restart yaw-mcp" kept the old answer and stayed on node even after the update and the restart. A remembered answer below the minimum is now always asked again, and every remembered answer expires after 24 hours.
+
+**Fixed -- a failed git build's quoted output no longer shows `?` for line endings and tabs**
+
+When a git server's last build failed, the build output quoted in its activation error and in `yaw-mcp doctor` turned each Windows line ending (CR) into a `?` at the end of the line and each tab into a `?`. Line endings are now normalized to LF and a tab to two spaces before other non-printable characters become `?`, and the 600-character cap is applied after that cleanup.
+
+**Fixed -- a cut set of upstream server instructions stays within the 2000-byte ceiling**
+
+Instructions longer than 2000 bytes are cut, and a `[cut: the server sent more than the instructions ceiling allows]` notice is appended. The notice used to be added after cutting to 2000 bytes, so the result went over the ceiling by the notice's length; the text is now cut short enough that text and notice together fit in 2000 bytes.
+
+**Fixed -- doctor no longer reports a version mismatch between two equal versions**
+
+When `state.json` carries its `version` as the wrong type -- the string `"2"` read by a build that expects `2` -- `yaw-mcp doctor` used to print "file is v2, this yaw-mcp reads v2". It now names the value and its type: `file is v"2" (a string), this yaw-mcp reads v2`. A number still prints bare, and a long value is cut at 40 characters.
+
+**Fixed -- `install --list --os <another OS>` no longer reports this machine's files as the other OS's**
+
+`yaw-mcp install --list --os <another OS>` used to mark each of that OS's clients installed or not from files on this machine. It now opens with a `Not inspected:` line saying it read nothing and naming the command to run on that machine, and every row yaw-mcp can configure on that OS reads `not inspected` (a client unavailable there still says `unavailable` / `not supported yet`), the way `uninstall --os <another OS> --dry-run` already worked. Since the preview reads nothing and names each project row `<project folder>/...`, it now refuses `--project-dir` instead of accepting it and changing nothing. In both of those previews, each path is now that client's default file on the other OS (`~/.claude.json`, `~/.codex/config.toml`), even when this machine sets `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or a `CLINE_*` variable. Before, a redirected client's row printed this machine's absolute path under the other OS's name.
+
+**Fixed -- uninstall on macOS no longer drops a `permissions.allow` grant another client still uses**
+
+When `yaw-mcp uninstall` decides whether another client still has its entry and reads the same `settings.json`, it now treats paths that differ only in letter case (`/users/me` and `/Users/me`) as the same file on macOS, as it already did on Windows. Before, such a case mismatch could make it remove a grant that was still in use.
+
+**Fixed -- an install that could not add the permissions grant no longer ends with `Nothing to do`**
+
+When `yaw-mcp install` finds its entry already in place but does not add the `permissions.allow` grant -- the write failed, or `settings.json` changed while install was running -- it now closes with `Nothing written: the <client> (<scope>) entry is already in place, but the ... grant was not added to permissions.allow (see the warning above).` instead of `Nothing to do: ... is already configured.` The exit code is still 0.
+
+**Changed -- `install --all --dry-run` and `uninstall --help` say what they do**
+
+`yaw-mcp install --all --dry-run` now opens with `Dry run: previewing install into N clients...` instead of `Installing into N clients...`. `yaw-mcp uninstall --help` now explains `--force` / `--yes` / `-y` and `--dry-run`, and gives the exit codes: 1 when the prompt is declined, 2 without a TTY and no `--force`, 130 on Ctrl+C, and 0 when there is nothing to remove.
+
+## 1.2.4
+
 **Fixed -- a relative or space-padded `CLAUDE_CONFIG_DIR` no longer gives Claude Code and typed a relative config path**
 
 `CLAUDE_CONFIG_DIR` is now trimmed and resolved to an absolute path the same way as every other variable that moves a client config (`CODEX_HOME`, `CONTINUE_GLOBAL_DIR`, the `CLINE_*` variables, `TYPED_CLI_BUNDLE`). Before this, a relative value such as `CLAUDE_CONFIG_DIR=.claude-work`, or a value with extra spaces around it, gave Claude Code and typed a relative or space-named `.claude.json` / `settings.json` path, which install, doctor and heal then each resolved against their own working directory. A value made only of spaces now counts as unset. A Yaw Mode overlay is still recognised when its `CLAUDE_CONFIG_DIR` is spelled with a trailing `/.` or a `dir/..` segment.
