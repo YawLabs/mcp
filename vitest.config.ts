@@ -36,6 +36,9 @@ const TIMING_SENSITIVE = [
   // Two "stays linear" budgets on the secret scrubber: elapsed time is the
   // only observable for a quadratic regex, so they are measured serialized.
   "src/tests/health-score.test.ts",
+  // The same kind of "stays linear" budget, on detectMissingCredentials's
+  // patterns: seven 100 KB probes, each timed.
+  "src/tests/credentials.test.ts",
   // Spawns the real powershell.exe (DPAPI) against vault-remember.ts's store
   // deadline; in the parallel run the process start alone overran it.
   "src/tests/vault-remember-dpapi.test.ts",

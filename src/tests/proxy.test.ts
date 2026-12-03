@@ -13,6 +13,7 @@ import {
   isRoutingFaultResult,
   type PromptRoute,
   type ResourceRoute,
+  resolveToolInput,
   routePromptGet,
   routeResourceRead,
   routeToolCall,
@@ -496,6 +497,110 @@ describe("buildToolList — cross-namespace name collisions", () => {
     connections.set("ns", conn);
     const tools = buildToolList(connections);
     expect(tools.filter((t) => t.name === metaName)).toHaveLength(1);
+  });
+});
+
+describe("resolveToolInput (#232)", () => {
+  const route = (namespace: string, originalName: string) => ({ namespace, originalName });
+  const routes = new Map([
+    ["puppeteer_puppeteer_navigate", route("puppeteer", "puppeteer_navigate")],
+    ["a_shared", route("a", "shared")],
+    ["b_shared", route("b", "shared")],
+    ["gh_list_prs", route("gh", "list_prs")],
+  ]);
+  const inventory: Array<[string, string[]]> = [
+    ["puppeteer", ["puppeteer_navigate"]],
+    ["a", ["shared"]],
+    ["b", ["shared"]],
+    ["gh", ["list_prs"]],
+  ];
+
+  it("returns a known route unchanged, so a served name never shifts", () => {
+    expect(resolveToolInput("gh_list_prs", routes, inventory)).toEqual({ kind: "route", wire: "gh_list_prs" });
+  });
+
+  it("resolves a bare upstream name only one server has to its wire name", () => {
+    expect(resolveToolInput("puppeteer_navigate", routes, inventory)).toEqual({
+      kind: "route",
+      wire: "puppeteer_puppeteer_navigate",
+    });
+    expect(resolveToolInput("list_prs", routes, inventory)).toEqual({ kind: "route", wire: "gh_list_prs" });
+  });
+
+  it("refuses a bare name two servers have, naming the candidates", () => {
+    expect(resolveToolInput("shared", routes, inventory)).toEqual({
+      kind: "ambiguous",
+      candidates: ["a_shared", "b_shared"],
+    });
+  });
+
+  it("does not resolve a name with no owner, or one whose wire name does not route to its owner", () => {
+    expect(resolveToolInput("nope", routes, inventory)).toEqual({ kind: "unknown" });
+    // "x" is in c's list but c_x has no route (shadowed, or filtered out).
+    expect(resolveToolInput("x", routes, [["c", ["x"]]])).toEqual({ kind: "unknown" });
+  });
+
+  it("does not resolve an alias whose wire name routes to ANOTHER server", () => {
+    // gh's actions_list and gh_actions's list both flatten to gh_actions_list,
+    // and the route went to gh. `list` has the single owner gh_actions, so
+    // resolving it would call gh's actions_list -- a different server's tool.
+    const flattened = new Map([["gh_actions_list", route("gh", "actions_list")]]);
+    expect(
+      resolveToolInput("list", flattened, [
+        ["gh", ["actions_list"]],
+        ["gh_actions", ["list"]],
+      ]),
+    ).toEqual({ kind: "unknown" });
+  });
+
+  it("does not resolve an alias whose wire name is a meta-tool's name", () => {
+    // The meta-tool shadows the route, so the upstream tool is unreachable by
+    // wire name; the alias must not reach it either.
+    const shadowed = new Map([
+      ["mcp_connect_health", route("mcp_connect", "health")],
+      ["mcp_connect_exec", route("mcp", "connect_exec")],
+    ]);
+    expect(resolveToolInput("health", shadowed, [["mcp_connect", ["health"]]])).toEqual({ kind: "unknown" });
+    expect(resolveToolInput("connect_exec", shadowed, [["mcp", ["connect_exec"]]])).toEqual({ kind: "unknown" });
+  });
+
+  it("never names a meta-tool's wire name as a candidate for an ambiguous alias", () => {
+    // mcp_connect_health is yaw-mcp's own health meta-tool, so the
+    // mcp_connect server's upstream `health` is unreachable: it is not an
+    // owner, and `health` resolves to the one server that can be called.
+    const shadowed = new Map([
+      ["mcp_connect_health", route("mcp_connect", "health")],
+      ["other_health", route("other", "health")],
+    ]);
+    expect(
+      resolveToolInput("health", shadowed, [
+        ["mcp_connect", ["health"]],
+        ["other", ["health"]],
+      ]),
+    ).toEqual({ kind: "route", wire: "other_health" });
+    const three = new Map([...shadowed, ["third_health", route("third", "health")]]);
+    expect(
+      resolveToolInput("health", three, [
+        ["mcp_connect", ["health"]],
+        ["other", ["health"]],
+        ["third", ["health"]],
+      ]),
+    ).toEqual({ kind: "ambiguous", candidates: ["other_health", "third_health"] });
+  });
+
+  it("does not resolve a name prefixed by another installed namespace", () => {
+    // repo has an upstream tool literally named git_status; git is installed
+    // but its tools are not known yet, so git_status means git's `status`.
+    const repo = new Map([["repo_git_status", route("repo", "git_status")]]);
+    const inv: Array<[string, string[]]> = [["repo", ["git_status"]]];
+    expect(resolveToolInput("git_status", repo, inv, ["repo", "git"])).toEqual({ kind: "unknown" });
+    // Without git installed it is just repo's tool.
+    expect(resolveToolInput("git_status", repo, inv, ["repo"])).toEqual({ kind: "route", wire: "repo_git_status" });
+    // The owner's own prefix never blocks it: puppeteer_navigate still resolves.
+    expect(resolveToolInput("puppeteer_navigate", routes, inventory, ["puppeteer", "gh", "a", "b"])).toEqual({
+      kind: "route",
+      wire: "puppeteer_puppeteer_navigate",
+    });
   });
 });
 

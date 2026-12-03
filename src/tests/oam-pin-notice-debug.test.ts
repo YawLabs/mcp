@@ -24,8 +24,12 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 
 // Set BEFORE the dynamic import below. A static import of oam-spawn would pull
 // logger.ts in during hoisting, i.e. before this line ever runs.
+// YAW_MCP_LOG_LEVEL is cleared alongside: a recognised one wins over
+// LOG_LEVEL, so an ambient YAW_MCP_LOG_LEVEL=info would hide the debug line.
 const priorLogLevel = process.env.LOG_LEVEL;
+const priorYawLogLevel = process.env.YAW_MCP_LOG_LEVEL;
 process.env.LOG_LEVEL = "debug";
+delete process.env.YAW_MCP_LOG_LEVEL;
 
 const { resetPinnedSidecarLog, resolveNpmEntry } = await import("../oam-spawn.js");
 
@@ -41,6 +45,7 @@ const { resetPinnedSidecarLog, resolveNpmEntry } = await import("../oam-spawn.js
 afterAll(() => {
   if (priorLogLevel === undefined) delete process.env.LOG_LEVEL;
   else process.env.LOG_LEVEL = priorLogLevel;
+  if (priorYawLogLevel !== undefined) process.env.YAW_MCP_LOG_LEVEL = priorYawLogLevel;
 });
 
 describe("pinned-sidecar notice at debug level", () => {

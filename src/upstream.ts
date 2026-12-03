@@ -38,6 +38,7 @@ import {
   loadVault,
   type MalformedSecretRef,
   resolveSecretRefs,
+  SECRET_REF_RE,
   unlock,
   VAULT_CHECK_CORRUPT_ERROR,
   VAULT_SLOT_DAMAGED_ERROR,
@@ -1377,8 +1378,11 @@ export function redactSecretsInOutput(text: string, env: Record<string, string>)
     // back into the marker.
     out = out.replace(new RegExp(escaped, "g"), () => `***${k}***`);
   }
-  // Catch unresolved literals too (defense in depth).
-  out = out.replace(/\$\{secret:([a-zA-Z0-9_.-]+)\}/g, "${secret:***}");
+  // Catch unresolved literals too (defense in depth). The shared SECRET_REF_RE,
+  // not a local copy, so a widened name class is masked here as well; passing
+  // the /g object straight to String.replace is the one sharing secrets-vault
+  // documents as safe (replace zeroes lastIndex before and after).
+  out = out.replace(SECRET_REF_RE, "${secret:***}");
   return out;
 }
 
@@ -1485,7 +1489,10 @@ function quotedFailedTail(tail: string): string {
 
 /** A `.failed` record's step and tail, or null when there is none or it is not
  *  the shape a failed build writes. Printable ASCII and newlines only: the tail
- *  is a build tool's output, and it lands in text a terminal and an LLM read. */
+ *  is a build tool's output, and it lands in text a terminal and an LLM read.
+ *  Line endings and tabs are normalized BEFORE that filter (CR/CRLF to LF, a
+ *  tab to two spaces): a build on Windows writes CRLF, and filtering first put
+ *  a `?` at the end of every quoted line and a `?` run in every indent. */
 export async function readGitFailedRecord(file: string): Promise<{ step: string; tail: string } | null> {
   let parsed: unknown;
   try {
@@ -1496,8 +1503,12 @@ export async function readGitFailedRecord(file: string): Promise<{ step: string;
   if (!parsed || typeof parsed !== "object") return null;
   const { step, tail } = parsed as { step?: unknown; tail?: unknown };
   if (typeof step !== "string" || typeof tail !== "string") return null;
-  const ascii = (s: string): string => s.replace(/[^\n\x20-\x7e]/g, "?");
-  return { step: ascii(step), tail: ascii(quotedFailedTail(tail)) };
+  const ascii = (s: string): string =>
+    s
+      .replace(/\r\n?/g, "\n")
+      .replace(/\t/g, "  ")
+      .replace(/[^\n\x20-\x7e]/g, "?");
+  return { step: ascii(step), tail: quotedFailedTail(ascii(tail)) };
 }
 
 /**

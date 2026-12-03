@@ -249,34 +249,16 @@ export function isRegistrySpec(spec: string): boolean {
  * element is the spec -- the first survivor of a filter is the first non-flag
  * element -- so the copies drifted apart silently rather than loudly.
  *
- * Shared because every reader of an npx launch must answer this identically.
- * rewriteForOam and rewriteNpmToManagedNode call it directly (they also need
- * the index, to slice the server's own args off the tail), as does
- * default-runtime.ts when it describes a server's runtime; npxSpec below wraps
- * it for callers that want only the spec, which is how the collectors in
- * sidecars-cmd.ts reach it. Those collectors PARTITION the same server set
- * into "installed" and "skipped", so a one-sided edit there drops a server
- * from both reports with nothing to say why.
+ * Its one production caller is classifyNpxLaunch, the gate sequence every
+ * reader of an npx launch goes through -- rewriteForOam,
+ * rewriteNpmToManagedNode, default-runtime.ts's runtime report and the
+ * sidecars-cmd.ts collectors. Those collectors PARTITION the same server set
+ * into "installed" and "skipped", so a reader that re-derived the spec on its
+ * own could drop a server from both reports with nothing to say why. Exported
+ * for the tests that pin the head-scan rule directly.
  */
 export function npxSpecIndex(args: readonly string[]): number {
   return args.findIndex((a) => a !== "-y" && a !== "--yes");
-}
-
-/**
- * The package spec of an `npx` launch, or null when there is none or the first
- * unconsumed argument is a flag yaw-mcp does not parse (`--package`, `-p`,
- * `--node-options`, ...). A flag landing here would otherwise be treated as the
- * package name.
- *
- * rewriteForOam does not use this -- it needs the index for the tail slice, and
- * it logs the offending flag at debug -- but it applies the same two rules
- * through npxSpecIndex.
- */
-export function npxSpec(args: readonly string[]): string | null {
-  const idx = npxSpecIndex(args);
-  if (idx === -1) return null;
-  const spec = args[idx];
-  return spec.startsWith("-") ? null : spec;
 }
 
 /**
@@ -314,7 +296,7 @@ export function npxSpec(args: readonly string[]): string | null {
  * floor that is too high costs a fallback, while one that is too low hosts
  * production sidecars on a build the check never ran on.
  */
-export const MIN_OAM_VERSION = "0.22.0";
+export const MIN_OAM_VERSION = "0.23.0";
 
 /** The oam installer one-liners, as oamjs.org publishes them. Both install the
  *  current release, which always satisfies MIN_OAM_VERSION. */
@@ -1409,7 +1391,14 @@ async function probeOamUncached(run: (bin: string) => Promise<string>, generatio
     }
   };
   try {
-    const remembered = identity ? readOamVerdict(identity) : undefined;
+    // A remembered answer BELOW the floor is not trusted: it is re-asked. The
+    // remedy the below-min warn names is `oam self-update` plus a restart, and
+    // a PATH shim or wrapper keeps its identity across that update -- so
+    // serving the old answer would keep this machine on node after the very
+    // fix the user was told to run. Below-min lands on node either way, so the
+    // probe it costs is only ever paid on a machine already off oam.
+    const cached = identity ? readOamVerdict(identity) : undefined;
+    const remembered = typeof cached === "string" && compareVersions(cached, MIN_OAM_VERSION) < 0 ? undefined : cached;
     let version: string | null;
     if (remembered !== undefined) {
       version = remembered;
@@ -1692,10 +1681,11 @@ const HEAP_MB = POSITIVE_INT;
  * Node runtime flags yaw-mcp carries from a `node` launch onto `oam run`, each
  * VERIFIED against a real oam by running `oam run <flag> probe.js` beside
  * `node <flag> probe.js` and comparing what the flag changed. First against
- * oam 0.19.5 (then the floor) on 2026-11-09; re-measured against 0.22.0 (the
- * current floor, its Node-26-target work having reworked both execArgv and
- * the flag tables) on 2026-11-28, with the local node at v26.13.1 -- the
- * parity target oam 0.22.0 pins. On every oam at or above the floor the
+ * oam 0.19.5 (then the floor) on 2026-11-09; re-measured against 0.22.0 (then
+ * the floor, its Node-26-target work having reworked both execArgv and the
+ * flag tables) on 2026-11-28, with the local node at v26.13.1 -- the parity
+ * target oam 0.22.0 pins -- and re-run on 0.23.0 (the floor since 2026-12-02),
+ * where every flag behaved the same. On every oam at or above the floor the
  * oam-runtime-contract test confirms each one is accepted and kept in
  * execArgv. oam accepts more (its NODE_STYLE_FLAGS,
  * crates/oam_cli/src/main.rs); this list is the subset whose behavior matched
@@ -2009,10 +1999,9 @@ export function rewriteForOam(
     // Filtering the whole list also ate a server's own trailing `--yes`, so
     // the oam launch and the npx fallback handed the child different
     // arguments -- the one thing this rewrite promises never to do. The scan
-    // itself lives in npxSpecIndex so sidecars-cmd's two collectors cannot
-    // drift from it, and the gate sequence built on it lives in
-    // classifyNpxLaunch so neither the managed rewrite below nor doctor's
-    // report can drift from this one.
+    // itself lives in npxSpecIndex, and the gate sequence built on it lives in
+    // classifyNpxLaunch, so neither the managed rewrite below, doctor's report
+    // nor sidecars-cmd's three collectors can drift from this one.
     const launch = classifyNpxLaunch(args);
     if (launch.kind === "no-spec") return { command, args };
     if (launch.kind === "flag-spec") {
@@ -2079,22 +2068,26 @@ export type NpxLaunch =
   | { kind: "flag-spec"; flag: string }
   /** A git or path target (`github:owner/repo`, `./local-server`). */
   | { kind: "non-registry-spec"; spec: string }
-  /** A registry package pinned to a version RANGE nothing here can evaluate. */
-  | { kind: "version-range"; pkg: string; range: string }
+  /** A registry package pinned to a version RANGE nothing here can evaluate.
+   *  `spec` is the argv element as configured, for a report to quote. */
+  | { kind: "version-range"; spec: string; pkg: string; range: string }
   /** A registry package, unpinned or pinned exactly: the one shape a rewrite
-   *  may replace with an on-disk entry. `rest` is the server's own argv tail,
-   *  sliced after the spec and never filtered. */
-  | { kind: "hostable"; pkg: string; wantVersion: string | null; rest: string[] };
+   *  may replace with an on-disk entry. `spec` is the argv element as
+   *  configured; `rest` is the server's own argv tail, sliced after the spec and
+   *  never filtered. */
+  | { kind: "hostable"; spec: string; pkg: string; wantVersion: string | null; rest: string[] };
 
 /**
  * The launch-shape gates of an npx argv, in ONE place: npxSpecIndex -> flag
- * spec -> isRegistrySpec -> specConstraint. Three callers consume it --
- * rewriteForOam and rewriteNpmToManagedNode here, and describeLaunchShape in
- * default-runtime.ts (doctor's and `sidecars install`'s report) -- and they
- * have to agree gate for gate, or a server is reported on one runtime and
- * spawned on another. They used to each write the sequence out, sharing only
- * the predicates. Each caller still owns what it does with a refusal (its log
- * line, or its report code), and the disk lookup that follows "hostable".
+ * spec -> isRegistrySpec -> specConstraint. Its callers -- rewriteForOam and
+ * rewriteNpmToManagedNode here, describeLaunchShape in default-runtime.ts
+ * (doctor's and `sidecars install`'s report), and sidecars-cmd.ts's three
+ * collectors (what to install, and the two skip reports) -- have to agree gate
+ * for gate, or a server is reported on one runtime and spawned on another, or
+ * installed into a tree its spawn never reads. They used to each write the
+ * sequence out, sharing only the predicates. Each caller still owns what it
+ * does with a refusal (its log line, its report code, its skip list), and the
+ * disk lookup that follows "hostable".
  *
  * Only -y/--yes are recognized as npx's own flags, and only ahead of the spec
  * (npxSpecIndex), so any other npx flag lands in the spec slot and is reported
@@ -2112,9 +2105,10 @@ export function classifyNpxLaunch(args: readonly string[]): NpxLaunch {
   if (!isRegistrySpec(spec)) return { kind: "non-registry-spec", spec };
   const pkg = packageName(spec);
   const constraint = specConstraint(spec);
-  if (constraint.kind === "range") return { kind: "version-range", pkg, range: constraint.raw };
+  if (constraint.kind === "range") return { kind: "version-range", spec, pkg, range: constraint.raw };
   return {
     kind: "hostable",
+    spec,
     pkg,
     wantVersion: constraint.kind === "exact" ? constraint.version : null,
     rest: args.slice(specIdx + 1),
@@ -3241,13 +3235,16 @@ export function npxUnderNode(
   const defaulted = opts.platform === undefined && opts.execPath === undefined && opts.exists === undefined;
   const memoKey = npxMemoKey(env);
   // Revalidate a memo hit: its npx-cli.js gone means the node install moved or
-  // was removed under the broker -- drop it and resolve fresh.
-  const memoed = npxUnderNodeMemo.get(memoKey);
+  // was removed under the broker -- drop it and resolve fresh. Read (and
+  // evicted) only on the defaulted shape, like the set below: an injected
+  // `exists` answering false would otherwise delete a production entry.
+  let memoed = defaulted ? npxUnderNodeMemo.get(memoKey) : undefined;
   if (memoed !== undefined && !fileExists(memoed.cli)) {
     npxUnderNodeMemo.delete(memoKey);
+    memoed = undefined;
   }
   const found =
-    npxUnderNodeMemo.get(memoKey) ??
+    memoed ??
     (() => {
       const nodeBin = resolveBinAbsolute("node.exe", env, platform);
       if (nodeBin === null) {
