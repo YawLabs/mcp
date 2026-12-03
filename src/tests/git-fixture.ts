@@ -1,13 +1,26 @@
 // Shared fixtures for the git-source suites: an isolated git env, file://
 // bare repos to clone from, and a zero-dependency stdio MCP server package
-// that `npm ci` installs and `npm run build` builds with no network.
+// that `npm ci` installs and `npm run build` builds with no network. Also the
+// package-manager stand-in, the ssh shim and the undeletable-directory hold
+// that more than one suite uses.
 
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  closeSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterAll } from "vitest";
+import { afterAll, beforeAll } from "vitest";
+import type { RunNpmOptions } from "../sidecars-cmd.js";
 
 const tmpRoots: string[] = [];
 
@@ -38,6 +51,42 @@ export function baseEnv(): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith("GIT_")));
 }
 export const ENV: NodeJS.ProcessEnv = { ...baseEnv(), ...GIT_ENV };
+
+/**
+ * Real npm / pnpm / yarn installs in the importing file run under a throwaway
+ * cache, user config and store instead of the developer's (~/.npmrc, the npm
+ * cache and its logs, the yarn cache, the pnpm store). Set on process.env, not
+ * on ENV: the install and build children start from process.env plus a small
+ * overlay (defaultRunNpm), and `env: ENV` reaches only the git children.
+ * Applied for the whole file (beforeAll) and restored after it.
+ */
+export function isolatePackageManagers(): void {
+  const dir = newTmp("git-src-pm-");
+  const userconfig = join(dir, "npmrc");
+  writeFileSync(userconfig, "");
+  const vars: Record<string, string> = {
+    npm_config_cache: join(dir, "npm-cache"),
+    npm_config_userconfig: userconfig,
+    // pnpm's own prefix (pnpm 12 reads no other). Not npm_config_store_dir:
+    // npm 11 warns 'Unknown env config "store-dir"' into every build log.
+    pnpm_config_store_dir: join(dir, "pnpm-store"),
+    YARN_CACHE_FOLDER: join(dir, "yarn-cache"),
+    YARN_GLOBAL_FOLDER: join(dir, "yarn-global"),
+  };
+  const saved: Record<string, string | undefined> = {};
+  beforeAll(() => {
+    for (const [k, v] of Object.entries(vars)) {
+      saved[k] = process.env[k];
+      process.env[k] = v;
+    }
+  });
+  afterAll(() => {
+    for (const k of Object.keys(vars)) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+}
 
 export function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = ENV): string {
   const r = spawnSync("git", args, { cwd, encoding: "utf8", env });
@@ -157,4 +206,87 @@ export function fakeFinishedBuild(
   };
   writeFileSync(`${dir}.built`, JSON.stringify(marker));
   return dir;
+}
+
+/** Stands in for npm: install is a no-op, `run build` does what the fixture's
+ *  build.js does (or fails like a type error, with `failBuild`), and
+ *  `--version` answers. Records every call in `calls`. */
+export function fakePm(calls: string[][], failBuild = false) {
+  return async (args: string[], cwd: string, opts: RunNpmOptions): Promise<number> => {
+    calls.push(args);
+    if (args.includes("--version")) {
+      opts.output?.("10.9.0\n");
+      return 0;
+    }
+    if (args.includes("build")) {
+      if (failBuild) {
+        opts.output?.("error TS2304: cannot find name\n");
+        return 2;
+      }
+      mkdirSync(join(cwd, "dist"), { recursive: true });
+      copyFileSync(join(cwd, "src", "server.js"), join(cwd, "dist", "index.js"));
+    }
+    return 0;
+  };
+}
+
+/** An ssh stand-in for GIT_SSH_COMMAND that serves the bare repos under
+ *  `repo`'s server root: git runs `<cmd> [opts] host "git-upload-pack
+ *  '<path>'"`, and the shim runs upload-pack on `<srv>/<path>`. Returns the
+ *  env to pass: ENV plus the shim. */
+export function sshShimEnv(repo: Repo): NodeJS.ProcessEnv {
+  const srv = join(repo.bare, "..", "..");
+  const shim = join(newTmp("git-src-ssh-"), "ssh-shim.sh");
+  writeFileSync(
+    shim,
+    [
+      "#!/bin/sh",
+      "for last; do :; done",
+      `root='${srv.replace(/\\/g, "/")}'`,
+      `path=\${last#*\\'}`,
+      `path=\${path%\\'}`,
+      "path=${path#/}",
+      'exec git upload-pack "$root/$path"',
+      "",
+    ].join("\n"),
+  );
+  return { ...ENV, GIT_SSH_COMMAND: `sh '${shim.replace(/\\/g, "/")}'`, GIT_SSH_VARIANT: "simple" };
+}
+
+/** holdUndeletable cannot hold here: root ignores directory modes, so the
+ *  read-only directory it relies on off Windows can still be emptied. A case
+ *  that needs a delete to FAIL skips on it. */
+export const CANNOT_HOLD_UNDELETABLE = process.platform !== "win32" && process.geteuid?.() === 0;
+
+/** Make `dir` impossible to delete until the returned release runs: on
+ *  Windows another process holds a file in it open with no sharing (EBUSY,
+ *  as a running server's native addon does); elsewhere the directory is made
+ *  read-only, so its entries cannot be unlinked (not as root: see
+ *  CANNOT_HOLD_UNDELETABLE). */
+export async function holdUndeletable(dir: string): Promise<() => Promise<void>> {
+  const held = join(dir, "held.bin");
+  writeFileSync(held, "x");
+  if (process.platform !== "win32") {
+    chmodSync(dir, 0o555);
+    return async () => chmodSync(dir, 0o755);
+  }
+  const child = spawn(
+    "powershell",
+    ["-NoProfile", "-Command", '$h=[IO.File]::Open($env:HELD,"Open","Read","None"); Start-Sleep 60'],
+    { env: { ...process.env, HELD: held }, stdio: "ignore" },
+  );
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    try {
+      closeSync(openSync(held, "r+"));
+    } catch {
+      break;
+    }
+    if (Date.now() > deadline) throw new Error("could not lock the file");
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return async () => {
+    child.kill();
+    await new Promise((r) => setTimeout(r, 500));
+  };
 }

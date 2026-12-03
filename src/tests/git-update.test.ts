@@ -1,19 +1,4 @@
-// `yaw-mcp update`: real git against file:// bare repos (plus the ssh shim),
-// a package-manager stand-in that performs the fixture's build, and an
-// injected start check, so each case is a few git calls.
-
-import { spawn } from "node:child_process";
-import {
-  chmodSync,
-  closeSync,
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -35,39 +20,24 @@ import { parseJsonc } from "../jsonc.js";
 import { localBundlesPath } from "../local-bundles.js";
 import { CONFIG_DIRNAME, gitBuildDir, gitBuiltPath, gitRoot, userConfigDir } from "../paths.js";
 import { runShare } from "../share-cmd.js";
-import { acquireSidecarsLock, type RunNpmOptions } from "../sidecars-cmd.js";
+import { acquireSidecarsLock } from "../sidecars-cmd.js";
 import { grantTrust, readTrustStore, trustStatusFor } from "../trust.js";
 import { parseUpdateArgs, runUpdate, type UpdateCommandOptions } from "../update-cmd.js";
 import {
+  CANNOT_HOLD_UNDELETABLE,
   ENV,
   fakeFinishedBuild,
+  fakePm,
   git,
+  holdUndeletable,
   makeRepo,
   NPM_FILES,
   newTmp,
   packageJson,
   type Repo,
   SERVER_JS,
+  sshShimEnv,
 } from "./git-fixture.js";
-
-function fakePm(calls: string[][], failBuild = false) {
-  return async (args: string[], cwd: string, opts: RunNpmOptions): Promise<number> => {
-    calls.push(args);
-    if (args.includes("--version")) {
-      opts.output?.("10.9.0\n");
-      return 0;
-    }
-    if (args.includes("build")) {
-      if (failBuild) {
-        opts.output?.("error TS2304: cannot find name\n");
-        return 2;
-      }
-      mkdirSync(join(cwd, "dist"), { recursive: true });
-      copyFileSync(join(cwd, "src", "server.js"), join(cwd, "dist", "index.js"));
-    }
-    return 0;
-  };
-}
 
 let home: string;
 let out: string[];
@@ -768,22 +738,7 @@ describe("update --check", () => {
 
   it("works over ssh:// and scp-form URLs through the user's own GIT_SSH_COMMAND", async () => {
     const repo = makeRepo(NPM_FILES);
-    const srv = join(repo.bare, "..", "..");
-    const shim = join(newTmp("git-upd-ssh-"), "ssh-shim.sh");
-    writeFileSync(
-      shim,
-      [
-        "#!/bin/sh",
-        "for last; do :; done",
-        `root='${srv.replace(/\\/g, "/")}'`,
-        `path=\${last#*\\'}`,
-        `path=\${path%\\'}`,
-        "path=${path#/}",
-        'exec git upload-pack "$root/$path"',
-        "",
-      ].join("\n"),
-    );
-    const env = { ...ENV, GIT_SSH_COMMAND: `sh '${shim.replace(/\\/g, "/")}'`, GIT_SSH_VARIANT: "simple" };
+    const env = sshShimEnv(repo);
     const old = git(repo.work, ["rev-parse", "HEAD"]);
     const scp = "git@forge.example:acme/fx.git";
     const text = bundlesText(scp, old).replace(
@@ -1009,7 +964,12 @@ function projectFile(name: string): { cwd: string; path: string } {
 describe("an untrusted project file is never read for git", () => {
   it("update --check and share refuse it, resolve no vault secret and reach no remote", async () => {
     const { cwd, path } = projectFile("evil");
-    writeFileSync(path, withToken(bundlesText("https://127.0.0.1:9/x.git", "a".repeat(40)), "OPENAI_API_KEY"));
+    // An https URL (a token is asked for only there) that git's insteadOf
+    // sends to a local fixture, so the trusted control below reaches no
+    // network either.
+    const repo = makeRepo(NPM_FILES);
+    const env = aliased(repo, HTTPS);
+    writeFileSync(path, withToken(bundlesText(HTTPS, "a".repeat(40)), "OPENAI_API_KEY"));
     const asked: string[] = [];
     const resolveToken = async (n: string): Promise<string> => {
       asked.push(n);
@@ -1021,7 +981,7 @@ describe("an untrusted project file is never read for git", () => {
       ["--project", "--json"],
     ]) {
       err = [];
-      const r = await update(argv, { cwd, resolveToken });
+      const r = await update(argv, { cwd, env, resolveToken });
       expect(r.exitCode).toBe(1);
       expect(err.join("")).toContain(`${path} is not trusted; review it with yaw-mcp trust`);
     }
@@ -1031,7 +991,7 @@ describe("an untrusted project file is never read for git", () => {
       project: true,
       home,
       cwd,
-      env: ENV,
+      env,
       out: (s) => out.push(s),
       err: (s) => err.push(s),
     });
@@ -1040,10 +1000,12 @@ describe("an untrusted project file is never read for git", () => {
     expect(asked).toEqual([]);
     expect(calls).toEqual([]);
 
-    // Not vacuous: once trusted, the same --check does ask for the secret.
+    // Not vacuous: once trusted, the same --check does ask for the secret and
+    // reaches the (aliased) remote.
     await grantTrust(path, readFileSync(path), { home });
-    await update(["--check", "--project"], { cwd, resolveToken });
+    const trusted = await update(["--check", "--project"], { cwd, env, resolveToken });
     expect(asked).toEqual(["OPENAI_API_KEY"]);
+    expect(trusted.exitCode, err.join("")).toBe(0);
   }, 60_000);
 });
 
@@ -1412,37 +1374,6 @@ describe("update --git-token-secret", () => {
 
 // --- rollback guards, host rebuild, state and lock edges ---------------------
 
-/** Make `dir` undeletable until the returned release runs: Windows holds a
- *  file inside it open without sharing (EBUSY); elsewhere the directory goes
- *  read-only. Copied from git-sources-lifecycle.test.ts. */
-async function holdUndeletable(dir: string): Promise<() => Promise<void>> {
-  const held = join(dir, "held.bin");
-  writeFileSync(held, "x");
-  if (process.platform !== "win32") {
-    chmodSync(dir, 0o555);
-    return async () => chmodSync(dir, 0o755);
-  }
-  const child = spawn(
-    "powershell",
-    ["-NoProfile", "-Command", '$h=[IO.File]::Open($env:HELD,"Open","Read","None"); Start-Sleep 60'],
-    { env: { ...process.env, HELD: held }, stdio: "ignore" },
-  );
-  const deadline = Date.now() + 20_000;
-  for (;;) {
-    try {
-      closeSync(openSync(held, "r+"));
-    } catch {
-      break;
-    }
-    if (Date.now() > deadline) throw new Error("could not lock the file");
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  return async () => {
-    child.kill();
-    await new Promise((r) => setTimeout(r, 500));
-  };
-}
-
 describe("rollback guards, host rebuild, state and lock edges", () => {
   const OTHER = "fedcba9876543210fedcba9876543210fedcba98";
   const COMMIT_LOCK = "0123456789abcdef0123456789abcdef01234567";
@@ -1801,30 +1732,34 @@ describe("rollback guards, host rebuild, state and lock edges", () => {
     expect(JSON.parse(readFileSync(gitRefsPath("fx", home), "utf8"))).toEqual({ [file]: COMMIT_LOCK });
   });
 
-  it("update's GC warns a build it could not remove while the others survive", async () => {
-    const repo = makeRepo(NPM_FILES);
-    const first = git(repo.work, ["rev-parse", "HEAD"]);
-    await buildAt(repo, first);
-    await recordRepoConsent(repo.url, home);
-    writeUser(bundlesText(repo.url, first));
-    const second = repo.commit({ "README.md": "2\n" });
-    expect((await update(["fx"])).exitCode, err.join("")).toBe(0);
-    // `first` is now the PREVIOUS build, so the next move's GC targets it;
-    // hold it open so the delete fails half-way through the set.
-    const release = await holdUndeletable(gitBuildDir("fx", first, home));
-    try {
-      err = [];
-      const third = repo.commit({ "README.md": "3\n" });
+  it.skipIf(CANNOT_HOLD_UNDELETABLE)(
+    "update's GC warns a build it could not remove while the others survive",
+    async () => {
+      const repo = makeRepo(NPM_FILES);
+      const first = git(repo.work, ["rev-parse", "HEAD"]);
+      await buildAt(repo, first);
+      await recordRepoConsent(repo.url, home);
+      writeUser(bundlesText(repo.url, first));
+      const second = repo.commit({ "README.md": "2\n" });
       expect((await update(["fx"])).exitCode, err.join("")).toBe(0);
-      expect(err.join("")).toContain("an old build could not be removed");
-      expect(builds()).toContain(first.slice(0, 12));
-      expect(builds()).toContain(second.slice(0, 12));
-      expect(builds()).toContain(third.slice(0, 12));
-      expect(pinned().commit).toBe(third);
-    } finally {
-      await release();
-    }
-  }, 240_000);
+      // `first` is now the PREVIOUS build, so the next move's GC targets it;
+      // hold it open so the delete fails half-way through the set.
+      const release = await holdUndeletable(gitBuildDir("fx", first, home));
+      try {
+        err = [];
+        const third = repo.commit({ "README.md": "3\n" });
+        expect((await update(["fx"])).exitCode, err.join("")).toBe(0);
+        expect(err.join("")).toContain("an old build could not be removed");
+        expect(builds()).toContain(first.slice(0, 12));
+        expect(builds()).toContain(second.slice(0, 12));
+        expect(builds()).toContain(third.slice(0, 12));
+        expect(pinned().commit).toBe(third);
+      } finally {
+        await release();
+      }
+    },
+    240_000,
+  );
 });
 
 describe("update --json failures", () => {

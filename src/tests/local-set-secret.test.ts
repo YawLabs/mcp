@@ -519,7 +519,7 @@ describe("runSet --secret", () => {
     expect(await readBack("pg_pgpassword")).toBe(VALUE);
   });
 
-  it("--json: a held bundles lock after the vault write emits one envelope", { timeout: 20_000 }, async () => {
+  it("--json: a held bundles lock after the vault write emits one envelope", async () => {
     writeBundles(SAMPLE);
     const r = await secretSet("pg", "env.PGPASSWORD", {
       force: true,
@@ -533,7 +533,7 @@ describe("runSet --secret", () => {
     expect(await readBack("pg_pgpassword")).toBe(VALUE);
   });
 
-  it("a held bundles lock after the vault write fails with the finish command", { timeout: 20_000 }, async () => {
+  it("a held bundles lock after the vault write fails with the finish command", async () => {
     writeBundles(SAMPLE);
     const r = await secretSet("pg", "env.PGPASSWORD", {
       force: true,
@@ -610,7 +610,7 @@ describe("runSet --secret -- interactive, --json and reference edges", () => {
     return { io: { stdin, stdout }, shown: () => all };
   }
 
-  it("an accepted overwrite on a TTY goes on to read the value from the same stdin", { timeout: 20_000 }, async () => {
+  it("an accepted overwrite on a TTY goes on to read the value from the same stdin", async () => {
     writeBundles(SAMPLE);
     const t = ttyIo([
       ["[y/N]", "y\r"],
@@ -824,9 +824,7 @@ describe("runSet --secret -- the recovery code of a vault it creates", () => {
     return v ? recoveryStatus(v).state : "absent";
   }
 
-  it("the INJECTED env decides the agent check: env {} at a terminal shows a code, confirmed before the save", {
-    timeout: 20_000,
-  }, async () => {
+  it("the INJECTED env decides the agent check: env {} at a terminal shows a code, confirmed before the save", async () => {
     // process.env carries AI_AGENT for this whole file: a code shown here
     // proves the check read opts.env, not process.env.
     writeBundles(SAMPLE);
@@ -838,9 +836,7 @@ describe("runSet --secret -- the recovery code of a vault it creates", () => {
     expect(envOf("gh")).toMatchObject({ GITHUB_TOKEN: "${secret:gh_github_token}" });
   });
 
-  it("an exhausted confirmation names --no-recovery, which `set --secret` accepts and honours", {
-    timeout: 20_000,
-  }, async () => {
+  it("an exhausted confirmation names --no-recovery, which `set --secret` accepts and honours", async () => {
     writeBundles(SAMPLE);
     const before = readFileSync(bundlesPath(), "utf8");
     const t = codeTty(true);

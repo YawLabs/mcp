@@ -5,20 +5,7 @@
 // fixture's build, so these stay fast (git-source-build.test.ts runs the real
 // npm / pnpm / yarn).
 
-import { spawn } from "node:child_process";
-import {
-  chmodSync,
-  closeSync,
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -43,58 +30,20 @@ import {
   userConfigDir,
 } from "../paths.js";
 import { backgroundInstallOptions } from "../sidecar-refresh.js";
-import { acquireSidecarsLock, parseSidecarsArgs, type RunNpmOptions, runSidecarsInstall } from "../sidecars-cmd.js";
+import { acquireSidecarsLock, parseSidecarsArgs, runSidecarsInstall } from "../sidecars-cmd.js";
 import { runTrust } from "../trust-cmd.js";
-import { ENV, fakeFinishedBuild, git, makeRepo, NPM_FILES, newTmp, type Repo } from "./git-fixture.js";
-
-/** Stands in for npm: install is a no-op, `run build` does what the fixture's
- *  build.js does, and `--version` answers. Records every call. */
-function fakePm(calls: string[][]) {
-  return async (args: string[], cwd: string, opts: RunNpmOptions): Promise<number> => {
-    calls.push(args);
-    if (args.includes("--version")) {
-      opts.output?.("10.9.0\n");
-      return 0;
-    }
-    if (args.includes("build")) {
-      mkdirSync(join(cwd, "dist"), { recursive: true });
-      copyFileSync(join(cwd, "src", "server.js"), join(cwd, "dist", "index.js"));
-    }
-    return 0;
-  };
-}
-
-/** Make `dir` impossible to delete until the returned release runs: on
- *  Windows another process holds a file in it open with no sharing (EBUSY,
- *  as a running server's native addon does); elsewhere the directory is made
- *  read-only, so its entries cannot be unlinked. */
-async function holdUndeletable(dir: string): Promise<() => Promise<void>> {
-  const held = join(dir, "held.bin");
-  writeFileSync(held, "x");
-  if (process.platform !== "win32") {
-    chmodSync(dir, 0o555);
-    return async () => chmodSync(dir, 0o755);
-  }
-  const child = spawn(
-    "powershell",
-    ["-NoProfile", "-Command", '$h=[IO.File]::Open($env:HELD,"Open","Read","None"); Start-Sleep 60'],
-    { env: { ...process.env, HELD: held }, stdio: "ignore" },
-  );
-  const deadline = Date.now() + 20_000;
-  for (;;) {
-    try {
-      closeSync(openSync(held, "r+"));
-    } catch {
-      break;
-    }
-    if (Date.now() > deadline) throw new Error("could not lock the file");
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  return async () => {
-    child.kill();
-    await new Promise((r) => setTimeout(r, 500));
-  };
-}
+import {
+  CANNOT_HOLD_UNDELETABLE,
+  ENV,
+  fakeFinishedBuild,
+  fakePm,
+  git,
+  holdUndeletable,
+  makeRepo,
+  NPM_FILES,
+  newTmp,
+  type Repo,
+} from "./git-fixture.js";
 
 function gitEntry(repo: Repo, namespace: string, commit: string | undefined) {
   return {
@@ -1009,48 +958,52 @@ describe("remove deletes a git entry's checkout", () => {
     expect(JSON.parse(readFileSync(gitRefsPath("fx", home), "utf8"))).toEqual({ [offline]: COMMIT });
   });
 
-  it("on a failed delete, names only the build that failed, never the namespace directory", async () => {
-    const OTHER = "fedcba9876543210fedcba9876543210fedcba98";
-    seedEntry("fx");
-    const dir = seedCheckout("fx");
-    fakeFinishedBuild(gitBuildDir("fx", OTHER, home), OTHER);
-    const projDir = join(home, "proj", CONFIG_DIRNAME);
-    mkdirSync(projDir, { recursive: true });
-    const projFile = localBundlesPath(projDir);
-    writeFileSync(
-      projFile,
-      JSON.stringify({
-        version: 1,
-        servers: [
-          {
-            namespace: "fx",
-            name: "fx",
-            git: { url: "git@github.com:acme/fx.git", commit: OTHER, entry: "dist/index.js" },
-          },
-        ],
-      }),
-    );
-    // The other file's pin is recorded, as add/update/trust record it when
-    // they use a build. Without a record or an approval, liveness has no way
-    // to see this file -- the same rule the "deletes nothing when refs.json
-    // does not parse" test relies on.
-    await recordGitPin("fx", projFile, OTHER, home);
-    const doomed = gitBuildDir("fx", COMMIT, home);
-    const release = await holdUndeletable(doomed);
-    try {
-      const res = await remove(["fx", "--force"]);
-      expect(res.exitCode).toBe(0);
-      const text = err.join("");
-      expect(text).toContain(`Note: could not delete ${doomed}: `);
-      expect(text).toContain("Delete it once nothing runs from it.");
-      expect(text).not.toContain("Delete that directory");
-      expect(out.join("")).toContain(`keeps ${OTHER.slice(0, 7)}: still pinned by ${projFile}`);
-      expect(existsSync(gitBuildDir("fx", OTHER, home))).toBe(true);
-      expect(existsSync(dir)).toBe(true);
-    } finally {
-      await release();
-    }
-  }, 60_000);
+  it.skipIf(CANNOT_HOLD_UNDELETABLE)(
+    "on a failed delete, names only the build that failed, never the namespace directory",
+    async () => {
+      const OTHER = "fedcba9876543210fedcba9876543210fedcba98";
+      seedEntry("fx");
+      const dir = seedCheckout("fx");
+      fakeFinishedBuild(gitBuildDir("fx", OTHER, home), OTHER);
+      const projDir = join(home, "proj", CONFIG_DIRNAME);
+      mkdirSync(projDir, { recursive: true });
+      const projFile = localBundlesPath(projDir);
+      writeFileSync(
+        projFile,
+        JSON.stringify({
+          version: 1,
+          servers: [
+            {
+              namespace: "fx",
+              name: "fx",
+              git: { url: "git@github.com:acme/fx.git", commit: OTHER, entry: "dist/index.js" },
+            },
+          ],
+        }),
+      );
+      // The other file's pin is recorded, as add/update/trust record it when
+      // they use a build. Without a record or an approval, liveness has no way
+      // to see this file -- the same rule the "deletes nothing when refs.json
+      // does not parse" test relies on.
+      await recordGitPin("fx", projFile, OTHER, home);
+      const doomed = gitBuildDir("fx", COMMIT, home);
+      const release = await holdUndeletable(doomed);
+      try {
+        const res = await remove(["fx", "--force"]);
+        expect(res.exitCode).toBe(0);
+        const text = err.join("");
+        expect(text).toContain(`Note: could not delete ${doomed}: `);
+        expect(text).toContain("Delete it once nothing runs from it.");
+        expect(text).not.toContain("Delete that directory");
+        expect(out.join("")).toContain(`keeps ${OTHER.slice(0, 7)}: still pinned by ${projFile}`);
+        expect(existsSync(gitBuildDir("fx", OTHER, home))).toBe(true);
+        expect(existsSync(dir)).toBe(true);
+      } finally {
+        await release();
+      }
+    },
+    60_000,
+  );
 
   it("leaves the checkout of a command entry's namespace alone", async () => {
     writeUserBundles(home, [{ namespace: "fx", name: "fx", command: "node", args: ["x.js"] }]);

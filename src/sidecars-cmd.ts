@@ -1056,7 +1056,8 @@ export async function runSidecarsInstall(opts: SidecarsInstallOptions = {}): Pro
       print();
     }
     if (git.some((g) => g.status === "cancelled")) {
-      // Ctrl+C at a repo's consent prompt: the user left, so the run ends here
+      // Ctrl+C at a repo's consent prompt or at the vault passphrase prompt:
+      // the user left, so the run ends here
       // -- no further git entry was attempted and the npm half does not run.
       // 130 (128 + SIGINT), as every prompt in the CLI exits for that key.
       // Only a TTY asks, so there is never a --json document to write.

@@ -29,7 +29,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { asciiLines, printable } from "./ascii.js";
 import { atomicWriteFile } from "./atomic-write.js";
 import { ENV_KEY_RE } from "./catalog.js";
@@ -39,6 +39,7 @@ import {
   gitEntryBuilt,
   type PackageManagerName,
   readBuildMarker,
+  relativeInside,
   writeBuildMarker,
 } from "./git-build-state.js";
 import { stripInternalSecretsFromEnv } from "./internal-secret-env.js";
@@ -72,13 +73,17 @@ import {
   SECRET_NAME_RE,
   unlock,
   VAULT_CHECK_CORRUPT_ERROR,
+  VAULT_SLOT_DAMAGED_ERROR,
+  type VaultFile,
   vaultCheckCorruptHint,
   vaultPath,
 } from "./secrets-vault.js";
 import { acquireSidecarsLock, defaultRunNpm, npmBin, type RunNpmOptions } from "./sidecars-cmd.js";
 import { readTrustStore, trustedRecords, trustStorePath } from "./trust.js";
+import { CANCELLED, NO_ECHO, readLineFromTTY } from "./tty-reader.js";
 import type { UpstreamServerConfig } from "./types.js";
-import { redactSecretsInOutput, vaultPassphrase } from "./upstream.js";
+import { redactSecretsInOutput, setSessionVaultPassphrase, vaultPassphrase } from "./upstream.js";
+import { recallVaultUnlock, rememberedUnlockDays, rememberVaultUnlock } from "./vault-remember.js";
 
 // --- URL parsing ------------------------------------------------------------
 
@@ -354,9 +359,15 @@ export interface GitRunContext {
 }
 
 interface GitRunResult {
+  /** The exit code; -1 when git could not be started or was killed by a
+   *  signal. */
   code: number;
   stdout: string;
   stderr: string;
+  /** git could not be started at all (spawn threw or emitted "error"): the
+   *  one result that means git is missing. A child killed by a signal also
+   *  has code -1, and says so in `stderr` instead. */
+  spawnFailed?: true;
 }
 
 const OUTPUT_CAP = 64 * 1024;
@@ -393,7 +404,7 @@ export function runGit(args: string[], ctx: GitRunContext, cwd?: string): Promis
         env: { ...stripInternalSecretsFromEnv(ctx.env), ...gitOverlay(ctx) },
       });
     } catch {
-      resolve({ code: -1, stdout: "", stderr: "" });
+      resolve({ code: -1, stdout: "", stderr: "", spawnFailed: true });
       return;
     }
     let stdout = "";
@@ -404,9 +415,25 @@ export function runGit(args: string[], ctx: GitRunContext, cwd?: string): Promis
     child.stderr?.setEncoding("utf8").on("data", (c: string) => {
       stderr = (stderr + c).slice(-OUTPUT_CAP);
     });
-    child.on("error", () => resolve({ code: -1, stdout, stderr }));
-    child.on("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
+    child.on("error", () => resolve({ code: -1, stdout, stderr, spawnFailed: true }));
+    child.on("close", (code, signal) => {
+      if (code !== null) resolve({ code, stdout, stderr });
+      else
+        resolve({
+          code: -1,
+          stdout,
+          stderr: `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}git was stopped by ${signal ?? "a signal"}`,
+        });
+    });
   });
+}
+
+/** The count a `git rev-list --count` printed, or undefined when it failed or
+ *  printed no count: Number("") is 0, which would report no commits between
+ *  two different pins. Exported for tests only; buildLocked is its one user. */
+export function revListCount(res: Pick<GitRunResult, "code" | "stdout">): number | undefined {
+  const count = res.stdout.trim();
+  return res.code === 0 && /^\d+$/.test(count) ? Number(count) : undefined;
 }
 
 export async function gitAvailable(ctx: GitRunContext): Promise<boolean> {
@@ -516,7 +543,8 @@ export interface ResolvedRef {
 
 /** `needsConsent`: refused only because nothing could ask to run the repo's
  *  scripts; --yes is the remedy, not a fix to the repo. `cancelled`: the user
- *  pressed Ctrl+C at the consent prompt (exit code 130); the command stops. */
+ *  pressed Ctrl+C at the consent or vault passphrase prompt (exit code 130);
+ *  the command stops. */
 export type GitFailure = {
   ok: false;
   exitCode: 1 | 2 | 130;
@@ -540,7 +568,7 @@ export async function listRemoteRefs(
 ): Promise<({ ok: true } & RemoteRefs) | GitFailure> {
   const r = await runGit(["ls-remote", "--symref", "--", spec.url], git.run);
   if (r.code !== 0) {
-    if (r.code === -1 && !r.stderr) return { ok: false, exitCode: 2, message: GIT_MISSING_MESSAGE };
+    if (r.spawnFailed) return { ok: false, exitCode: 2, message: GIT_MISSING_MESSAGE };
     const access = gitAccessFailure(spec, r.stderr, tokenSecret, shared);
     if (access) return { ok: false, exitCode: 1, message: access };
     const tail = redactGitOutput(lastLines(r.stderr), git.secrets);
@@ -715,8 +743,7 @@ export function detectPackageManager(rootDir: string): PackageManagerPlan | { er
 
 /** Is `p` the directory `base` or anywhere under it? */
 function isWithin(base: string, p: string): boolean {
-  const rel = relative(base, p);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return relativeInside(base, p) !== null;
 }
 
 /** How to invoke a package manager: `bin` plus the args that precede the
@@ -958,8 +985,8 @@ function readText(file: string): string | null {
 export function repoConfigFiles(rootDir: string, targetDir: string): Array<{ label: string; text: string }> {
   const out: Array<{ label: string; text: string }> = [];
   const dirs = [rootDir];
-  const rel = relative(rootDir, targetDir);
-  if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
+  const rel = relativeInside(rootDir, targetDir);
+  if (rel) {
     let at = rootDir;
     for (const seg of rel.split(/[\\/]/).filter(Boolean)) {
       at = join(at, seg);
@@ -1161,7 +1188,7 @@ export function readGitManifest(repoDir: string, subdirFlag?: string): { manifes
 
 // --- consent ------------------------------------------------------------------
 
-export const GIT_CONSENT_FILENAME = "consent.json";
+const GIT_CONSENT_FILENAME = "consent.json";
 
 export function gitConsentPath(home: string): string {
   return join(gitRoot(home), GIT_CONSENT_FILENAME);
@@ -1253,28 +1280,118 @@ export function writeAskpassHelper(home: string): string {
   return file;
 }
 
-/** Read a vault secret for a git token. The passphrase comes from the env (or
- *  this session), never a prompt: a failure names the secret and the fix. */
-async function readVaultSecret(name: string, home: string): Promise<string> {
-  const vault = await loadVault(vaultPath(home));
+/** Thrown by readVaultSecret when the user hit ^C at the passphrase prompt;
+ *  prepareGit turns it into a cancelled (exit 130) failure. */
+class PassphraseCancelledError extends Error {}
+
+/** The terminal prompt behind GitBuildContext.askPassphrase: a no-echo read on
+ *  this process's own stdin, prompt on stderr (stdout may be a pipe the
+ *  caller reads). The ends judged are the ones the prompt uses, not the
+ *  consent prompt's -- which asks on stdout, and is why `ctx.interactive`
+ *  (isInteractivePrompt, stdin+stdout) cannot decide this one on its own. A
+ *  caller that asks passes its own streams; this default reads process.std*.
+ *  null when no prompt is possible (or the terminal would not turn echo off). */
+async function askPassphraseOnTTY(name: string): Promise<string | null | "cancelled"> {
+  if (process.stdin.isTTY !== true || process.stderr.isTTY !== true) return null;
+  const days = rememberedUnlockDays();
+  const note = days > 0 ? `; this device will try to remember the unlock for ${days} days` : "";
+  const answer = await readLineFromTTY(
+    process.stdin,
+    process.stderr,
+    `Vault passphrase (to read the git token in secret "${name}"${note}): `,
+  );
+  if (answer === CANCELLED) return "cancelled";
+  if (answer === NO_ECHO || answer.length === 0) return null;
+  return answer;
+}
+
+/** Unlock `vault` with `passphrase`, carrying the corrupt-marker hand-fix: that
+ *  error means the passphrase is RIGHT and one key needs deleting by hand,
+ *  as the CLI and the broker say. */
+async function unlockWithHint(vault: VaultFile, passphrase: string, home: string): Promise<Buffer> {
+  try {
+    return await unlock(vault, passphrase);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg === VAULT_CHECK_CORRUPT_ERROR) throw new Error(`${msg}. ${vaultCheckCorruptHint(vaultPath(home))}`);
+    throw err;
+  }
+}
+
+/** The way out of a locked vault, ending with `where` the passphrase goes.
+ *  `yaw-mcp secrets unlock` is offered only where this host can remember an
+ *  unlock: with remembering off or no OS store it refuses, so naming it would
+ *  send the user to a dead end. */
+export function lockedVaultRemedy(where: string): string {
+  return rememberedUnlockDays() > 0
+    ? `Run \`yaw-mcp secrets unlock\` once so this device remembers the unlock, or set YAW_MCP_VAULT_PASSPHRASE ${where}`
+    : `Set YAW_MCP_VAULT_PASSPHRASE ${where}`;
+}
+
+/** Read a vault secret for a git token. The key comes, in order, from the
+ *  passphrase this process holds (YAW_MCP_VAULT_PASSPHRASE, or one given to
+ *  this server session), the unlock this device remembers (`yaw-mcp secrets
+ *  unlock`, vault-remember.ts -- also what stands in for a wrong passphrase,
+ *  as in the broker), and last `ask`: the terminal prompt on an interactive
+ *  run. A passphrase typed there serves the rest of this process (the
+ *  session passphrase) and is remembered like `secrets unlock`'s, so the
+ *  next command does not ask again either.
+ *
+ *  A passphrase that does not open the vault is a QUESTION, not a dead end:
+ *  as the broker does (upstream.ts turns it into a typed prompt), it falls
+ *  through to `ask` rather than failing, so a stale YAW_MCP_VAULT_PASSPHRASE
+ *  does not make an interactive run unrecoverable. Only the two failures no
+ *  passphrase can answer -- a damaged check marker and a damaged passphrase
+ *  slot -- are raised where they are found. */
+async function readVaultSecret(
+  name: string,
+  home: string,
+  ask?: (name: string) => Promise<string | null | "cancelled">,
+): Promise<string> {
+  const path = vaultPath(home);
+  const vault = await loadVault(path);
   if (!vault || !Object.hasOwn(vault.entries, name)) {
     throw new Error(`secret "${name}" is not in your vault. Store it: yaw-mcp secrets set ${name}`);
   }
   const passphrase = vaultPassphrase();
-  if (!passphrase) {
-    throw new Error(
-      `the vault is locked, so the git token in secret "${name}" cannot be read. Set YAW_MCP_VAULT_PASSPHRASE for this command.`,
-    );
+  let key: Buffer | null = null;
+  let wrong: unknown = null;
+  if (passphrase) {
+    try {
+      key = await unlockWithHint(vault, passphrase, home);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Neither is a wrong passphrase a remembered unlock could stand in for.
+      if (msg.startsWith(VAULT_CHECK_CORRUPT_ERROR) || msg === VAULT_SLOT_DAMAGED_ERROR) throw err;
+      wrong = err;
+    }
   }
-  let key: Buffer;
-  try {
-    key = await unlock(vault, passphrase);
-  } catch (err) {
-    // A corrupt check marker means the passphrase is RIGHT and one key needs
-    // deleting by hand -- carry that fix, as the CLI and the broker do.
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg === VAULT_CHECK_CORRUPT_ERROR) throw new Error(`${msg}. ${vaultCheckCorruptHint(vaultPath(home))}`);
-    throw err;
+  if (!key) key = await recallVaultUnlock(path, vault);
+  if (!key) {
+    const typed = ask ? await ask(name) : null;
+    if (typed === "cancelled") throw new PassphraseCancelledError("cancelled at the vault passphrase prompt.");
+    if (typed === null) {
+      // Nothing could ask. A passphrase that was available and did NOT open
+      // the vault is the more useful thing to report -- telling the user to
+      // set YAW_MCP_VAULT_PASSPHRASE is advice they have already taken. The
+      // raw unlock error names neither the secret nor a fix, so both go here.
+      if (wrong !== null) {
+        throw new Error(
+          `the passphrase available to yaw-mcp does not unlock your vault, so the git token in secret "${name}" cannot be read (${(wrong as Error).message}). ${lockedVaultRemedy("for this command")}.`,
+        );
+      }
+      throw new Error(
+        `the vault is locked, so the git token in secret "${name}" cannot be read. ${lockedVaultRemedy("for this command")}.`,
+      );
+    }
+    key = await unlockWithHint(vault, typed, home);
+    // Kept for the rest of this command too: `update` and `sidecars install`
+    // read one token per entry, and with remembering off (or no OS store)
+    // the seal below holds nothing for the next entry to recall.
+    setSessionVaultPassphrase(typed);
+    // Awaited, unlike the broker's: this process exits right after the
+    // command, which would cut a pending seal off. Never rejects.
+    await rememberVaultUnlock(path, vault, key);
   }
   let value: string | null;
   try {
@@ -1391,6 +1508,12 @@ export interface GitBuildContext {
   confirm?: (lines: string[]) => Promise<boolean | "cancelled">;
   runPm?: (args: string[], cwd: string, opts: RunNpmOptions) => Promise<number>;
   resolveToken?: (name: string) => Promise<string>;
+  /** Ask for the vault passphrase when neither the one this process holds nor
+   *  a remembered unlock opens the vault for a token secret: the passphrase,
+   *  null when none can be asked for, "cancelled" for ^C. Asked only on an
+   *  interactive run; the default is a no-echo prompt on this process's
+   *  terminal. Not consulted when `resolveToken` is given. */
+  askPassphrase?: (secret: string) => Promise<string | null | "cancelled">;
   /** A context prepareGit already built (the caller ran ls-remote with it). */
   git?: PreparedGit;
   now?: () => Date;
@@ -1440,9 +1563,8 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
 
 /** The relative, forward-slash form of `abs` inside `base`, or null outside it. */
 function insideRelative(base: string, abs: string): string | null {
-  const rel = relative(base, abs);
-  if (rel === "" || rel.startsWith("..") || /^[A-Za-z]:/.test(rel) || rel.startsWith("/")) return null;
-  return rel.replace(/\\/g, "/");
+  const rel = relativeInside(base, abs);
+  return rel ? rel.replace(/\\/g, "/") : null;
 }
 
 function isRegularFile(path: string): boolean {
@@ -1540,7 +1662,7 @@ export interface PreparedGit {
 export async function prepareGit(
   spec: GitSpec,
   tokenSecret: string | undefined,
-  ctx: Pick<GitBuildContext, "home" | "env" | "interactive" | "platform" | "warn" | "resolveToken">,
+  ctx: Pick<GitBuildContext, "home" | "env" | "interactive" | "platform" | "warn" | "resolveToken" | "askPassphrase">,
 ): Promise<({ ok: true } & PreparedGit) | GitFailure> {
   const run: GitRunContext = { env: ctx.env, interactive: ctx.interactive };
   const secrets: Record<string, string> = {};
@@ -1555,8 +1677,10 @@ export async function prepareGit(
   }
   let value: string;
   try {
-    value = await (ctx.resolveToken ?? ((n: string) => readVaultSecret(n, ctx.home)))(tokenSecret);
+    const ask = ctx.interactive ? (ctx.askPassphrase ?? askPassphraseOnTTY) : undefined;
+    value = await (ctx.resolveToken ?? ((n: string) => readVaultSecret(n, ctx.home, ask)))(tokenSecret);
   } catch (e) {
+    if (e instanceof PassphraseCancelledError) return { ok: false, exitCode: 130, message: e.message, cancelled: true };
     return { ok: false, exitCode: 1, message: (e as Error).message };
   }
   secrets[tokenSecret] = value;
@@ -1719,7 +1843,7 @@ async function buildLocked(
     gitCtx,
   );
   if (clone.code !== 0) {
-    if (clone.code === -1 && !clone.stderr) return fail(2, GIT_MISSING_MESSAGE);
+    if (clone.spawnFailed) return fail(2, GIT_MISSING_MESSAGE);
     const access = gitAccessFailure(req.spec, clone.stderr, req.tokenSecret, req.shared);
     if (access) return fail(1, access);
     return fail(1, `git clone failed for ${scrubRepoUrlUserinfo(req.spec.url)}:`, clone.stderr);
@@ -1768,8 +1892,7 @@ async function buildLocked(
         false,
       );
     }
-    const count = Number((await runGit(["rev-list", "--count", `${req.ancestor}..${commit}`], gitCtx, work)).stdout);
-    if (Number.isInteger(count)) ahead = count;
+    ahead = revListCount(await runGit(["rev-list", "--count", `${req.ancestor}..${commit}`], gitCtx, work));
   }
 
   // The commit is checked out and verified. What can fail from here to the
@@ -1993,10 +2116,10 @@ async function buildLocked(
 
 /** "needs-consent": not built because the repo's scripts were never allowed
  *  to run here and nothing could ask; a build that ran and broke is "failed".
- *  "cancelled": Ctrl+C at the consent prompt -- always the LAST report, since
- *  the entries after it are not attempted, and only on a TTY (so never in a
- *  --json document, which nothing is asked under). */
-export type GitEntryStatus = "built" | "ready" | "failed" | "refused" | "needs-consent" | "cancelled";
+ *  "cancelled": Ctrl+C at the consent or vault passphrase prompt -- always
+ *  the LAST report, since the entries after it are not attempted, and only
+ *  on a TTY (so never in a --json document, which nothing is asked under). */
+type GitEntryStatus = "built" | "ready" | "failed" | "refused" | "needs-consent" | "cancelled";
 
 export interface GitEntryReport {
   namespace: string;

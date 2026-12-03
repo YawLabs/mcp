@@ -173,6 +173,18 @@ describe("loader: git entries", () => {
     for (const w of warnings) expect(w).not.toContain("ghp_");
   });
 
+  it.each([
+    ["a control character", `https://ghp_${"a".repeat(36)}@github.com/acme/x\u0007.git`],
+    ["a leading dash", `-ghp_${"a".repeat(36)}@github.com/acme/x.git`],
+  ])("never quotes a url refused for %s", async (_why, secretUrl) => {
+    // The warning that judges the url itself, the one place the url could be
+    // echoed: it must name the problem without the value.
+    const { servers, warnings } = await load([gitEntry({ url: secretUrl, commit: COMMIT_A, entry: "index.js" })]);
+    expect(servers).toEqual([]);
+    expect(warnings).toEqual([expect.stringContaining("url is not a usable git URL")]);
+    for (const w of warnings) expect(w).not.toContain("ghp_");
+  });
+
   it("previewBundlesContent derives the same launch for the trust screen", () => {
     const raw = Buffer.from(
       JSON.stringify({ version: 1, servers: [gitEntry({ url: URL, commit: COMMIT_A, entry: "index.js" })] }),
