@@ -6820,6 +6820,36 @@ describe("shutdown drains and refuses activations", () => {
         priv.persistenceReady = false;
       }
     });
+
+    it("drops a leftover unreadable backoff on a PENDING save, so a lock miss is not retried a minute later", async () => {
+      // "pending" is the lock-wait / write-failure class, never the unreadable
+      // re-read, so a backoff a PAST unreadable stretch earned is stale here.
+      // Carried into this branch it gates the retry: a transient hold on the
+      // lock would wait up to STATE_SAVE_BACKOFF_MAX_MS (60s). Red against the
+      // code that reset only on "saved" -- this flushes a fake, which returns
+      // at once, so the disagreement is the reset, not the 60s the lock spent.
+      const priv = getPrivate(server);
+      priv.persistenceReady = true;
+      // The fake stands in for StateSync's own outcome, so the pending branch
+      // is reached without racing a real lock holder for ~a minute.
+      priv.stateSync = { saveWithOutcome: async () => "pending" };
+      priv.stateSaveBackoffMs = 60_000;
+      const errSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      const timerSpy = vi.spyOn(globalThis, "setTimeout");
+      try {
+        await priv.flushStateSave();
+        expect(priv.stateSaveBackoffMs).toBe(0);
+        expect(priv.stateSaveTimer).not.toBeNull();
+        expect(timerSpy.mock.calls.at(-1)?.[1]).toBe(1000);
+      } finally {
+        timerSpy.mockRestore();
+        errSpy.mockRestore();
+        if (priv.stateSaveTimer) clearTimeout(priv.stateSaveTimer);
+        priv.stateSaveTimer = null;
+        priv.stateSaveBackoffMs = 0;
+        priv.persistenceReady = false;
+      }
+    });
   });
 
   it("gives up on a hanging activation instead of outliving the force-exit timer", async () => {
