@@ -288,14 +288,17 @@ const RAW_SECRET_PREFIX_PATTERN: RegExp | null =
  *        token, so the floors are the same ones.
  *    (b) Several groups cut apart by '-' / '_' -- the shape the privacy note
  *        above calls out (AB12C-DE34F-GH56I-JK78L). A key of that shape has
- *        two or more groups, 16+ alphanumeric characters between them, and at
- *        least TWO groups mixing letters and digits. Requiring more than one
- *        is what separates a key from a multi-word identifier:
- *        "tok_count_per_request" and "pk_order_items_2024" have no mixed group
- *        at all, while "tok_2fa_recovery_codes" and "sk_sha256_checksum_field"
- *        have exactly one -- an ordinary word that merely contains a digit --
- *        and a key's material is mixed throughout (AB12C / DE34F, not one
- *        "2fa").
+ *        two or more groups, 20+ alphanumeric characters between them, and at
+ *        least TWO groups mixing letters and digits. Both thresholds do work.
+ *        "Two mixed groups" alone still matched ordinary versioned identifiers
+ *        -- "pk_s3_bucket_v2_policy", "sk_settings_v3_sha256" -- whose
+ *        "v2"/"s3"/"sha256" segments have the shape of a key's material; the
+ *        20-character total excludes them while every real key clears it.
+ *        Neither can be raised further: a 21-character floor stops scrubbing
+ *        the motivating key "sk-AB12C-DE34F-GH56I-JK78L" (18 alphanumeric
+ *        characters). And "tok_count_per_request" / "pk_order_items_2024" are
+ *        excluded by the mixed-group count, having no group that mixes letters
+ *        and digits at all.
  *
  *  Both halves are needed. Measuring only one unbroken run let the punctuated
  *  keys through as their groups; measuring only the tail's total length counted
@@ -313,7 +316,7 @@ function hasSecretTail(match: string): boolean {
   if (runs.length < 2) return false;
   const alnum = runs.reduce((total, run) => total + run.length, 0);
   const mixedRuns = runs.filter((run) => /[A-Za-z]/.test(run) && /[0-9]/.test(run)).length;
-  return alnum >= 16 && mixedRuns >= 2;
+  return alnum >= 20 && mixedRuns >= 2;
 }
 
 // Scrubbed off the raw string in order. The secret-prefix pattern runs FIRST so

@@ -187,11 +187,14 @@ describe("redactIntent", () => {
       expect(r.redactedCount, secret).toBe(1);
       expect(r.tokens, secret).toEqual(["here", "use"]);
     }
-    // The other side of that gate: several groups and 16+ characters in total,
-    // but no group is key-length, so these stay. The last four carry a short
-    // letter+digit segment ("2fa", "h2", "b2b", "sha256"): a bare "a group
-    // mixing letters and digits" test scrubbed them, and they are the same
-    // class of ordinary identifier as the two above.
+    // The other side of that gate: several groups, but no group is key-length,
+    // so these stay. "tok_count_per_request" / "pk_order_items_2024" have no
+    // group mixing letters and digits at all. The rest carry a short
+    // letter+digit segment ("2fa", "h2", "b2b", "sha256", "s3", "v2"), which a
+    // bare "a group mixing letters and digits" test scrubbed; the last four are
+    // only excluded by the 20-character total -- at a 16-character floor
+    // ("pk_s3_bucket_v2_policy") they were scrubbed whole, the same class of
+    // ordinary identifier as the two above.
     for (const ident of [
       "tok_count_per_request",
       "pk_order_items_2024",
@@ -199,6 +202,10 @@ describe("redactIntent", () => {
       "pk_h2_database_config",
       "sk_b2b_tenant_settings",
       "sk_sha256_checksum_field",
+      "pk_s3_bucket_v2_policy",
+      "sk_v2_config_h2_defaults",
+      "sk_settings_v3_sha256",
+      "sk_bucket_oauth2_ipv6",
     ]) {
       expect(redactIntent(`use ${ident} here`).redactedCount, ident).toBe(0);
     }
