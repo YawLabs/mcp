@@ -66,13 +66,12 @@
 // handed -- so apply edits one at a time, each against the result of the last.
 
 import { parse as parseTomlText, TomlDate, TomlError } from "smol-toml";
-// The one syntax-agnostic line-ending reader. Not a cycle: client-config.ts
-// never imports this module (the codex-cli row registers it).
-import { detectLineEnding } from "./client-config.js";
 import { setJsonKey } from "./json-key.js";
 // For `debom` alone -- the shared one-leading-U+FEFF strip. Nothing else in
 // jsonc.ts applies to TOML.
 import { debom } from "./jsonc.js";
+// The one syntax-agnostic line-ending reader.
+import { detectLineEnding } from "./line-ending.js";
 
 /** The syntax word for user-facing messages ("is not valid TOML"). */
 export const TOML_SYNTAX = "TOML" as const;
@@ -1318,12 +1317,13 @@ function entryShapeProblem(
   name: string,
 ): ShapeProblem | null {
   const entryPath = [...containerPath, name];
-  const headerLabel = `[${entryPath.map(tomlKey).join(".")}]`;
+  const entryLabel = entryPath.map(tomlKey).join(".");
+  const headerLabel = `[${entryLabel}]`;
   const containerLabel = containerPath.map(tomlKey).join(".");
   const own = scan.sections.filter((s) => pathEquals(s.keyPath, entryPath));
   if (own.some((s) => s.arrayTable)) {
     return {
-      shape: `an array of tables ([[${entryPath.map(tomlKey).join(".")}]])`,
+      shape: `an array of tables ([[${entryLabel}]])`,
       remedy: `Codex reads a server as a single table, so make it one ${headerLabel} table (or remove it), then re-run`,
       fix: `rewrite it by hand as a single ${headerLabel} table (or delete it)`,
     };
@@ -1331,15 +1331,30 @@ function entryShapeProblem(
   if (own.length > 0) return null;
   if (!entryExistsInParsed(parsed, entryPath)) return null;
 
-  const rootDotted = scan.assignments.some(
-    (a) => a.section.length === 0 && a.keyPath.length > 1 && pathStartsWith(a.keyPath, entryPath),
-  );
   // The remedies below name the table by its HEADER and say where to put it,
   // never "the table below": no surface that prints a remedy prints a preview
   // beside it, and the message reaches `try` and the facade's error as it is.
+  //
+  // A top-level `mcp_servers.mcp = { ... }` is ONE line naming the entry
+  // itself, so it is asked about before the dotted-key test below -- which
+  // would otherwise take it (its key path starts with the entry's) and
+  // describe a `.command = ...` spelling that is not in the file.
+  const rootInline = scan.assignments.some(
+    (a) => a.section.length === 0 && a.inlineTable && pathEquals(a.keyPath, entryPath),
+  );
+  if (rootInline) {
+    return {
+      shape: `an inline table at the top level (${entryLabel} = { ... })`,
+      remedy: `only a ${headerLabel} table can be rewritten in place -- move that line by hand into a ${headerLabel} table at the end of the file (or delete it), then re-run`,
+      fix: `move that line by hand into a ${headerLabel} table at the end of the file (or delete it)`,
+    };
+  }
+  const rootDotted = scan.assignments.some(
+    (a) => a.section.length === 0 && a.keyPath.length > entryPath.length && pathStartsWith(a.keyPath, entryPath),
+  );
   if (rootDotted) {
     return {
-      shape: `written as dotted keys at the top level (${entryPath.join(".")}.command = ...)`,
+      shape: `written as dotted keys at the top level (${entryLabel}.command = ...)`,
       remedy: `only a ${headerLabel} table can be rewritten in place -- move those lines by hand into a ${headerLabel} table at the end of the file (or delete them), then re-run`,
       fix: `move those lines by hand into a ${headerLabel} table at the end of the file (or delete them)`,
     };

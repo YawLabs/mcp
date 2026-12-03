@@ -1894,6 +1894,80 @@ describe("runImport -- an entry with BOTH command and url is imported as local, 
     expect(row?.url).toBeUndefined();
     expect(row?.type).toBe("local");
   });
+
+  it("does not refuse the server over a ${...} in the url it leaves behind", async () => {
+    // Claude Code interprets `${VAR}`, so an unresolvable span in a carried
+    // string refuses the server. The url is not carried, and its span used to
+    // refuse the server anyway -- with a "local server" hint.
+    writeClaudeCode({
+      mcpServers: {
+        mcp: { command: "npx", args: ["-y", "@yawlabs/mcp@latest"] },
+        both: { command: "npx", args: ["-y", "both-mcp"], url: "https://both.test/mcp?k=${BOTH_KEY}" },
+      },
+    });
+    const cap = capture();
+    const r = await runImport({ clientId: "claude-code", home: synthHome, cwd: synthCwd, keepOriginals: true, ...cap });
+    expect(r.exitCode).toBe(0);
+    expect(cap.errText()).not.toMatch(/Skipped/);
+    expect(cap.errText()).toMatch(/ignoring 'url' on "both"/);
+    const row = bundles().find((s) => s.namespace === "both");
+    expect(row?.command).toBe("npx");
+    expect(row?.url).toBeUndefined();
+  });
+
+  it("does not warn that a left-behind url's ${...} was carried across as text", async () => {
+    // Windsurf's entries are not interpreted, so a span in a CARRIED string is
+    // warned about as literal text. The dropped url carries nothing.
+    const windsurf = resolveInstallPath({
+      clientId: "windsurf",
+      scope: "user",
+      os: CURRENT_OS,
+      home: synthHome,
+    }).absolute;
+    mkdirSync(dirname(windsurf), { recursive: true });
+    writeFileSync(
+      windsurf,
+      JSON.stringify({
+        mcpServers: { both: { command: "npx", args: ["-y", "both-mcp"], url: "https://both.test/${REGION}/mcp" } },
+      }),
+    );
+    const cap = capture();
+    const r = await runImport({ clientId: "windsurf", home: synthHome, cwd: synthCwd, keepOriginals: true, ...cap });
+    expect(r.exitCode).toBe(0);
+    expect(cap.errText()).not.toContain("as literal text");
+    expect(cap.errText()).toMatch(
+      /ignoring 'url' on "both" .* https:\/\/both\.test\/\$\{REGION\}\/mcp was not carried over/,
+    );
+    expect(bundles().find((s) => s.namespace === "both")?.command).toBe("npx");
+  });
+});
+
+describe("runImport -- args the import cannot carry are named, never silently dropped", () => {
+  it("names each non-string element by index, and a non-array args", async () => {
+    writeClaudeCode({
+      mcpServers: {
+        mcp: { command: "npx", args: ["-y", "@yawlabs/mcp@latest"] },
+        port: { command: "srv", args: ["--port", 8080, "--verbose", null] },
+        shapeless: { command: "srv", args: "--port 8080" },
+        fine: { command: "srv", args: ["--port", "8080"] },
+      },
+    });
+    const cap = capture();
+    const r = await runImport({ clientId: "claude-code", home: synthHome, cwd: synthCwd, keepOriginals: true, ...cap });
+    expect(r.exitCode).toBe(0);
+    const err = cap.errText();
+    expect(err).toMatch(/warning: .*ignoring args\[1\] on "port" \(expected a string value\)/);
+    expect(err).toMatch(/warning: .*ignoring args\[3\] on "port" \(expected a string value\)/);
+    expect(err).toMatch(
+      /warning: .*ignoring 'args' on "shapeless" \(expected an array of strings\) -- the server will start with none of its arguments/,
+    );
+    expect(err).not.toMatch(/on "fine"/);
+    // The import itself is unchanged: the strings survive, in order.
+    const rows = bundles();
+    expect(rows.find((s) => s.namespace === "port")?.args).toEqual(["--port", "--verbose"]);
+    expect(rows.find((s) => s.namespace === "shapeless")?.args).toBeUndefined();
+    expect(rows.find((s) => s.namespace === "fine")?.args).toEqual(["--port", "8080"]);
+  });
 });
 
 describe("runImport -- promptAnswer answers the bundles.json overwrite question too", () => {
@@ -2056,6 +2130,58 @@ describe("runImport -- the removal works on the file as it is NOW, not as the pl
     expect(Object.keys(after.mcpServers).sort()).toEqual(["github", "mcp"]);
     expect(after.mcpServers.github.args).toEqual(["-y", "a-different-server"]);
     expect(cap.errText()).toMatch(/changed there after the import read it: github/);
+  });
+
+  it("removes nothing when the yaw-mcp entry itself was removed after it was read", async () => {
+    // The wiring used to be judged only from the plan's view, so the
+    // originals came out even though the client could now reach none of them.
+    const path = writeClaudeCode(WIRED);
+    const cap = editBeforeRemoval(() => {
+      const now = JSON.parse(readFileSync(path, "utf8"));
+      delete now.mcpServers.mcp;
+      writeFileSync(path, JSON.stringify(now, null, 2));
+    });
+    const r = await runImport({
+      clientId: "claude-code",
+      home: synthHome,
+      cwd: synthCwd,
+      removeOriginals: true,
+      out: cap.out,
+      err: cap.err,
+    });
+    expect(r.exitCode).toBe(0);
+    const after = JSON.parse(readFileSync(path, "utf8"));
+    expect(Object.keys(after.mcpServers).sort()).toEqual(["github", "linear"]);
+    expect(cap.errText()).toMatch(
+      /Not removing the originals: the yaw-mcp entry in .* is no longer there -- no yaw-mcp entry in .*Run `yaw-mcp install claude-code` first/,
+    );
+    expect(cap.text()).not.toMatch(/Removed \d+ entr/);
+    // The import itself stands.
+    expect(
+      bundles()
+        .map((s) => s.namespace)
+        .sort(),
+    ).toEqual(["github", "linear"]);
+  });
+
+  it("still removes when the yaw-mcp entry was only rewritten meanwhile", async () => {
+    const path = writeClaudeCode(WIRED);
+    const cap = editBeforeRemoval(() => {
+      const now = JSON.parse(readFileSync(path, "utf8"));
+      now.mcpServers.mcp.args = ["-y", "@yawlabs/mcp@1.2.3"];
+      writeFileSync(path, JSON.stringify(now, null, 2));
+    });
+    const r = await runImport({
+      clientId: "claude-code",
+      home: synthHome,
+      cwd: synthCwd,
+      removeOriginals: true,
+      out: cap.out,
+      err: cap.err,
+    });
+    expect(r.exitCode).toBe(0);
+    const after = JSON.parse(readFileSync(path, "utf8"));
+    expect(Object.keys(after.mcpServers)).toEqual(["mcp"]);
   });
 
   it("says an entry the client deleted meanwhile is gone, not left behind", async () => {

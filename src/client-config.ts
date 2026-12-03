@@ -67,10 +67,13 @@ import {
   LEGACY_ENTRY_NAMES,
   type ResolvedPath,
 } from "./install-target-model.js";
+import { detectLineEnding } from "./line-ending.js";
 
 // The shared value helpers live in the leaf module (see the header) and are
 // re-exported here so every consumer keeps one import path for the model.
 export { canonicalJson, describeValueShape, launchOf, normalizeEntry, positionAt } from "./client-config-values.js";
+// Likewise the line-ending reader, which jsonc.ts needs too (line-ending.ts).
+export { detectLineEnding };
 
 // ---------------------------------------------------------------------------
 // Formats
@@ -857,20 +860,6 @@ export function resetConfigAdapterRegistry(): void {
 
 // `canonicalJson` and `describeValueShape` live in client-config-values.ts
 // (re-exported above).
-
-/** A text's own line ending, read from its first line break: CRLF, LF or a
- *  lone CR, and LF when it has none.
- *
- *  Syntax-agnostic -- it reads line breaks, not JSON or TOML -- so it is the
- *  one answer for every writer that adds a line break of its own to a file
- *  the user owns. The TOML adapter's `detectTomlEol` is this function.
- *  jsonc.ts keeps a private copy of the same regex: the JSON adapter this
- *  module imports is built on it, so an import back from there would be a
- *  cycle. */
-export function detectLineEnding(text: string): "\r\n" | "\n" | "\r" {
-  const match = /\r\n|\n|\r/.exec(text);
-  return match === null ? "\n" : (match[0] as "\r\n" | "\n" | "\r");
-}
 
 /** `text` with exactly one final line break, never doubled, in the text's own
  *  line ending.
