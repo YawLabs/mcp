@@ -567,8 +567,10 @@ describe("planLegacyConfigMigration", () => {
     // resetting it, and these cases assert on its call count.
     mockRename.mockClear();
     // Pinned for the same reason as the first block: a case below asserts on a
-    // WARN line that an inherited LOG_LEVEL=error would suppress.
+    // WARN line that an inherited LOG_LEVEL=error would suppress, and
+    // YAW_MCP_LOG_LEVEL cleared because a recognised one wins over LOG_LEVEL.
     vi.stubEnv("LOG_LEVEL", "warn");
+    vi.stubEnv("YAW_MCP_LOG_LEVEL", undefined);
   });
 
   afterEach(() => {
