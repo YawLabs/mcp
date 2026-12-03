@@ -136,14 +136,19 @@ function serveGoodArchive(): void {
 
 const mockCacheDir = vi.mocked(cacheDir);
 
-// Both fixtures live under os.tmpdir(); afterEach removes them.
-const APOSTROPHE_ROOT = path.join(os.tmpdir(), "yaw-mcp-O'Brien-extract-test");
+// Every fixture root is a child of a per-test mkdtemp dir, which afterEach
+// removes. Fixed names under os.tmpdir() were shared by every run on the
+// machine: a concurrent run's afterEach could delete this one's tree
+// mid-test, and a finalBin it left behind sent this run down resolveUv's
+// cache-hit fast path. The character under test lives in the CHILD's name.
+let tmpBase: string;
+const apostropheRoot = (): string => path.join(tmpBase, "yaw-mcp-O'Brien-extract-test");
 // Third fixture root, for the rename-race tests at the bottom of the file.
-const RENAME_ROOT = path.join(os.tmpdir(), "yaw-mcp-uv-rename-race-test");
+const renameRoot = (): string => path.join(tmpBase, "yaw-mcp-uv-rename-race-test");
 // Smart-quote roots keyed by code point (built at use time to avoid literal
 // smart-quote bytes floating in the file header).
 function smartRoot(codePoint: number): string {
-  return path.join(os.tmpdir(), `yaw-mcp-O${String.fromCharCode(codePoint)}Brien-smart-${codePoint.toString(16)}`);
+  return path.join(tmpBase, `yaw-mcp-O${String.fromCharCode(codePoint)}Brien-smart-${codePoint.toString(16)}`);
 }
 
 // win32 stub scope. process.platform/arch are read at call time inside
@@ -165,7 +170,8 @@ function restorePlatform(): void {
   origArch = undefined;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), "yaw-mcp-uv-extract-test-"));
   spawnCalls.length = 0;
   extractMode.materializeBinary = false;
   __resetUvBootstrap();
@@ -177,19 +183,16 @@ afterEach(async () => {
   restorePlatform();
   extractMode.materializeBinary = false;
   __resetUvBootstrap();
-  // resolveUv writes/extracts under cacheDir()/uv/<version>; clean every root.
-  await fs.rm(APOSTROPHE_ROOT, { recursive: true, force: true }).catch(() => {});
-  await fs.rm(RENAME_ROOT, { recursive: true, force: true }).catch(() => {});
-  for (const cp of [0x2018, 0x2019, 0x201a, 0x201b]) {
-    await fs.rm(smartRoot(cp), { recursive: true, force: true }).catch(() => {});
-  }
+  // resolveUv writes/extracts under cacheDir()/uv/<version>; every root is
+  // inside this test's own base.
+  await fs.rm(tmpBase, { recursive: true, force: true }).catch(() => {});
 });
 
 // ── Gap 12: ASCII apostrophe is allowed and reaches Expand-Archive ─────────
 describe("extractArchive apostrophe path (gap 12)", () => {
   it("passes validation and calls runCommand with ' -> '' escaped Expand-Archive command", async () => {
     forceWin32();
-    mockCacheDir.mockReturnValue(APOSTROPHE_ROOT);
+    mockCacheDir.mockReturnValue(apostropheRoot());
     serveGoodArchive();
 
     // extractArchive resolves (powershell mock exits 0) but the extracted dir
@@ -255,7 +258,7 @@ describe("extractArchive smart-quote guard (gap 13)", () => {
 // findBinary must locate just above it.
 describe("resolveUv rename race fallback", () => {
   // forceWin32() pins arch to x64, so the install dir is fully determined.
-  const finalBinPath = (): string => path.join(RENAME_ROOT, "uv", UV_VERSION, "x86_64-pc-windows-msvc", "uv.exe");
+  const finalBinPath = (): string => path.join(renameRoot(), "uv", UV_VERSION, "x86_64-pc-windows-msvc", "uv.exe");
 
   // The concurrent winner installs finalBin and is EXECUTING it, so Win32
   // refuses to replace the open image handle. Written from inside the mocked
@@ -274,7 +277,7 @@ describe("resolveUv rename race fallback", () => {
 
   it("resolves to finalBin when the rename fails but a good binary is already there", async () => {
     forceWin32();
-    mockCacheDir.mockReturnValue(RENAME_ROOT);
+    mockCacheDir.mockReturnValue(renameRoot());
     serveGoodArchive();
     extractMode.materializeBinary = true;
 
@@ -291,7 +294,7 @@ describe("resolveUv rename race fallback", () => {
 
   it("rethrows the rename failure when finalBin is empty (nothing usable to fall back on)", async () => {
     forceWin32();
-    mockCacheDir.mockReturnValue(RENAME_ROOT);
+    mockCacheDir.mockReturnValue(renameRoot());
     serveGoodArchive();
     extractMode.materializeBinary = true;
 

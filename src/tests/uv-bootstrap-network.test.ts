@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -19,14 +18,19 @@ vi.mock("../logger.js", () => ({ log: vi.fn() }));
 
 // Point cacheDir() at a throwaway temp dir so the cached-binary short-circuit
 // in resolveUv (a non-empty finalBin stat) never finds a real cached binary
-// from a previous developer bootstrap and skips the download path.
-vi.mock("../paths.js", () => {
+// from a previous developer bootstrap and skips the download path. Unique per
+// run (mkdtemp), not a fixed name: another run of this file on the machine (a
+// second pane or worktree) would otherwise rm -rf the shared dir in its
+// afterEach between this run's mkdir and its stat. vi.hoisted so the one value
+// reaches both the hoisted mock and the cleanup below; require() because
+// hoisted code runs above the top-level imports.
+const TEMP_CACHE = vi.hoisted(() => {
+  const nodeFs = require("node:fs");
   const nodeOs = require("node:os");
   const nodePath = require("node:path");
-  return {
-    cacheDir: () => nodePath.join(nodeOs.tmpdir(), "yaw-mcp-uvbn-test-cache"),
-  };
+  return nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "yaw-mcp-uvbn-test-cache-")) as string;
 });
+vi.mock("../paths.js", () => ({ cacheDir: () => TEMP_CACHE }));
 
 // Mock undici so we control every request() call without touching the network.
 // Individual tests configure the mock via vi.mocked(request).mockImplementation.
@@ -83,7 +87,6 @@ function fakeResponse(
 // ── shared setup ─────────────────────────────────────────────────────────
 
 const mockRequest = vi.mocked(request);
-const TEMP_CACHE = path.join(os.tmpdir(), "yaw-mcp-uvbn-test-cache");
 
 beforeEach(() => {
   __resetUvBootstrap();
@@ -111,6 +114,51 @@ describe("resolveUv install dir keying", () => {
     expect(target).not.toBeNull();
     const st = await fs.stat(path.join(TEMP_CACHE, "uv", UV_VERSION, target as string));
     expect(st.isDirectory()).toBe(true);
+  });
+});
+
+// ── leftovers of a killed bootstrap ───────────────────────────────────────
+
+describe("resolveUv sweeps a killed bootstrap's leftovers", () => {
+  it("removes stale per-pid archives and extract dirs on the cache hit, and keeps fresh ones", async () => {
+    // A broker killed between the archive write and the rename left them for
+    // good: the finally that removes them never ran, and every later run takes
+    // the cache hit without looking at the directory again.
+    const target = uvTarget() as string;
+    const ext = process.platform === "win32" ? "zip" : "tar.gz";
+    const installDir = path.join(TEMP_CACHE, "uv", UV_VERSION, target);
+    await fs.mkdir(installDir, { recursive: true });
+    const finalBin = path.join(installDir, process.platform === "win32" ? "uv.exe" : "uv");
+    await fs.writeFile(finalBin, "a cached uv");
+    const staleArchive = path.join(installDir, `uv-${target}.4242.${ext}`);
+    const staleExtract = path.join(installDir, "extract-4242-1700000000000");
+    const freshArchive = path.join(installDir, `uv-${target}.4343.${ext}`);
+    const freshExtract = path.join(installDir, `extract-4343-${Date.now()}`);
+    // Old, but not ours to touch: names the sweep must not match.
+    const unrelated = [path.join(installDir, `uv-${target}.${ext}`), path.join(installDir, "notes.txt")];
+    for (const f of [staleArchive, freshArchive, ...unrelated]) await fs.writeFile(f, "x");
+    for (const d of [staleExtract, freshExtract]) {
+      await fs.mkdir(d);
+      await fs.writeFile(path.join(d, "partial"), "x");
+    }
+    const hourAgo = new Date(Date.now() - 60 * 60_000);
+    for (const p of [staleArchive, staleExtract, ...unrelated]) await fs.utimes(p, hourAgo, hourAgo);
+
+    await expect(ensureUv()).resolves.toBe(finalBin);
+    expect(mockRequest).not.toHaveBeenCalled();
+
+    const exists = (p: string): Promise<boolean> =>
+      fs.stat(p).then(
+        () => true,
+        () => false,
+      );
+    expect(await exists(staleArchive)).toBe(false);
+    expect(await exists(staleExtract)).toBe(false);
+    // A concurrent bootstrap may still be using these.
+    expect(await exists(freshArchive)).toBe(true);
+    expect(await exists(freshExtract)).toBe(true);
+    for (const p of unrelated) expect(await exists(p), p).toBe(true);
+    expect(await exists(finalBin)).toBe(true);
   });
 });
 
