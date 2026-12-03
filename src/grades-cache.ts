@@ -102,9 +102,15 @@ function validateEntry(entry: unknown): CachedGrade | null {
  *  malformed -- never throws, so a list command degrades to "no cached grades"
  *  instead of crashing on a hand-edited file. The object has no prototype
  *  (see emptyGradesCache), so indexing it by a namespace never finds an
- *  inherited member. */
-export async function readGradesCache(home: string = homedir()): Promise<GradesCache> {
-  return readGradesCacheImpl(home, { strictRead: false });
+ *  inherited member.
+ *
+ *  `quiet` drops the two warn lines a malformed file logs, and changes
+ *  nothing else -- the same contract as persistence.ts loadStateClassified's
+ *  `quiet`. For a caller whose stderr is a machine contract polled on every
+ *  refresh (`yaw-mcp status --json`), where the logger's own line would land
+ *  past the command's `err` sink on every poll. */
+export async function readGradesCache(home: string = homedir(), opts: { quiet?: boolean } = {}): Promise<GradesCache> {
+  return readGradesCacheImpl(home, { strictRead: false, quiet: opts.quiet === true });
 }
 
 /** strictRead: true is the WRITE path's posture. writeGrade's
@@ -121,7 +127,7 @@ export async function readGradesCache(home: string = homedir()): Promise<GradesC
  *  replacing a malformed cache with a rebuilt one is fine -- it is
  *  disposable derived data, and both of those cases log a warning on the
  *  way out, so the rebuild is never the user's only clue. */
-async function readGradesCacheImpl(home: string, opts: { strictRead: boolean }): Promise<GradesCache> {
+async function readGradesCacheImpl(home: string, opts: { strictRead: boolean; quiet?: boolean }): Promise<GradesCache> {
   const path = gradesCachePath(home);
   let raw: string;
   try {
@@ -135,10 +141,12 @@ async function readGradesCacheImpl(home: string, opts: { strictRead: boolean }):
   try {
     parsed = parseJsonc(raw);
   } catch (err) {
-    log("warn", "grades.json is not valid JSON; ignoring", {
-      path,
-      error: err instanceof Error ? err.message : String(err),
-    });
+    if (!opts.quiet) {
+      log("warn", "grades.json is not valid JSON; ignoring", {
+        path,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     return emptyGradesCache();
   }
   // Warned about, not dropped in silence: a root that PARSES but is not a
@@ -149,10 +157,12 @@ async function readGradesCacheImpl(home: string, opts: { strictRead: boolean }):
   // nothing at all in the other. Both then rebuild the file on the next audit
   // (see the strictRead note above), so the warning is the only trace.
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    log("warn", "grades.json is not a JSON object of namespace -> grade; ignoring", {
-      path,
-      rootType: Array.isArray(parsed) ? "array" : parsed === null ? "null" : typeof parsed,
-    });
+    if (!opts.quiet) {
+      log("warn", "grades.json is not a JSON object of namespace -> grade; ignoring", {
+        path,
+        rootType: Array.isArray(parsed) ? "array" : parsed === null ? "null" : typeof parsed,
+      });
+    }
     return emptyGradesCache();
   }
   const out = emptyGradesCache();

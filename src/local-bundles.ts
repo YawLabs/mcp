@@ -42,7 +42,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { type ParseError, parse as parseJsoncTolerant } from "jsonc-parser";
 import { atomicWriteFile } from "./atomic-write.js";
 // The cross-process write lock reuses the auto-upgrade lock primitive (O_EXCL
@@ -52,7 +52,7 @@ import { acquireUpgradeLock } from "./auto-upgrade.js";
 import { editJsoncPath, parseJsonc, stripJsoncComments, stripTrailingCommas } from "./jsonc.js";
 import { log } from "./logger.js";
 import { managedNodeBin } from "./oam-spawn.js";
-import { findProjectConfigDir, gitBuildDir, userConfigDir } from "./paths.js";
+import { findProjectConfigDir, gitBuildDir, normalizeForCompare, userConfigDir } from "./paths.js";
 import { SECRET_NAME_RE } from "./secrets-vault.js";
 import {
   grantTrust,
@@ -92,6 +92,17 @@ export interface LocalBundlesFile {
 /** Build the absolute path to bundles.json inside a given config dir. */
 export function localBundlesPath(configDir: string): string {
   return join(configDir, BUNDLES_FILENAME);
+}
+
+/** Is `path` the user-global `~/.yaw-mcp/bundles.json` -- the file
+ *  `yaw-mcp set` edits -- rather than a project file? The ONE answer to that
+ *  question: `status`'s config scope and doctor's vault and git-source
+ *  sections all ask it, and three spellings of it could flip one surface to
+ *  "project" while another still said user-global. Resolved and compared the
+ *  way paths.ts folds case on case-insensitive filesystems, so it does not
+ *  rest on loadLocalBundles returning the path verbatim. */
+export function isUserGlobalBundlesPath(path: string, home: string): boolean {
+  return normalizeForCompare(resolve(path)) === normalizeForCompare(resolve(localBundlesPath(userConfigDir(home))));
 }
 
 /** Canonical regex for valid MCP server namespaces: the single definition.

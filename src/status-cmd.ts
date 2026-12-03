@@ -54,7 +54,7 @@ import { homedir } from "node:os";
 import { type GradesCache, readGradesCache } from "./grades-cache.js";
 import { scrubForWarning } from "./health-score.js";
 import type { NamespaceUsage } from "./learning.js";
-import { isRemoteEntry, loadLocalBundles, localBundlesPath } from "./local-bundles.js";
+import { isRemoteEntry, isUserGlobalBundlesPath, loadLocalBundles } from "./local-bundles.js";
 import { createStreamWriter } from "./logger.js";
 import { userConfigDir } from "./paths.js";
 import { isPersistenceDisabled, loadStateClassified, statePath } from "./persistence.js";
@@ -328,7 +328,6 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
   const env = opts.env ?? process.env;
 
   const configDir = userConfigDir(home);
-  const globalPath = localBundlesPath(configDir);
   const learningPath = statePath(configDir);
 
   // Three independent async reads, issued together: none of them needs
@@ -358,8 +357,16 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
     // or garbled cache already degrades to "no grades". The catch is the belt
     // to that braces, and it is what keeps a future regression there from
     // rejecting this whole Promise.all and taking the panel's poll down over
-    // disposable derived data. `list` wraps the same call the same way.
-    readGradesCache(home).catch(() => ({}) as GradesCache),
+    // disposable derived data. `list` wraps the same call the same way. The
+    // fallback has no prototype, as every map readGradesCache returns has
+    // none: a plain {} would let a namespace named `constructor` index
+    // Object.prototype's member (see the Object.hasOwn reads below).
+    //
+    // quiet, for the reason loadStateClassified is passed it below: the
+    // reader's own warn on a malformed grades.json went straight to stderr on
+    // every poll. A garbled cache already reads as "no audit grades" here,
+    // and `yaw-mcp list` is the surface that says why.
+    readGradesCache(home, { quiet: true }).catch(() => Object.create(null) as GradesCache),
     // quiet, as doctor's STATE section passes it: the loader's own warn is
     // worded for the server ("starting fresh"), and on the cli surface it went
     // straight to stderr. status reports a bad file itself, as
@@ -391,8 +398,12 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
   );
 
   const statusServers: StatusServer[] = servers.map((s) => {
-    const cached = grades[s.namespace];
-    const usage = learning[s.namespace];
+    // Own-property reads, both of them: NAMESPACE_RE admits `constructor`,
+    // and sanitizeLearning (persistence.ts) builds a plain {}, so a bare
+    // index with no row found Object's constructor function -- successRateOf
+    // then returned NaN, printed as `NaN%`.
+    const cached = Object.hasOwn(grades, s.namespace) ? grades[s.namespace] : undefined;
+    const usage = Object.hasOwn(learning, s.namespace) ? learning[s.namespace] : undefined;
     // Cache BEATS the bundles.json letter, matching runList: the cached one
     // was measured against the bytes on this machine, the config one is what
     // the catalog claimed at add time. A miss leaves the config value
@@ -425,13 +436,10 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
     version: VERSION,
     config: {
       path: loaded.path,
-      // Byte-exact comparison, on purpose and on an invariant: loadLocalBundles
-      // returns the global path VERBATIM from the same localBundlesPath(
-      // userConfigDir(home)) call made above, never normalized or realpathed,
-      // so a string compare is exact here. A project file is any OTHER path.
-      // If the loader ever starts resolving the path it returns, this must
-      // compare through paths.ts's normalizeForCompare instead.
-      scope: loaded.path === null ? null : loaded.path === globalPath ? "user" : "project",
+      // The one shared predicate doctor also asks, so the two commands cannot
+      // disagree about which file is the user-global one. A project file is
+      // any OTHER path.
+      scope: loaded.path === null ? null : isUserGlobalBundlesPath(loaded.path, home) ? "user" : "project",
       readable,
       warnings: loaded.warnings,
     },

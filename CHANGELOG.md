@@ -4,6 +4,18 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Fixed -- `doctor` and `status` report their own faults, in their own words**
+
+`yaw-mcp doctor` no longer writes yaw-mcp's server-style `warning:` lines to stderr on every run when the vault cannot be read, is not valid JSON, or has a damaged check marker or recovery slot -- the SECRET VAULT section already reports these itself. A v1/v2 vault whose verification marker is malformed (it still opens, and the next `yaw-mcp secrets set` re-stamps it) now gets its own `check:` line and a `vault.checkMarkerIgnored` field in `--json`. `yaw-mcp status` likewise no longer logs a malformed `grades.json` to stderr on each poll.
+
+`yaw-mcp status` showed `NaN%` for a server whose namespace is `constructor`. It now reports that server as never called.
+
+When one of doctor's own checks on a client config throws, the CLIENTS line no longer says the file "could not be read" and tells you to check its permissions. It now says doctor could not check the entry -- or, for a throw in the walk before any entry, the file -- and asks for a bug report. The `--json` row carries this in a new `checkFailed` field instead of `unreadable`. The warning is now given once per container, not once for the whole file, so it no longer appears under every scope that reads the file. `install --list` shows `check failed: <reason>` for such a row.
+
+`yaw-mcp doctor` reported a `state.json` whose `savedAt` is missing or not a number as "no persisted state yet", with zero counts and no RELIABILITY, even though the broker and `status` load its rows. It now counts those rows and prints `last saved: unknown`.
+
+`status` and `doctor` now share one check for which `bundles.json` is the user-global one, so they cannot disagree about it.
+
 **Fixed -- dismissing a secret prompt no longer locks the vault for the session**
 
 Closing the vault-passphrase or missing-credential prompt without answering (Esc, or the dialog's own close control) used to count as a decline: one reflexive dismissal of the startup prompt left every vault-backed server failing with "vault locked" until the client restarted. A dismissal now uses up only that one attempt, so a later activate asks again while the attempt budget lasts. Declining is still a decision and still ends the asking.

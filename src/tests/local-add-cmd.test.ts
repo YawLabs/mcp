@@ -2878,6 +2878,37 @@ describe("runList", () => {
     expect(text.includes(String.fromCharCode(27))).toBe(false);
   });
 
+  it("keeps the config letter of a server namespaced `constructor` when the cache has no row for it", async () => {
+    // A plain-object grades map (an injected reader's, or the catch fallback)
+    // used to be indexed bare: `constructor` found Object.prototype's member,
+    // truthy with no `.grade`, and the overlay blanked the entry's own letter.
+    await upsertUserBundle(
+      {
+        namespace: "constructor",
+        name: "Ctor",
+        command: "npx",
+        args: ["-y", "x"],
+        isActive: true,
+        complianceGrade: "B",
+      },
+      { home: synthHome },
+    );
+    for (const gradesReader of [async () => ({}), async () => Promise.reject(new Error("EIO"))]) {
+      const io = captureIO();
+      await runList({
+        json: true,
+        home: synthHome,
+        cwd: synthCwd,
+        out: (s) => io.out.push(s),
+        err: (s) => io.err.push(s),
+        gradesReader,
+      });
+      const row = JSON.parse(io.text()).servers[0];
+      expect(row).toMatchObject({ namespace: "constructor", complianceGrade: "B" });
+      expect(row.complianceGradedAt).toBeUndefined();
+    }
+  });
+
   it("reads the real grades.json when no reader override is supplied", async () => {
     await addFetch();
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
