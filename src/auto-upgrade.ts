@@ -147,6 +147,7 @@ import {
   comparablePath,
   detectInstallMethod,
   detectSea,
+  entryUnderGlobalPrefix,
   exactPackageSpec,
   fetchLatestVersion,
   GLOBAL_UPGRADE_METHODS,
@@ -166,9 +167,10 @@ declare const __VERSION__: string;
  *  Only win32 spawns with `shell: true`, so only win32 needs quoting; on
  *  POSIX the arg is passed through execve untouched and quoting it would
  *  put literal quotes INTO the path. Returns null when the value cannot be
- *  safely quoted, so the caller drops `--prefix` entirely rather than
- *  emitting a mangled command line -- npm's own prefix resolution is a
- *  worse-but-safe fallback, and a broken `--prefix` is not.
+ *  safely quoted, so no caller emits a mangled command line: the background
+ *  upgrade (maybeAutoUpgrade) then spawns nothing, and `yaw-mcp upgrade`,
+ *  which a person runs, drops `--prefix` and falls back to npm's own prefix
+ *  resolution -- worse, but safe, where a broken `--prefix` is not.
  *
  *  Narrower sibling of quoteForShell in compliance-cmd.ts; kept local so a
  *  background upgrade path does not depend on a CLI command module. */
@@ -298,11 +300,7 @@ export function detectRunningInstallPrefix(argvPath: string | undefined): string
 export function runsUnderNpmConfigPrefix(argvPath: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   const prefix = env.npm_config_prefix;
   if (!argvPath || prefix === undefined || prefix.trim() === "") return false;
-  const root = comparablePath(prefix.trim()).replace(/\/+$/, "");
-  const entry = comparablePath(argvPath);
-  return (
-    entry.startsWith(`${root}/lib/node_modules/@yawlabs/mcp/`) || entry.startsWith(`${root}/node_modules/@yawlabs/mcp/`)
-  );
+  return entryUnderGlobalPrefix(argvPath, prefix.trim());
 }
 
 /** May the background upgrade install into `prefix` unprompted?
@@ -450,8 +448,12 @@ function openLockSync(path: string): number {
  *  that child (see the header), so the holder can be dead while npm is still
  *  reifying the tree, and stealing on the holder's death would put a second
  *  reify on the same node_modules -- the collision the lock exists to
- *  prevent. Those callers keep the heartbeat + mtime rule and do not opt in
- *  (see AcquireLockOptions.probeHolder).
+ *  prevent. Those callers keep the mtime rule and do not opt in (see
+ *  AcquireLockOptions.probeHolder). Only the sidecars tree adds a heartbeat on
+ *  top (acquireSidecarsLock), because its whole-tree install can outlast the
+ *  window; the self-upgrade prefix (maybeAutoUpgrade, `upgrade --run`) takes
+ *  the lock once and relies on the ten-minute mtime window alone, sized for
+ *  one `npm install -g` of one package (see UPGRADE_LOCK_STALE_MS).
  *
  *  `kill(pid, 0)` sends no signal: ESRCH is "no such process" and settles it;
  *  EPERM is a live process we may not signal, which is still live. Anything
@@ -1294,10 +1296,23 @@ function installGlobalCopy(opts: {
   // prefix, so any account with a space in its name hit it on every stale
   // startup. Quote for the shell we actually invoke.
   const quotedPrefix = rawPrefix === null ? null : quoteShellArgIfNeeded(rawPrefix);
+  // A prefix that cannot be quoted for cmd.exe (a win32 path holding `%` or
+  // `"`) cannot ride on the argv at all, and dropping the flag would leave the
+  // bare `npm install -g` the no-prefix check above refuses: it installs into
+  // whatever prefix npm is configured with, not provably this tree. `yaw-mcp
+  // upgrade` may still fall back to that command, because a person runs it;
+  // nobody is asked before this spawn, so do not make it.
+  if (rawPrefix !== null && quotedPrefix === null) {
+    log(
+      "info",
+      `yaw-mcp ${outOfDate}; not upgrading in the background: the install prefix ${rawPrefix} cannot be passed safely through the shell npm runs under (it contains \`%\` or \`"\`), and an install without it may land in a different tree. To update this copy, run \`npm install -g --prefix <prefix> ${packageSpec}\` yourself with that path quoted for your shell.`,
+      { ...versions, method, prefix: rawPrefix },
+    );
+    return;
+  }
   // One whitelist for every spawn surface (upgrade-cmd's UPGRADE_COMMANDS):
-  // `--prefix` is inserted only for global-npm, and only when the prefix
-  // survived quoting -- a null quotedPrefix drops the flag rather than emit a
-  // mangled command line, and pnpm/bun never get one (rawPrefix is null there).
+  // `--prefix` is inserted only for global-npm, whose prefix survived quoting
+  // by now, and pnpm/bun never get one (rawPrefix is null there).
   const globalSpec = GLOBAL_UPGRADE_METHODS.includes(method)
     ? upgradeSpawnSpec(method, quotedPrefix, packageSpec)
     : null;
@@ -1317,15 +1332,6 @@ function installGlobalCopy(opts: {
     // on a single `${tmpdir()}/.yaw-mcp-upgrade.lock`, and on a shared POSIX box
     // another user's lock could be neither taken nor stolen. Tool + uid in the
     // filename restores "one lock per tool family per user".
-    //
-    // When rawPrefix was detected but quotedPrefix is null (an unquotable
-    // win32 path), the lock dir is where we WOULD install, not where npm
-    // will: `--prefix` was dropped from the argv, so npm writes into its own
-    // configured prefix while the lock and the attempt memo sit in the
-    // running copy's. The lock still serializes every yaw-mcp that detected
-    // this same prefix -- which is every copy a client spawns from this tree
-    // -- so two of them cannot run npm at once; it just cannot contend with a
-    // writer that locked npm's prefix directly.
     const lockDir = rawPrefix ?? tmpdir();
     const lockName =
       rawPrefix === null ? `.yaw-mcp-upgrade-${globalSpec.cmd}-${process.getuid?.() ?? "win"}.lock` : UPGRADE_LOCK_NAME;
@@ -1354,19 +1360,15 @@ function installGlobalCopy(opts: {
       ...versions,
       tool: globalSpec.cmd,
       // The RAW prefix, not the shell-quoted argv form -- a log field is read
-      // by a human, and stray quotes read as part of the path. Omitted when
-      // quoting failed, because then no `--prefix` was passed at all and npm
-      // resolves its own prefix.
-      prefix: quotedPrefix === null ? undefined : (rawPrefix ?? undefined),
+      // by a human, and stray quotes read as part of the path.
+      prefix: rawPrefix ?? undefined,
     });
     // If we have a detected prefix AND can cheaply discover npm's
     // configured global prefix, warn when they differ -- the user
     // likely has a multi-prefix setup and may be confused why one
     // copy updates while another stays stale. Best-effort, async,
-    // never blocks the upgrade itself. Gated on quotedPrefix because the
-    // warning claims we install into the running prefix, which is only true
-    // when the `--prefix` flag actually survived quoting.
-    if (method === "global-npm" && rawPrefix !== null && quotedPrefix !== null) {
+    // never blocks the upgrade itself.
+    if (method === "global-npm" && rawPrefix !== null) {
       // Fire-and-forget WITH a rejection sink. The default probe never
       // rejects, but an injected npmPrefixImpl (or a future comparablePath
       // that throws) would otherwise become an unhandled rejection inside

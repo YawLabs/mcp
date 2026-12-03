@@ -485,6 +485,10 @@ describe("probeOam default runner", () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(bin, "", { mode: 0o755 });
     process.env.OAM_BIN = bin;
+    // Pinned so the warn is counted at a known level: an ambient LOG_LEVEL or
+    // YAW_MCP_LOG_LEVEL (which wins) of error would drop it.
+    vi.stubEnv("LOG_LEVEL", "warn");
+    vi.stubEnv("YAW_MCP_LOG_LEVEL", undefined);
     try {
       const warnLines: string[] = [];
       vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown): boolean => {
@@ -498,6 +502,7 @@ describe("probeOam default runner", () => {
       expect(warnLines.filter((l) => l.includes("build-tree binary"))).toHaveLength(1);
     } finally {
       vi.restoreAllMocks();
+      vi.unstubAllEnvs();
       rmSync(join(tmpdir(), `yaw-mcp-buildtree-memo-${process.pid}`), { recursive: true, force: true });
     }
   });

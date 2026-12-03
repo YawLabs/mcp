@@ -286,9 +286,12 @@ async function resolveBundlesDefault(opts: {
   // Only the degraded-AND-empty pair is left uncached. The healthy shapes
   // all still cache on the first call, including "no bundles.json anywhere"
   // (path null), so the connect path does not re-read per spawn.
-  const degraded = bundles === null || (bundles.config === null && bundles.path !== null);
+  // Degraded (the loader threw, or a file exists and yielded no config) AND
+  // empty. Spelled out on `bundles` rather than through a `degraded` flag so
+  // the compiler sees what the code below relies on: past this branch,
+  // `bundles` is non-null.
   const resolved = bundles?.defaultRuntime ?? null;
-  if (degraded && resolved === null) {
+  if (bundles === null || (resolved === null && bundles.config === null && bundles.path !== null)) {
     // An earlier usable answer is KEPT, not dropped. Its files changed (that
     // is how this call got here), but what replaced them cannot be read --
     // typically a half-finished edit saved with a JSON syntax error. Dropping
@@ -311,7 +314,7 @@ async function resolveBundlesDefault(opts: {
     // is recorded as absent, and so is re-read once it reappears or the
     // window lapses.
     const path = bundles?.path ?? null;
-    if (path === null) {
+    if (bundles === null || bundles.path === null) {
       degradedProbe = null;
     } else {
       // Watch every file the load CONSULTED, as reported by the loader --
@@ -323,8 +326,9 @@ async function resolveBundlesDefault(opts: {
       // seen). consultedPaths is built where those inputs are actually
       // read, so it cannot drift from them. The DEGRADED_RECHECK_MS bound
       // above covers what it still cannot list -- a project `.yaw-mcp/`
-      // that does not exist yet.
-      const watched = bundles?.consultedPaths?.length ? bundles.consultedPaths : [path];
+      // that does not exist yet. Never empty: the loader always lists at
+      // least the user-global path.
+      const watched = bundles.consultedPaths;
       degradedProbe = { watched, signature: bundlesSignature(watched), at: now() };
     }
     if (!warnedDegradedBundles) {
@@ -344,11 +348,13 @@ async function resolveBundlesDefault(opts: {
   }
   degradedProbe = null;
   // `bundles` is non-null here (a null load is degraded-and-empty, handled
-  // above). The signature is taken after the read, with the same narrow
+  // above), and so is its consultedPaths -- which matters: an empty watched
+  // set would give a constant signature and cache this answer for the life of
+  // the process. The signature is taken after the read, with the same narrow
   // mid-read caveat as the degraded probe's: an edit that lands between the
   // read and this stat is described by the signature without having been
   // read, and stays unseen until the file moves again.
-  const watched = bundles?.consultedPaths ?? [];
+  const watched = bundles.consultedPaths;
   bundlesDefaultCache = { value: resolved, watched, signature: bundlesSignature(watched) };
   return resolved;
 }

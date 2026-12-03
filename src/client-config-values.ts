@@ -60,11 +60,14 @@ export function launchOf(value: unknown): LaunchEntry | null {
 }
 
 /** `offset` as a 1-based line/column pair against `raw`. Counts LF, so a CRLF
- *  file reports the line numbers an editor shows. */
+ *  file reports the line numbers an editor shows. A leading BOM stays in the
+ *  offset (ConfigPosition's contract) but is not a column: no editor shows
+ *  one, so line 1 starts AFTER it -- the column V8 and smol-toml report for
+ *  the same byte, since both parse the text with the BOM stripped. */
 export function positionAt(raw: string, offset: number): ConfigPosition {
   const clamped = Math.max(0, Math.min(offset, raw.length));
   let line = 1;
-  let lineStart = 0;
+  let lineStart = raw.charCodeAt(0) === 0xfeff && clamped > 0 ? 1 : 0;
   for (let i = 0; i < clamped; i++) {
     if (raw[i] === "\n") {
       line++;

@@ -370,19 +370,24 @@ describe("loadYawMcpConfig — bad files are reported as policy errors", () => {
 });
 
 describe("loadYawMcpConfig — servers/blocked merging", () => {
-  it("project allow-list narrows global", async () => {
+  // Each project list names one namespace the global list leaves out ("x",
+  // "z"): with a subset alone, a pickServers that REPLACED the global list
+  // with the project one would pass too. Intersecting drops it, and says so.
+  it("project allow-list narrows global: an entry outside it is dropped, with a warning", async () => {
     writeConfig(synthHome, CONFIG_FILENAME, { servers: ["a", "b"] });
-    writeConfig(synthCwd, CONFIG_FILENAME, { servers: ["b"] });
+    writeConfig(synthCwd, CONFIG_FILENAME, { servers: ["b", "x"] });
     const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
     expect(r.servers).toEqual(["b"]);
+    expect(r.warnings.some((w) => w.includes("'x'") && w.includes("can only narrow"))).toBe(true);
   });
 
   it("local allow-list wins over project, within global", async () => {
     writeConfig(synthHome, CONFIG_FILENAME, { servers: ["a", "c"] });
     writeConfig(synthCwd, CONFIG_FILENAME, { servers: ["a"] });
-    writeConfig(synthCwd, LOCAL_CONFIG_FILENAME, { servers: ["c"] });
+    writeConfig(synthCwd, LOCAL_CONFIG_FILENAME, { servers: ["c", "z"] });
     const r = await loadYawMcpConfig({ cwd: synthCwd, home: synthHome, env: {} });
     expect(r.servers).toEqual(["c"]);
+    expect(r.warnings.some((w) => w.includes("'z'") && w.includes("can only narrow"))).toBe(true);
   });
 
   it("blocked unions across all scopes", async () => {
@@ -908,13 +913,6 @@ describe("toProfile (loadYawMcpConfig -> Profile)", () => {
     const p = await resolveProfile(synthCwd, synthHome);
     expect(p).not.toBeNull();
     expect(p?.blockedToolsPaths).toBeUndefined();
-  });
-
-  it("project allow-list takes precedence over global", async () => {
-    writeConfig(synthHome, CONFIG_FILENAME, { servers: ["github", "postgres"] });
-    writeConfig(synthCwd, CONFIG_FILENAME, { servers: ["github"] });
-    const p = await resolveProfile(synthCwd, synthHome);
-    expect(p?.servers).toEqual(["github"]);
   });
 });
 

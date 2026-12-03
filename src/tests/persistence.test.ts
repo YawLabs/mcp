@@ -42,8 +42,9 @@ describe("persistence.loadState", () => {
     // A directory at the state path makes readFile fail with EISDIR --
     // standing in for the transient EACCES/EBUSY handle class. The state
     // on disk is presumed healthy, so the caller must be told not to save
-    // the empty stand-in over it: server.ts leaves persistenceReady false
-    // when this flag is set.
+    // the empty stand-in over it: server.ts keeps saving on and relies on
+    // StateSync's re-read/defer to protect the file (only a newer-schema
+    // file disables saving for the session).
     mkdirSync(file, { recursive: true });
     const s = await loadState(file);
     expect(s.loadFailed).toBe(true);
@@ -853,14 +854,16 @@ describe("persistence.isPersistenceDisabled", () => {
   it("defaults to process.env, re-read on every call", () => {
     // The default argument is evaluated per call, which is what lets server.ts
     // drop its own process.env copy: a value exported after module load still
-    // counts.
-    delete process.env.YAW_MCP_DISABLE_PERSISTENCE;
-    expect(isPersistenceDisabled()).toBe(false);
-    process.env.YAW_MCP_DISABLE_PERSISTENCE = "1";
+    // counts. stubEnv, not delete/assign: unstubAllEnvs puts back whatever
+    // the operator exported, where a bare delete in `finally` erased it for
+    // the rest of the worker.
     try {
+      vi.stubEnv("YAW_MCP_DISABLE_PERSISTENCE", undefined);
+      expect(isPersistenceDisabled()).toBe(false);
+      vi.stubEnv("YAW_MCP_DISABLE_PERSISTENCE", "1");
       expect(isPersistenceDisabled()).toBe(true);
     } finally {
-      delete process.env.YAW_MCP_DISABLE_PERSISTENCE;
+      vi.unstubAllEnvs();
     }
   });
 });

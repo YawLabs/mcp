@@ -174,8 +174,11 @@ describe("classifyError", () => {
     ["domain noun after status intro", "status 401 token expired", "unauthorized"],
     ["domain noun after status-code intro", "Request failed with status code 401: token invalid", "unauthorized"],
     ["domain noun after error intro", "error 429 requests exhausted, retry later", "rate_limited"],
-    // ...while the same domain noun after a COUNT verb is a count.
-    ["domain noun after count verb", "received 429 requests in the last hour", "upstream_error"],
+    // ...while the same domain noun after a COUNT verb is a count. "token",
+    // the noun "status 401 token expired" above lets through: the table
+    // already has the "received 429 requests" spelling under "request count
+    // is not a rate limit".
+    ["domain noun after count verb", "returned 401 tokens for the batch", "upstream_error"],
     // Punctuation after a bridge word.
     ["bridge then parenthesised code", "Request failed with (429)", "rate_limited"],
     ["bridge then bracketed code", "responded with [429]", "rate_limited"],

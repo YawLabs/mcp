@@ -476,6 +476,18 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
       reports.push({ ...base, status, error });
       printErr(`yaw-mcp update: ${e.namespace}: ${error}`);
     };
+    // Set by writePin's last failure: true for the one failure that comes
+    // after the write (see below), so a caller can tell whether the file moved.
+    let failedWriteLanded = false;
+    // buildGitSource records this file in refs.json as pinning the build it
+    // made. When the file then does NOT pin it -- the start check failed, or the
+    // pin write did -- put the record back on the pin the file still holds, or
+    // drop it when the file pins no commit, so GC does not keep a build nothing
+    // pins.
+    const restorePinRecord = async (built: string): Promise<void> => {
+      if (e.git.commit) await recordGitPin(e.namespace, file.path, e.git.commit, home, warn);
+      else await forgetGitPin(e.namespace, file.path, built, home, warn);
+    };
     // `onFail` replaces the default failure entry when the caller has a truer
     // one to push (the same-commit start-check failure below).
     // `written` is true for the one failure that comes after the write.
@@ -497,6 +509,7 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
         // the file was written and is untrusted now, and names yaw-mcp trust.
         const message = (x as Error).message;
         const written = x instanceof ProjectRegrantError;
+        failedWriteLanded = written;
         if (onFail) onFail(message, written);
         else if (!written) failed(`${message}\nThe pin did not move.`);
         else if (patch.commit !== undefined && patch.commit !== e.git.commit) {
@@ -546,7 +559,15 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
         continue;
       }
       const moved = r.commit !== e.git.commit;
-      if ((moved || tokenChanged) && !(await writePin({ commit: r.commit, ...tokenPatch }))) continue;
+      if ((moved || tokenChanged) && !(await writePin({ commit: r.commit, ...tokenPatch }))) {
+        // The write landed before its re-grant failed: the file pins r.commit
+        // now, and a kept build was never recorded for it, so record it here.
+        // Otherwise the file did not move, and a rebuild's record of the
+        // target for it goes back.
+        if (failedWriteLanded) await recordGitPin(e.namespace, file.path, r.commit, home, warn);
+        else if (r.rebuilt) await restorePinRecord(r.commit);
+        continue;
+      }
       if (moved) {
         // The last check's remote tip is still what it was; only the pin moved.
         const prev = readGitState(home)[e.namespace];
@@ -670,11 +691,8 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
       //    entry says so, keeps the old ref, and still reports the check;
       //  - an entry with no commit pinned: there is no previous build, and
       //    bundles.json is not written.
-      // buildGitSource recorded this file in refs.json as using the new build:
-      // put the record back on the pin the file still holds, or drop it when
-      // the file pins no commit, so GC does not keep a build nothing pins.
-      if (e.git.commit) await recordGitPin(e.namespace, file.path, e.git.commit, home, warn);
-      else await forgetGitPin(e.namespace, file.path, build.commit, home, warn);
+      // buildGitSource recorded this file in refs.json as using the new build.
+      await restorePinRecord(build.commit);
       const startError = startFailureTail(started.error, prepared.secrets);
       if (e.git.commit && build.commit === e.git.commit) {
         // Same commit: the failed build is the pinned one. Write the ref /
@@ -755,6 +773,9 @@ export async function runUpdate(opts: UpdateCommandOptions = {}): Promise<{ exit
       continue;
     }
     if (!(await writePin({ commit: build.commit, ...(refChanged ? { ref: resolved.ref } : {}), ...tokenPatch }))) {
+      // The file still pins the old commit, unless the write landed before
+      // its re-grant failed (failedWriteLanded) -- then the record is right.
+      if (!failedWriteLanded) await restorePinRecord(build.commit);
       continue;
     }
     state[e.namespace] = { ...stateEntry(e, resolved.ref, resolved.kind, remote, tags, now), pinned: build.commit };
