@@ -67,6 +67,7 @@ import {
   gitRoot,
   userConfigDir,
 } from "./paths.js";
+import { isInteractivePrompt } from "./readline-question.js";
 import {
   getSecret,
   loadVault,
@@ -418,12 +419,15 @@ export function runGit(args: string[], ctx: GitRunContext, cwd?: string): Promis
     child.on("error", () => resolve({ code: -1, stdout, stderr, spawnFailed: true }));
     child.on("close", (code, signal) => {
       if (code !== null) resolve({ code, stdout, stderr });
-      else
-        resolve({
-          code: -1,
-          stdout,
-          stderr: `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}git was stopped by ${signal ?? "a signal"}`,
-        });
+      else {
+        // The child's own output and our sentence, joined the way `fail` joins
+        // a message with git's tail: one newline between non-empty parts. Not a
+        // hand-rolled trailing-newline terminator -- this text is a message the
+        // caller reports, not a file being written, so there is no line ending
+        // of the file's own to preserve.
+        const parts = [stderr.trimEnd(), `git was stopped by ${signal ?? "a signal"}`].filter((p) => p !== "");
+        resolve({ code: -1, stdout, stderr: parts.join("\n") });
+      }
     });
   });
 }
@@ -1287,12 +1291,14 @@ class PassphraseCancelledError extends Error {}
 /** The terminal prompt behind GitBuildContext.askPassphrase: a no-echo read on
  *  this process's own stdin, prompt on stderr (stdout may be a pipe the
  *  caller reads). The ends judged are the ones the prompt uses, not the
- *  consent prompt's -- which asks on stdout, and is why `ctx.interactive`
- *  (isInteractivePrompt, stdin+stdout) cannot decide this one on its own. A
- *  caller that asks passes its own streams; this default reads process.std*.
+ *  consent prompt's -- which asks on stdout -- so this passes process.stderr
+ *  as the output end of the shared verdict (isInteractivePrompt), the way
+ *  secrets-cmd passes its own prompt end; judging stdin+stdout there would
+ *  refuse a passphrase prompt on a run whose stdout is a pipe. A caller that
+ *  asks passes its own streams; this default reads process.std*.
  *  null when no prompt is possible (or the terminal would not turn echo off). */
 async function askPassphraseOnTTY(name: string): Promise<string | null | "cancelled"> {
-  if (process.stdin.isTTY !== true || process.stderr.isTTY !== true) return null;
+  if (!isInteractivePrompt({ io: { stdin: process.stdin, stdout: process.stderr } })) return null;
   const days = rememberedUnlockDays();
   const note = days > 0 ? `; this device will try to remember the unlock for ${days} days` : "";
   const answer = await readLineFromTTY(
