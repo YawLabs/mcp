@@ -281,6 +281,22 @@ import {
 // this way).
 import { resolveUvSpawn } from "../uv-bootstrap.js";
 
+// Every test starts from the factory's passthroughs. vi.clearAllMocks (what
+// most suites' afterEach calls) drops calls but KEEPS implementations, so the
+// `/usr/bin/oam` rewrite an oam suite primed with mockResolvedValue used to
+// survive into the next suite -- and only the suites that happened to
+// mockReset in their own beforeEach were safe. Reordered (vitest
+// --sequence.shuffle.tests), the list-changed, capability-bridge and
+// activation-failure suites spawned '/usr/bin/oam' instead of their configured
+// command and saw an unintended downgrade respawn. mockReset restores the
+// vi.fn(impl) passthrough; a file-level hook runs before every describe-level
+// one, so a suite that primes its own rewrite still does.
+beforeEach(() => {
+  vi.mocked(resolveOamSpawn).mockReset();
+  vi.mocked(resolveManagedSpawn).mockReset();
+  vi.mocked(npxUnderNode).mockReset();
+});
+
 // Minimal stand-in for the MCP SDK Client — only the listTools/listResources/
 // listPrompts methods we call. `as any` covers the type shape mismatch.
 function makeClient(overrides: Record<string, any>): any {
@@ -2279,19 +2295,6 @@ describe("resolveServerEnv", () => {
     });
   });
 
-  it("throws when YAW_MCP_VAULT_PASSPHRASE is not set and secret refs are present", async () => {
-    vi.mocked(hasSecretRefs).mockReturnValue(true);
-    delete process.env.YAW_MCP_VAULT_PASSPHRASE;
-    // Primed HERE, not inherited: resolveServerEnv loads the vault before it
-    // looks at the passphrase, and "no vault" is a plain Error rather than the
-    // typed one. Only a vault holding an entry reaches the passphrase check.
-    vi.mocked(loadVault).mockResolvedValue({ version: 1, salt: "abc", entries: { MY_TOKEN: {} } } as any);
-
-    const config = makeLocalConfig({ env: { TOKEN: "${secret:MY_TOKEN}" } });
-
-    await expect(connectToUpstream(config)).rejects.toThrow(/vault locked.*YAW_MCP_VAULT_PASSPHRASE/);
-  });
-
   it("refuses on a locked vault BEFORE resolving the launch command: no uv bootstrap, no oam probe", async () => {
     // The vault check is the one refusal on the local path that costs nothing
     // to decide. It used to run AFTER resolveUvSpawn (a ~20MB download on a
@@ -2321,7 +2324,7 @@ describe("resolveServerEnv", () => {
     expect(_sdkBehavior.stdioConstructions).toHaveLength(0);
   });
 
-  it("throws a TYPED VaultPassphraseRequiredError carrying the namespace and ref keys", async () => {
+  it("throws a TYPED VaultPassphraseRequiredError (reason missing) carrying the namespace and ref keys", async () => {
     // The type is what lets the activation path tell "yaw-mcp needs its vault
     // passphrase" apart from "the child says a credential is missing". Matching
     // on message text instead would let any upstream induce the vault prompt by
@@ -2347,6 +2350,10 @@ describe("resolveServerEnv", () => {
     expect(vaultErr.namespace).toBe("test");
     // Only the env keys that actually carry a ref -- PLAIN is a literal.
     expect(vaultErr.refKeys).toEqual(["TOKEN"]);
+    // No passphrase at all, as opposed to a wrong one ("invalid", pinned in
+    // the wrong-passphrase describe), and the message names the variable.
+    expect(vaultErr.reason).toBe("missing");
+    expect(vaultErr.message).toMatch(/vault locked.*YAW_MCP_VAULT_PASSPHRASE/);
     // NOT an ActivationError: no child ever ran, and the oam boot-probe
     // downgrade keys off that type to decide what is worth retrying.
     expect(err).not.toBeInstanceOf(ActivationError);
@@ -2610,19 +2617,15 @@ describe("connectToUpstream oam boot-probe fallback", () => {
   });
 
   // The wiring case for the workaround, in a nested describe so the rewrite
-  // implementation is installed and RESTORED around exactly these tests:
-  // `vi.clearAllMocks()` in the parent afterEach clears calls, not
-  // implementations (the managed describe re-primes resolveManagedSpawn for
-  // this same reason), and a leaked rewrite would silently change every later
-  // spawn in this file.
+  // implementation is installed around exactly these tests. The file-level
+  // beforeEach's mockReset restores the passthrough before every later test
+  // (`vi.clearAllMocks()` alone clears calls, not implementations), so a
+  // leaked rewrite cannot silently change a later spawn in this file.
   describe("npxUnderNode respawn wiring", () => {
     beforeEach(() => {
       vi.mocked(npxUnderNode).mockImplementation((command, args: string[]) =>
         command === "npx" ? { command: "C:\\nodejs\\node.exe", args: ["C:\\npx-cli.js", ...args] } : { command, args },
       );
-    });
-    afterEach(() => {
-      vi.mocked(npxUnderNode).mockImplementation((command: string, args: string[]) => ({ command, args }));
     });
 
     it("applies npxUnderNode to the respawn argv (the oam spawn-verbatim workaround wiring)", async () => {
@@ -2974,13 +2977,9 @@ describe("connectToUpstream managed-sidecar default spawn", () => {
     vi.mocked(defaultRuntime).mockResolvedValue(null);
   });
   afterEach(() => {
+    // The mockReturnValue a managed test sets is dropped by the file-level
+    // beforeEach's mockReset before the next test, in any suite.
     vi.clearAllMocks();
-    // clearAllMocks keeps IMPLEMENTATIONS, so the mockReturnValue a managed
-    // test just set would leak into every later describe (which reset
-    // resolveOamSpawn but never had a reason to touch this one) and rewrite
-    // spawns this file's other suites assert never happened. Re-prime the
-    // factory's passthrough explicitly.
-    vi.mocked(resolveManagedSpawn).mockImplementation((command: string, args: string[]) => ({ command, args }));
   });
 
   it("rewrites a raw npx launch to the managed tree when oam did not take it", async () => {
@@ -5296,26 +5295,8 @@ describe("resolveServerEnv -- wrong passphrase", () => {
     expect((err as Error).message).toContain(VAULT_CHECK_CORRUPT_ERROR);
   });
 
-  it('still reports reason "missing" when no passphrase exists at all', async () => {
-    vi.mocked(hasSecretRefs).mockReturnValue(true);
-    delete process.env.YAW_MCP_VAULT_PASSPHRASE;
-    // Primed HERE, not inherited: resolveServerEnv loads the vault before it
-    // looks at the passphrase, and "no vault" is a plain Error rather than the
-    // typed one. Only a vault holding an entry reaches the passphrase check.
-    vi.mocked(loadVault).mockResolvedValue({ version: 1, salt: "abc", entries: { MY_TOKEN: {} } } as any);
-
-    const config = makeLocalConfig({ env: { TOKEN: "${secret:MY_TOKEN}" } });
-
-    let err: unknown;
-    try {
-      await connectToUpstream(config);
-    } catch (e) {
-      err = e;
-    }
-
-    expect(err).toBeInstanceOf(VaultPassphraseRequiredError);
-    expect((err as VaultPassphraseRequiredError).reason).toBe("missing");
-  });
+  // Reason "missing" (no passphrase at all) is pinned by the typed-error test
+  // in the resolveServerEnv describe, which connects the same config.
 });
 
 // ---------------------------------------------------------------------------
@@ -5379,6 +5360,54 @@ describe("upstream instructions capture", () => {
 // The rule these pin: a SLOW phase reports that it is still running; a FAST
 // one says nothing extra.
 // ---------------------------------------------------------------------------
+
+// The mergeChildEnv wiring, end to end: what connectToUpstream hands the stdio
+// transport when the server's env and the broker's spell one variable in
+// different case. Windows only -- elsewhere env names are case-sensitive and
+// two spellings are two variables -- so on linux and macOS the pure
+// mergeChildEnv unit tests above are what covers the fold.
+describe("connectToUpstream child env case folding (win32)", () => {
+  beforeEach(() => {
+    vi.mocked(hasSecretRefs).mockReturnValue(false);
+    _sdkBehavior.clientConnect = () => Promise.resolve();
+    _sdkBehavior.clientClose = () => Promise.resolve();
+    _sdkBehavior.lastStdioArgs = null;
+    resetOamDowngrades();
+    resetManagedDowngrades();
+    vi.mocked(defaultRuntime).mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.clearAllMocks();
+  });
+
+  it.runIf(process.platform === "win32")(
+    "hands the child the server's value for a variable the broker spells in another case",
+    async () => {
+      vi.stubEnv("YAW_MCP_TEST_CASE_VAR", "from-broker");
+      await connectToUpstream(makeLocalConfig({ env: { yaw_mcp_test_case_var: "from-server" } }));
+      const env = _sdkBehavior.lastStdioArgs?.env ?? {};
+      const spellings = Object.keys(env).filter((k) => k.toUpperCase() === "YAW_MCP_TEST_CASE_VAR");
+      expect(spellings).toEqual(["YAW_MCP_TEST_CASE_VAR"]);
+      expect(env.YAW_MCP_TEST_CASE_VAR).toBe("from-server");
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "hands the transport the server's own Path as PATH, with no other-case spelling left behind",
+    async () => {
+      // The variable this exists for: Windows delivers `Path`, the broker's
+      // own env carries PATH, and a server pinning its own Path must win
+      // without a second spelling reaching the child beside it.
+      await connectToUpstream(makeLocalConfig({ env: { Path: "C:\\mine" } }));
+      const env = _sdkBehavior.lastStdioArgs?.env ?? {};
+      expect(env.PATH).toBe("C:\\mine");
+      const pathKeys = Object.keys(env).filter((k) => k.toUpperCase() === "PATH");
+      expect(pathKeys, "a second spelling of PATH reached the child").toEqual(["PATH"]);
+    },
+  );
+});
 
 describe("connectToUpstream progress reporting", () => {
   beforeEach(() => {
@@ -5481,22 +5510,6 @@ describe("connectToUpstream progress reporting", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(messages.filter((m) => m.includes("resolving its launch command"))).toHaveLength(resolving);
   });
-
-  it.runIf(process.platform === "win32")(
-    "hands the child the server's value for a variable the broker spells in another case",
-    async () => {
-      vi.stubEnv("YAW_MCP_TEST_CASE_VAR", "from-broker");
-      try {
-        await connectToUpstream(makeLocalConfig({ env: { yaw_mcp_test_case_var: "from-server" } }));
-        const env = _sdkBehavior.lastStdioArgs?.env ?? {};
-        const spellings = Object.keys(env).filter((k) => k.toUpperCase() === "YAW_MCP_TEST_CASE_VAR");
-        expect(spellings).toEqual(["YAW_MCP_TEST_CASE_VAR"]);
-        expect(env.YAW_MCP_TEST_CASE_VAR).toBe("from-server");
-      } finally {
-        vi.unstubAllEnvs();
-      }
-    },
-  );
 
   it("marks the handshake/inventory boundary, so a slow tool list is not read as a slow spawn", async () => {
     const messages: string[] = [];

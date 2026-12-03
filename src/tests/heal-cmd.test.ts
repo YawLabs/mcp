@@ -25,7 +25,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runHeal } from "../heal-cmd.js";
+import { parseHealArgs, runHeal } from "../heal-cmd.js";
 import {
   type FailedHeal,
   type HealedEntry,
@@ -153,6 +153,62 @@ describe("runHeal -- a stale entry the sweep could not re-point", () => {
   });
 });
 
+describe("runHeal -- the sweep itself throws", () => {
+  it("prints the reason on stderr, writes nothing to stdout, and exits 1", async () => {
+    // The sweep catches a per-file problem itself, so reaching runHeal's catch
+    // means the whole run went wrong. This line is its ONLY surface: the app
+    // maps any non-zero exit to a benign "skipped (exit N)" -- the same line an
+    // older broker that does not know this verb prints -- so an unreported
+    // throw would read as a no-op forever. Both arms of the message are pinned:
+    // an Error's own text, and String(e) for anything else thrown.
+    let io = captureStreams();
+    const { exitCode } = await runHeal({}, async () => {
+      throw new Error("boom");
+    });
+    expect(exitCode).toBe(1);
+    expect(io.stdout()).toBe("");
+    expect(io.stderr()).toBe("yaw-mcp heal: boom\n");
+
+    vi.restoreAllMocks();
+    io = captureStreams();
+    const plain = await runHeal({}, async () => {
+      throw "plain";
+    });
+    expect(plain.exitCode).toBe(1);
+    expect(io.stdout()).toBe("");
+    expect(io.stderr()).toBe("yaw-mcp heal: plain\n");
+  });
+});
+
+describe("parseHealArgs -- the flag table the dispatcher reads", () => {
+  it("--help and -h ask for help; an unknown option names itself above the usage; the three real flags each parse", () => {
+    // `help: true` is what sends a help request to the exit-0 usage path while
+    // every other refusal exits 2, so a typo'd flag MUST come back without it --
+    // and with the offending flag named above the usage, since USAGE alone
+    // would leave the user hunting for what was rejected. USAGE is not
+    // exported, so both assertions key on the opening line of each string.
+    for (const arg of ["--help", "-h"]) {
+      const r = parseHealArgs([arg]);
+      expect(r.ok).toBe(false);
+      if (!r.ok) {
+        expect(r.help).toBe(true);
+        expect(r.error.startsWith("Usage: yaw-mcp heal")).toBe(true);
+      }
+    }
+
+    const bogus = parseHealArgs(["--bogus"]);
+    expect(bogus.ok).toBe(false);
+    if (!bogus.ok) {
+      expect(bogus.error.startsWith("yaw-mcp heal: unknown option --bogus")).toBe(true);
+      expect(bogus.help).toBeUndefined();
+    }
+
+    expect(parseHealArgs(["--json"])).toEqual({ ok: true, options: { json: true } });
+    expect(parseHealArgs(["--dry-run"])).toEqual({ ok: true, options: { dryRun: true } });
+    expect(parseHealArgs(["--quiet"])).toEqual({ ok: true, options: { quiet: true } });
+  });
+});
+
 describe("runHeal -- the outcomes that were already right keep their output and exit 0", () => {
   const UNHEALABLE: UnhealableConfig = { clientId: "codex-cli", scope: "user", path: CONFIG, reason: "malformed" };
 
@@ -212,13 +268,44 @@ describe("runHeal -- the outcomes that were already right keep their output and 
   });
 
   it("the read-only marker comes from the real sweep, not only the seam", async () => {
-    const io = captureStreams();
-    const { exitCode } = await runHeal({}, (opts) =>
-      healStaleBrokerEntries({ ...opts, env: { YAW_MCP_READONLY_DIAGNOSTICS: "1" } }),
-    );
-    expect(exitCode).toBe(0);
-    expect(io.stdout()).not.toContain("No stale yaw-mcp entries found.");
-    expect(io.stderr()).toContain("YAW_MCP_READONLY_DIAGNOSTICS");
+    // Pinned to a fake home holding a stale entry, with both oam seams
+    // stubbed: the gate under test is the only thing between this case and a
+    // writing sweep, so if it ever regresses the sweep rewrites this temp file
+    // (and the byte check below goes red) rather than the developer's real
+    // client configs.
+    const home = mkdtempSync(join(tmpdir(), "yaw-heal-cmd-ro-"));
+    try {
+      const config = join(home, ".codex", "config.toml");
+      mkdirSync(dirname(config), { recursive: true });
+      const dead = join(home, "gone", "node_modules", "@yawlabs", "mcp", "dist", "index.js");
+      const before = `[mcp_servers.mcp]\ncommand = "oam"\nargs = ["run", "--no-check", ${JSON.stringify(dead)}]\n`;
+      writeFileSync(config, before);
+      const io = captureStreams();
+      const { exitCode } = await runHeal({}, (opts) =>
+        healStaleBrokerEntries({
+          ...opts,
+          home,
+          cwd: home,
+          env: { YAW_MCP_READONLY_DIAGNOSTICS: "1" },
+          // oam absent: the rebuilt entry would be the npx one.
+          oamProbe: () => ({
+            bin: null,
+            binPath: null,
+            version: null,
+            belowMin: false,
+            failure: null,
+            failureDetail: null,
+          }),
+          resolveOamEntry: () => null,
+        }),
+      );
+      expect(exitCode).toBe(0);
+      expect(io.stdout()).not.toContain("No stale yaw-mcp entries found.");
+      expect(io.stderr()).toContain("YAW_MCP_READONLY_DIAGNOSTICS");
+      expect(readFileSync(config, "utf8")).toBe(before);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("under read-only, --json --dry-run reports dryRun alongside readOnly, and --quiet drops the note", async () => {
@@ -370,7 +457,11 @@ describe("yaw-mcp heal over a config it cannot write -- the audited run", () => 
     );
     // What the dispatcher sets for every subcommand: warnings as plain lines,
     // the server's info telemetry dropped.
+    // YAW_MCP_LOG_LEVEL is cleared too: a recognised one wins over LOG_LEVEL
+    // and also switches the cli surface to the structured stream, which the
+    // exact stderr checks below would not match.
     vi.stubEnv("LOG_LEVEL", undefined);
+    vi.stubEnv("YAW_MCP_LOG_LEVEL", undefined);
     setLogSurface("cli");
   });
 

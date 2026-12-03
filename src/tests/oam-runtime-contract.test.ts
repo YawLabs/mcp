@@ -13,16 +13,75 @@
 // or above MIN_OAM_VERSION, the same gate the broker uses before hosting
 // anything on it. Without one it skips: there is no runtime to check, and a
 // below-floor oam is one the broker never hosts on.
+//
+// A skipped run reads exactly like a green one, and there is no CI leg to run
+// these anywhere else. So YAW_MCP_REQUIRE_OAM=1 turns "no usable oam" into a
+// FAILURE (the first describe below, which never skips): release.sh exports it
+// for its test gate, so a release cannot ship with these contracts unmeasured.
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { stripInternalSecretsFromEnv } from "../internal-secret-env.js";
-import { oamHeapOomHint, probeOam, rewriteForOam } from "../oam-spawn.js";
+import {
+  OAM_HOSTABLE_NODE_BOOLEAN_FLAGS,
+  OAM_HOSTABLE_NODE_VALUE_FLAGS,
+  oamHeapOomHint,
+  probeOam,
+  rewriteForOam,
+} from "../oam-spawn.js";
 
 const probe = await probeOam();
 const OAM = probe.bin;
+
+// Every node flag scanNodeLaunchFlags lets ride onto `oam run`, run below in
+// the shape the rewrite emits (flags before --no-check for a .ts entry, script
+// args after --). A flag oam refuses would exit 2 with a clap error; one it
+// accepts but drops would be missing from execArgv. Tied to the allowlist by
+// the un-skipped case below, so a flag added to the source cannot go unmeasured.
+const hostable = [
+  "--max-old-space-size=4096",
+  "--max-http-header-size=32768",
+  "--dns-result-order=ipv4first",
+  "--disable-warning=DEP0005",
+  "--no-warnings",
+  "--no-deprecation",
+  "--trace-warnings",
+  "--trace-deprecation",
+  "--throw-deprecation",
+  "--trace-uncaught",
+  "--expose-gc",
+  "--title=sidecar",
+  // The env-file entries name a FILE. Both runtimes resolve a relative
+  // value against the spawn's cwd (measured identical on node 26.13.1 and
+  // oam 0.22.0), and that cwd is whatever machine the suite runs on -- so
+  // the <env> placeholder pins the ABSOLUTE path of the .env beforeAll
+  // wrote. --title takes any non-empty value.
+  "--env-file=<env>",
+  "--env-file-if-exists=<env>",
+];
+
+describe("oam runtime contract coverage (never skipped)", () => {
+  it("measures every flag on the hostable allowlist, no more and no fewer", () => {
+    // oam-spawn.test.ts pins the allowlist against its OWN list; this pins the
+    // list the real-oam cases below actually run, which nothing else did.
+    const names = new Set(hostable.map((f) => f.split("=")[0]));
+    expect([...names].sort()).toEqual(
+      [...OAM_HOSTABLE_NODE_BOOLEAN_FLAGS, ...OAM_HOSTABLE_NODE_VALUE_FLAGS.keys()].sort(),
+    );
+  });
+
+  it.runIf(process.env.YAW_MCP_REQUIRE_OAM === "1")(
+    "finds a usable oam, so the contracts below run instead of skipping (YAW_MCP_REQUIRE_OAM=1)",
+    () => {
+      expect(
+        OAM,
+        `no usable oam (failure: ${probe.failure ?? "not installed"}${probe.belowMin ? `, below the floor at ${probe.version}` : ""}${probe.failureDetail ? ` -- ${probe.failureDetail}` : ""})`,
+      ).not.toBeNull();
+    },
+  );
+});
 
 interface Run {
   code: number | null;
@@ -213,31 +272,7 @@ describe.skipIf(OAM === null)(`oam runtime contracts (oam ${probe.version ?? "ab
     expect(r.stdout).toBe("");
   });
 
-  // Every node flag scanNodeLaunchFlags lets ride onto `oam run`, run in the
-  // shape the rewrite emits (flags before --no-check for a .ts entry, script
-  // args after --). A flag oam refuses would exit 2 with a clap error; one it
-  // accepts but drops would be missing from execArgv.
-  const hostable = [
-    "--max-old-space-size=4096",
-    "--max-http-header-size=32768",
-    "--dns-result-order=ipv4first",
-    "--disable-warning=DEP0005",
-    "--no-warnings",
-    "--no-deprecation",
-    "--trace-warnings",
-    "--trace-deprecation",
-    "--throw-deprecation",
-    "--trace-uncaught",
-    "--expose-gc",
-    "--title=sidecar",
-    // The env-file entries name a FILE. Both runtimes resolve a relative
-    // value against the spawn's cwd (measured identical on node 26.13.1 and
-    // oam 0.22.0), and that cwd is whatever machine the suite runs on -- so
-    // the <env> placeholder pins the ABSOLUTE path of the .env beforeAll
-    // wrote. --title takes any non-empty value.
-    "--env-file=<env>",
-    "--env-file-if-exists=<env>",
-  ];
+  // The module-level `hostable` list, each entry against the real oam.
   for (const entry of hostable) {
     // The env-file entries carry an `<env>` placeholder standing for the
     // .env beforeAll wrote. The substitution runs INSIDE the it() callback:

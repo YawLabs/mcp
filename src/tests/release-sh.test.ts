@@ -67,7 +67,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 // Every case here spawnSyncs a real bash running a real script, so the file
 // takes minutes of wall clock and a single case takes seconds. Only one
 // ASSERTS a duration -- the TERM-deaf publisher, and only to tell a KILL (done
-// in seconds) from none (its stub's 60 s sleep); the rest assert on the
+// in seconds) from none (its stub's 300 s sleep); the rest assert on the
 // script's stdout -- so the only clock that matters is the harness's patience,
 // and the global 30 s testTimeout was it.
 //
@@ -1856,7 +1856,13 @@ describe("release.sh mcp-publisher publish retry", () => {
       // FAKE_HANG: the first call never answers, like a registry that holds the
       // connection open; exec, so no bash parent sits between timeout and the
       // hang. FAKE_HANG=deaf also ignores TERM, which only the KILL ends.
-      'if [ "$n" -eq 1 ] && [ "${FAKE_HANG:-}" = deaf ]; then trap "" TERM; exec sleep 60; fi',
+      // 300 s, not 60: the case below tells a landed KILL from a timeout that
+      // just waited the hang out BY ELAPSED TIME, and 60 s put those two inside
+      // a loaded box's noise -- a KILL-landed run was measured at 78 s under the
+      // parallel sweep, past the no-KILL floor. A long hang moves that floor
+      // far above any load-inflated KILL path, so the elapsed assertion can sit
+      // in the wide gap between them (see the case).
+      'if [ "$n" -eq 1 ] && [ "${FAKE_HANG:-}" = deaf ]; then trap "" TERM; exec sleep 300; fi',
       'if [ "$n" -eq 1 ] && [ -n "${FAKE_HANG:-}" ]; then exec sleep 60; fi',
       `if [ "$n" -le ${failures} ]; then echo "$FAKE_FAILURE" >&2; exit 1; fi`,
       'if [ -n "$FAKE_THEN" ]; then echo "$FAKE_THEN" >&2; exit 1; fi',
@@ -2063,12 +2069,18 @@ describe("release.sh mcp-publisher publish retry", () => {
   it.skipIf(!hasCoreutilsTimeout)("kills an attempt that ignores the stop signal, and retries it", () => {
     // Only the KILL after MCP_PUBLISH_KILL_AFTER_S ends this one: timeout(1)'s -k.
     // Without it, timeout(1) still returns 124 -- but only once the deaf
-    // publisher's 60 s sleep ends -- so the time is what shows the KILL landed.
+    // publisher's 300 s sleep (the stub above) ends -- so the time is what shows
+    // the KILL landed. The bound sits in the gap between the two: a run whose
+    // KILL landed is the stub's own startup plus 5 s, measured at 78 s even
+    // under the parallel sweep; one whose KILL did not is ~300 s. 150 s is under
+    // that 300 s floor with room to spare and above any load-inflated KILL path,
+    // so neither a slow box nor a fast one can read it the wrong way -- the 40 s
+    // bound this carried fired at 78 s under load, a flake, not a regression.
     const t0 = Date.now();
     const r = run(0, "", "", {
       env: { FAKE_HANG: "deaf", MCP_PUBLISH_TIMEOUT_S: "5", MCP_PUBLISH_KILL_AFTER_S: "1" },
     });
-    expect(Date.now() - t0, r.out).toBeLessThan(40_000);
+    expect(Date.now() - t0, r.out).toBeLessThan(150_000);
     expect(r.tries, r.out).toBe(2);
     expect(r.out).toContain("WARN The MCP registry did not answer within 5s (attempt 1/4) -- retrying in 30s");
     expect(r.out).toContain("INFO Published server.json to MCP registry");
@@ -3432,6 +3444,10 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
     '        echo "[verify:oam-floor] oam 0.16.3 at oam; the floor is 0.16.3"',
     '        echo "[verify:oam-floor] OK -- oam 0.16.3 hosts a stdio @modelcontextprotocol/sdk server (initialize + tools/list + tools/call); the floor 0.16.3 stands" ;;',
     "      test)",
+    // What the suite was told about oam: the oam floor gate exports
+    // YAW_MCP_TEST_REQUIRE_OAM=1 once it passes, so the oam rows fail rather
+    // than skip.
+    '        echo "${YAW_MCP_TEST_REQUIRE_OAM:-unset}" >> "$FAKE_STATE/test-require-oam"',
     // tests-colored / tests-colored-failed: the summary as vitest 4.1.10
     // prints it outside an AI-agent environment (tinyrainbow colours into a
     // pipe on every platform unless NO_COLOR is set or TERM is dumb; vitest
@@ -3659,6 +3675,7 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
         ALLOW_UNVERIFIED_VERSION: "",
         SKIP_OAM_FLOOR_VERIFY: "",
         SKIP_CLIENT_MATRIX: "",
+        YAW_MCP_TEST_REQUIRE_OAM: "",
         ...env,
       },
     });
@@ -4048,6 +4065,8 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
     expect(skipped.status).toBe(0);
     expect(npmLog(f)).toContain("npm run verify:oam-floor\n"); // the run that failed under 0
     expect(npmLog(f).split("npm run verify:oam-floor").length - 1).toBe(1); // ...and only that one
+    // Nothing proved oam present, so the suite's oam rows may still skip.
+    expect(stateLines(f, "test-require-oam")).toEqual(["unset"]);
   });
 
   it("runs the client matrix after the build, and passes over an indented FAIL check line", () => {
@@ -4055,6 +4074,9 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
     const r = release(f);
     expect(r.status).toBe(0);
     expect(r.out).toContain("[verify:clients] OK");
+    // The oam floor gate passed, so the suite was told oam is required: its
+    // oam rows fail rather than skip when their own probe finds none.
+    expect(stateLines(f, "test-require-oam")).toEqual(["1"]);
     const log = npmLog(f);
     expect(log.indexOf("npm run build")).toBeGreaterThan(-1);
     expect(log.indexOf("npm run verify:clients")).toBeGreaterThan(log.indexOf("npm run build"));

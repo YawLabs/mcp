@@ -643,16 +643,28 @@ describe("the requestState round trip, on the wire", () => {
     needsGithubToken();
     const raw = await connectRaw([serverConfig("gh")]);
     const first = await raw.request("tools/call", CALL);
-    const [v, , mac] = (first.result.requestState as string).split(".");
-    const forged = `${v}.${Buffer.from(JSON.stringify({ p: { pageId: "x", argsDigest: "y" }, exp: 9e9 })).toString("base64url")}.${mac}`;
+    // The genuine payload -- the real pageId and the digest of THIS call --
+    // with only the expiry pushed out, under the old MAC. Everything the
+    // handler itself checks still matches, so the signature is the only thing
+    // left that can refuse it.
+    const [v, body, mac] = (first.result.requestState as string).split(".");
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    payload.exp += 3600;
+    const forged = `${v}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.${mac}`;
+    const launches = vi.mocked(connectToUpstream).mock.calls.length;
 
     const res = await raw.request("tools/call", {
       ...CALL,
-      inputResponses: { [SECRET_KEY]: { action: "accept" } },
+      inputResponses: { [SECRET_KEY]: { action: "decline" } },
       requestState: forged,
     });
 
     expect(res.error?.code).toBe(-32602);
+    expect(res.error?.message).not.toContain("different tool call");
+    // Refused before the handler ran: the ask is still open and nothing
+    // was launched on the strength of the forged answer.
+    expect(raw.priv.secretAsks.size).toBe(1);
+    expect(vi.mocked(connectToUpstream).mock.calls.length).toBe(launches);
   });
 
   it("answers a replay of a redeemed requestState with a refusal, not a second answer", async () => {

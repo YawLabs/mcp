@@ -132,10 +132,12 @@ import {
   isRoutingFaultResult,
   type PromptRoute,
   type ResourceRoute,
+  resolveToolInput,
   routePromptGet,
   routeResourceRead,
   routeToolCall,
   type ToolExposure,
+  type ToolInputResolution,
   type ToolRoute,
 } from "./proxy.js";
 import { type Content, pruneContent } from "./prune.js";
@@ -2254,10 +2256,14 @@ export class ConnectServer {
     });
   }
 
-  /** The outputSchema tools/list advertised for `wireName`, which
+  /** The outputSchema tools/list advertised for `name`, which
    *  projectCallToolResult needs to decide the 2025-era wrap. Read after the
    *  call, so a deferred server the call just activated is found too. */
-  private advertisedOutputSchema(wireName: string): Record<string, unknown> | undefined {
+  private advertisedOutputSchema(name: string): Record<string, unknown> | undefined {
+    // The caller's name may be an input alias handleToolCall resolved (#232).
+    const resolved = this.resolveToolName(name);
+    if (resolved.kind !== "route") return undefined;
+    const wireName = resolved.wire;
     const route = this.toolRoutes.get(wireName);
     if (!route) return undefined;
     return this.connections.get(route.namespace)?.tools.find((t) => t.namespacedName === wireName)?.outputSchema;
@@ -2495,6 +2501,31 @@ export class ConnectServer {
       return render(example);
     }
     return null;
+  }
+
+  /** Resolve a tool name from exec or tools/call to the wire name it routes
+   *  under: a route unchanged, else a bare upstream name only one live or
+   *  cached server has (resolveToolInput). The inventory is the two sets the
+   *  routes are built from -- the connections and getDeferredServers. The
+   *  installed set (every configured namespace -- disabled or profile-blocked
+   *  ones too, since a name meant for them is still theirs -- plus anything
+   *  connected) keeps a name prefixed by another server's namespace from
+   *  resolving to a server that merely has an upstream tool spelled that way. */
+  private resolveToolName(name: string): ToolInputResolution {
+    if (this.toolRoutes.has(name)) return { kind: "route", wire: name };
+    const inventory: Array<[string, readonly string[]]> = [];
+    for (const [ns, conn] of this.connections) inventory.push([ns, conn.tools.map((t) => t.name)]);
+    for (const server of this.getDeferredServers()) {
+      inventory.push([server.namespace, (server.toolCache ?? []).map((t) => t.name)]);
+    }
+    const installed = new Set(this.connections.keys());
+    for (const server of this.config?.servers ?? []) installed.add(server.namespace);
+    return resolveToolInput(name, this.toolRoutes, inventory, installed);
+  }
+
+  /** The refusal for a bare tool name more than one server has. */
+  private static ambiguousToolText(name: string, candidates: readonly string[]): string {
+    return `Tool "${name}" is ambiguous: more than one server has a tool by that name. Call it by its full name: ${candidates.join(", ")}.`;
   }
 
   private rebuildRoutes(): void {
@@ -4152,6 +4183,21 @@ export class ConnectServer {
       return observe(nudge(await this.handleSecretsReport(serverArg)));
     }
 
+    // Resolve an input alias (a bare upstream name only one server has, #232)
+    // to its wire name BEFORE the deny gate, so every check below -- deny,
+    // server refusal, route lookup, dispatch -- runs on the name that will
+    // actually be called, and an alias can never step around blockedTools.
+    // A known route resolves to itself; an unknown name stays as typed and
+    // reaches routeToolCall's "Unknown tool" exactly as before.
+    const resolved = this.resolveToolName(name);
+    if (resolved.kind === "ambiguous") {
+      return brandRoutingFault({
+        content: [{ type: "text", text: ConnectServer.ambiguousToolText(name, resolved.candidates) }],
+        isError: true,
+      });
+    }
+    if (resolved.kind === "route") name = resolved.wire;
+
     // Per-tool deny gate. Runs here, and the position is the property:
     // AFTER every meta-tool branch, so the control surface the user manages
     // the block WITH can never be blocked; and BEFORE the route snapshot,
@@ -4696,6 +4742,20 @@ export class ConnectServer {
     const hits = [...nameHits, ...descHits];
     if (hits.length > 0) return hits.slice(0, 5);
     return tools.slice(0, 3).map((t) => t.name);
+  }
+
+  // The footer example for discover's naming line (#232): the first of
+  // `names` (a server's bare upstream names, as rendered) whose wire name is
+  // not denied and routes to THIS server. A bundled fallback name has no
+  // route, and a shadowed name routes to another namespace, so neither is
+  // offered as something to call.
+  private callableExample(namespace: string, names: readonly string[]): string | undefined {
+    for (const name of names) {
+      const wire = `${namespace}_${name}`;
+      if (this.isToolDenied(wire)) continue;
+      if (this.toolRoutes.get(wire)?.namespace === namespace) return wire;
+    }
+    return undefined;
   }
 
   // The BM25 view of one server. A LIVE tool list wins outright; a cold
@@ -5402,6 +5462,14 @@ export class ConnectServer {
     // sees the short answer before the long list. Without this block
     // the relevance signal is easy to skim past — the per-server lines
     // carry a numeric score but no summary of WHY each matched.
+    //
+    // The tool names below (and on each `known tools:` line) are BARE upstream
+    // names, which do not route by themselves when the upstream's own names
+    // already carry its namespace (#232: puppeteer's puppeteer_navigate is
+    // served as puppeteer_puppeteer_navigate). The first one rendered that
+    // actually routes (callableExample) becomes the worked example in a
+    // single footer that says what to call.
+    let namingExample: string | undefined;
     if (context && !focused) {
       const matchedServers = sorted.filter((s) => {
         const score = scores.get(s.namespace);
@@ -5413,6 +5481,7 @@ export class ConnectServer {
         for (const server of matchedServers.slice(0, 5)) {
           const tools = this.matchedToolNames(server, queryTokens);
           const toolStr = tools.length > 0 ? ` → ${tools.join(", ")}` : "";
+          namingExample ??= this.callableExample(server.namespace, tools);
           lines.push(`  • ${server.namespace}${toolStr}`);
         }
         lines.push("");
@@ -5668,6 +5737,10 @@ export class ConnectServer {
             if (hidden > 0) omittedToolNames = true;
             const more = hidden > 0 ? ` (+${hidden} more)` : "";
             lines.push(`    known tools: ${shown.map(label).join(", ")}${more}`);
+            namingExample ??= this.callableExample(
+              server.namespace,
+              shown.map((t) => t.name),
+            );
           }
         }
       }
@@ -5686,6 +5759,13 @@ export class ConnectServer {
       );
     }
 
+    // The naming footer: one line wherever bare tool names rendered above.
+    if (namingExample !== undefined) {
+      lines.push(
+        `\nTool names above are the server's own; call one as <namespace>_<tool> (e.g. ${namingExample}). mcp_connect_exec and tools/call also accept a bare name that only one server has.`,
+      );
+    }
+
     // Overlapping tools block — detect bare tool names that appear in
     // ≥2 currently-connected servers. Dormant/installed-but-not-connected
     // servers are excluded; we only have live schemas for connected ones.
@@ -5701,6 +5781,9 @@ export class ConnectServer {
         const suffix = i === 0 ? " (use mcp_connect_dispatch to disambiguate)" : "";
         lines.push(`  ${o.bareName} — available in: ${o.namespaces.join(", ")}${suffix}`);
       }
+      // Each of these is also refused as ambiguous by exec and tools/call
+      // (which also count cached servers), so say what to pass instead.
+      lines.push("  A bare name listed here is ambiguous: call it by its full <namespace>_<tool> name.");
     }
 
     // Bundle completions — inline install nudge for curated stacks where
@@ -7176,16 +7259,24 @@ export class ConnectServer {
       if (this.vaultPassphraseVerified && lastError.reason === "invalid") {
         return this.vaultRekeyedRefusal(namespace, lastError);
       }
-      // The asking is over, but this server was never the problem: the vault
-      // is still locked and nothing was typed. Falling through to the give-up
-      // path would log the stale "vault locked" error, book an
-      // activationFailures penalty that down-ranks the server in dispatch, and
-      // word the reply as a spawn failure -- none of which a retry can act on.
-      // Say what ended the asking instead, the way the rejected and
-      // unreachable branches do. Reachable without a latch now that a
-      // dismissed prompt spends its attempt without ending anything: two
-      // dismissals exhaust the budget.
-      return this.vaultAskingOverRefusal(namespace, lastError);
+      // A LATCH is the user's own answer -- an explicit decline -- and the
+      // give-up path is deliberately right for it: the raw "could not load"
+      // text is what their action caused, and a workaround hint there reads as
+      // yaw-mcp second-guessing them. The credential path documents the same
+      // choice.
+      //
+      // A spent BUDGET is not an answer: nobody typed anything, the prompt was
+      // dismissed or its page expired MAX_VAULT_PASSPHRASE_PROMPTS times, and
+      // this server was never the problem. Falling through would log the stale
+      // "vault locked" error, book an activationFailures penalty that
+      // down-ranks a healthy server in dispatch, and word the reply as a spawn
+      // failure -- none of which a retry can act on. Say what ended the asking
+      // instead, the way the rejected and unreachable branches do. Newly
+      // reachable because a dismissed prompt now spends its attempt without
+      // latching, so two dismissals exhaust the budget with the latch still
+      // down.
+      if (!this.vaultPassphraseElicited) return this.vaultAskingOverRefusal(namespace, lastError);
+      return null;
     }
     // Keyed on who is waiting NOW, not on how the attempt started: an
     // explicit activate that joined this pre-warm attempt claimed the
@@ -7290,13 +7381,14 @@ export class ConnectServer {
     return this.vaultPassphraseElicited || this.vaultPassphrasePrompts >= MAX_VAULT_PASSPHRASE_PROMPTS;
   }
 
-  // The result for a vault-locked server whose asking this session has ENDED
-  // (vaultAskingEnded) without the prompt having been answered -- the budget is
-  // spent, or the latch is down, and the passphrase available to yaw-mcp still
-  // does not open the vault. Same reasoning as vaultPassphraseRejected and
-  // vaultPassphraseUnreachable: nothing is wrong with the server, so the
-  // give-up path's "spawn failed" would be a lie and its activationFailures
-  // entry would down-rank a healthy server in dispatch.
+  // The result for a vault-locked server whose prompt BUDGET this session has
+  // spent without the user ever answering one -- every prompt was dismissed or
+  // its page expired -- so nothing was typed and the vault is still locked.
+  // Same reasoning as vaultPassphraseRejected and vaultPassphraseUnreachable:
+  // nothing is wrong with the server, so the give-up path's "spawn failed"
+  // would be a lie and its activationFailures entry would down-rank a healthy
+  // server in dispatch. NOT used when the latch is what ended the asking --
+  // that is an explicit decline, and the give-up path is right for it.
   private vaultAskingOverRefusal(
     namespace: string,
     lastError: VaultPassphraseRequiredError,
@@ -9745,25 +9837,63 @@ export class ConnectServer {
         isError: true,
       };
     }
-    // Blocked tools next, for the same reason and in the same shape: a step
-    // naming a denied tool can never run, and finding that out at step 4 costs
-    // the side effects of steps 1 through 3. Plain text, because the SHAPE is
-    // the phase marker -- `exec: ...` means nothing ran, while the
-    // {ok, failedStep, error, partial} envelope means execution started.
-    for (let i = 0; i < steps.length; i++) {
-      const step = steps[i];
-      if (!this.isToolDenied(step.tool)) continue;
-      const key = stepBindingKey(step, i);
-      return {
-        content: [
-          {
-            type: "text",
-            text: `exec: step "${key}": tool "${step.tool}" is blocked by the "blockedTools" list in ${this.blockedToolsSource()}; no step ran.`,
-          },
-        ],
-        isError: true,
-      };
-    }
+    // Input aliases next (#232): a step may name a tool by the bare upstream
+    // name discover showed (puppeteer_navigate for the served
+    // puppeteer_puppeteer_navigate). Rewrite each resolvable step to its wire
+    // name BEFORE the deny pass, so every check below -- deny, spawn gate,
+    // schema, pins, dispatch -- sees the name that will actually be called.
+    // A name that resolves to nothing stays as typed: the pre-warm wait below
+    // may still produce its route, and handleToolCall re-resolves every step
+    // and is the authority. An ambiguous name is refused now, naming the
+    // candidates, in the same plain-text preflight shape as its siblings.
+    //
+    // Blocked tools in the same closure, for the same reason and in the same
+    // shape: a step naming a denied tool can never run, and finding that out
+    // at step 4 costs the side effects of steps 1 through 3. Plain text,
+    // because the SHAPE is the phase marker -- `exec: ...` means nothing ran,
+    // while the {ok, failedStep, error, partial} envelope means execution
+    // started. One closure because both passes run again after the pre-warm
+    // wait below: a step whose alias only resolves once the sweep has learned
+    // its server must meet the same deny preflight as every other step.
+    const preflightStepNames = (): { content: Array<{ type: string; text: string }>; isError: true } | null => {
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        const resolved = this.resolveToolName(step.tool);
+        // An alias never resolves to a meta-tool's name: resolveToolInput
+        // leaves it unknown, as on every other entry point.
+        if (resolved.kind === "route") {
+          step.tool = resolved.wire;
+        } else if (resolved.kind === "ambiguous") {
+          const key = stepBindingKey(step, i);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `exec: step "${key}": ${ConnectServer.ambiguousToolText(step.tool, resolved.candidates)} No step ran.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        if (!this.isToolDenied(step.tool)) continue;
+        const key = stepBindingKey(step, i);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `exec: step "${key}": tool "${step.tool}" is blocked by the "blockedTools" list in ${this.blockedToolsSource()}; no step ran.`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return null;
+    };
+    const nameRefusal = preflightStepNames();
+    if (nameRefusal) return nameRefusal;
     const refCheck = validateExecRefs(steps);
     if (!refCheck.ok) {
       // Same plain-text shape as the validateExecRequest refusal above: this
@@ -9848,8 +9978,15 @@ export class ConnectServer {
     // learn (prewarmCouldRoute). A typo'd namespace, or a tool on a server
     // whose list is already known, has no route coming and used to block
     // for the full bound before failing with the same "Unknown tool".
+    // A bare alias (#232) waits only when its upstream name happens to start
+    // with a learning namespace (puppeteer_navigate does): an alias with no
+    // such prefix cannot be told apart from a typo, and waiting on every
+    // typo is the 20 s stall prewarmCouldRoute exists to avoid.
     if (this.startupPrewarm && steps.some((s) => !this.toolRoutes.has(s.tool))) {
       this.rebuildRoutes();
+      // The rebuild can route an alias it could not resolve before.
+      const rebuiltRefusal = preflightStepNames();
+      if (rebuiltRefusal) return rebuiltRefusal;
       const unrouted = steps.filter((s) => !this.toolRoutes.has(s.tool)).map((s) => s.tool);
       if (unrouted.length > 0 && this.prewarmCouldRoute(unrouted)) {
         await this.settleStartupPrewarm(signal);
@@ -9857,6 +9994,8 @@ export class ConnectServer {
           return { content: [{ type: "text", text: "exec: cancelled before step 0 ran." }], isError: true };
         }
         if (steps.some((s) => !this.toolRoutes.has(s.tool))) this.rebuildRoutes();
+        const lateRefusal = preflightStepNames();
+        if (lateRefusal) return lateRefusal;
       }
     }
     for (let i = 0; i < steps.length; i++) {
