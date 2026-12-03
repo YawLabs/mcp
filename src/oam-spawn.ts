@@ -296,7 +296,7 @@ export function npxSpecIndex(args: readonly string[]): number {
  * floor that is too high costs a fallback, while one that is too low hosts
  * production sidecars on a build the check never ran on.
  */
-export const MIN_OAM_VERSION = "0.23.0";
+export const MIN_OAM_VERSION = "0.23.1";
 
 /** The oam installer one-liners, as oamjs.org publishes them. Both install the
  *  current release, which always satisfies MIN_OAM_VERSION. */
@@ -1684,8 +1684,12 @@ const HEAP_MB = POSITIVE_INT;
  * oam 0.19.5 (then the floor) on 2026-11-09; re-measured against 0.22.0 (then
  * the floor, its Node-26-target work having reworked both execArgv and the
  * flag tables) on 2026-11-28, with the local node at v26.13.1 -- the parity
- * target oam 0.22.0 pins -- and re-run on 0.23.0 (the floor since 2026-12-02),
- * where every flag behaved the same. On every oam at or above the floor the
+ * target oam 0.22.0 pins -- and re-run on 0.23.0 and again on 0.23.1 (the
+ * floor since 2026-12-03), where every flag behaved the same. The flag tables
+ * have not moved since the 2026-11-28 measurement: `crates/oam_cli/src` is
+ * byte-identical across v0.23.0 and v0.23.1, and the v0.22.0 -> v0.23.0 diff
+ * in it touches only `oam install`/`oam trust` project-root resolution
+ * (measured 2026-12-03). On every oam at or above the floor the
  * oam-runtime-contract test confirms each one is accepted and kept in
  * execArgv. oam accepts more (its NODE_STYLE_FLAGS,
  * crates/oam_cli/src/main.rs); this list is the subset whose behavior matched
@@ -1888,8 +1892,10 @@ export function describeNodeFlagRefusal(flag: string, why: NodeFlagRefusal): str
  * without `=`: oam's own clap options (--check, --record, --replay) and the
  * node-style flags oam lifts with a spaced value
  * (lift_node_flags_after_subcommand and SPACED_VALUE_FLAGS in
- * crates/oam_cli/src/main.rs, tag v0.22.0; --title joined the spaced set in
- * 0.22.0). A parser looking for the entry in an `oam [flags] run [flags]
+ * crates/oam_cli/src/main.rs, unchanged from tag v0.22.0 through v0.23.1 --
+ * that file is byte-identical across v0.23.0 and v0.23.1, and the v0.22.0 ->
+ * v0.23.0 diff leaves both tables alone, measured 2026-12-03; --title joined
+ * the spaced set in 0.22.0). A parser looking for the entry in an `oam [flags] run [flags]
  * <entry>` argv has to skip the value too, or `run --check warn x.ts` reads
  * `warn` as the entry. One asymmetry, measured on 0.22.0 (2026-11-28):
  * oam's spaced_value_may_start_with_dash names three flags, but only

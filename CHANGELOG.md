@@ -4,6 +4,12 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Changed -- the oam floor moves to 0.23.1**
+
+`npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.23.1 through `oam run` on 2026-12-03 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.23.0. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.
+
+0.23.1 adds no new launch surface: `crates/oam_cli/src` is byte-identical between v0.23.0 and v0.23.1, so every flag on the hostable allowlist and every exclusion still holds, and the 26-case real-oam contract suite passes on it unchanged. What it changes is runtime behavior the broker itself rides on when it is installed as `oam run --no-check <entry>`: on Linux and macOS a timer armed from an fs, `dns.lookup` or zlib callback now orders its ticks and immediates as node does (YawLabs/oam#503, #520 -- each op completion carries its class, and a threadpool-class callback's V8 tasks run in the same poll phase), and a macOS `fs.watch` on a file now reports one event per OS record as libuv does (YawLabs/oam#517). So the floor moves for those, not to reach a flag.
+
 ## 1.2.6
 
 **Fixed -- `doctor` and `status` report their own faults, in their own words**
