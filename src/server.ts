@@ -10572,14 +10572,23 @@ export class ConnectServer {
   // and a fixed one-second re-arm would take the lock and retry the read
   // every second until exit. The first save that lands resets it.
   //
+  // "pending" resets it too, and must: pending is the lock-wait /
+  // write-failure class, never the unreadable re-read, so a backoff an EARLIER
+  // unreadable stretch earned is stale knowledge here. Left in place it gates
+  // THIS retry, so a transient hold on the lock -- which clears in a second --
+  // would sit on the up-to-60s wait for a failure that is already over.
+  //
   // Not for a state.json written by a newer yaw-mcp either: that defers every
   // save while the file stays, so a re-armed timer would take the lock and
   // re-read the whole file every second until exit. The pending delta is
   // kept; the next recorded change schedules a save as usual, so saving
   // resumes once the file is gone (reset-learning deletes it).
-  private async flushStateSave(): Promise<void> {
+  //
+  // Public, not private, so a unit test can drive the backoff math directly by
+  // stubbing stateSync (server.test.ts). Not part of the CLI's surface.
+  async flushStateSave(): Promise<void> {
     const outcome = await this.stateSync.saveWithOutcome();
-    if (outcome === "saved") this.stateSaveBackoffMs = 0;
+    if (outcome === "saved" || outcome === "pending") this.stateSaveBackoffMs = 0;
     if (outcome === "unreadable") {
       this.stateSaveBackoffMs =
         this.stateSaveBackoffMs === 0
