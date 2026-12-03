@@ -390,6 +390,14 @@ export interface SidecarsInstallOptions {
   /** `--yes`: the consent to run a git repo's lifecycle scripts, which is
    *  asked once per repo. Required off a TTY for a repo with no stored grant. */
   yes?: boolean;
+  /** The FULL environment this command's trust decisions run under, not an
+   *  overlay to merge onto process.env: it is handed to loadLocalBundles ->
+   *  probeProjectTrust, so YAW_MCP_TRUST_PROJECT and
+   *  YAW_MCP_ALLOW_UNOWNED_PROJECT_DIRS are read from IT, and to the git build.
+   *  Undefined means "read process.env", which is what the CLI passes. A caller
+   *  that only wants to add one variable must spread process.env itself
+   *  (`{ ...process.env, KEY: "1" }`); passing a bare overlay silently drops
+   *  every inherited trust variable. */
   env?: NodeJS.ProcessEnv;
   /** Test hooks for the git consent prompt, as `add` has them. */
   isTTY?: boolean;

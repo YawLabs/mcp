@@ -1283,6 +1283,38 @@ describe("runSidecarsInstall", () => {
     expect(res.lines.join("\n")).toContain("None of these servers will be hosted on oam:");
   });
 
+  it("reads the default runtime from the INJECTED env, not process.env", async () => {
+    // describeDefaultRuntime is where YAW_MCP_DEFAULT_RUNTIME is read for this
+    // note, and it must read the env this command was handed -- the same one
+    // buildGitEntriesFor gets. Otherwise an embedder that injects `node`
+    // (or `oam`) gets a note describing the real process's environment.
+    //
+    // Discriminating on purpose: the bundles set no `defaultRuntime`, so the
+    // ONLY source of "node" here is the injected env. Were that env ignored,
+    // configDefault would be null, which means oam-when-installed -- and the
+    // injected probe below is a working oam, so the note would come back EMPTY.
+    writeBundles([FETCH_SERVER]);
+    const prior = process.env.YAW_MCP_DEFAULT_RUNTIME;
+    delete process.env.YAW_MCP_DEFAULT_RUNTIME;
+    try {
+      const res = await runSidecarsInstall({
+        home,
+        cwd: home,
+        env: { ...process.env, YAW_MCP_DEFAULT_RUNTIME: "node" },
+        out: () => {},
+        runNpm: npmLandsFetchMcp(home),
+        oamProbe: async () => probeWith("oam"),
+      });
+
+      const text = res.lines.join("\n");
+      expect(text).toContain("None of these servers will be hosted on oam:");
+      expect(text).toContain('config default runtime:"node"');
+    } finally {
+      if (prior === undefined) delete process.env.YAW_MCP_DEFAULT_RUNTIME;
+      else process.env.YAW_MCP_DEFAULT_RUNTIME = prior;
+    }
+  });
+
   it("does not print the success closing lines when npm exited 0 and nothing landed", async () => {
     // The run exits 1 and --json carries an `error`; the text report used to
     // end "These versions are now fixed" all the same, so a human read a

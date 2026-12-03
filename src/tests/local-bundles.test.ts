@@ -6,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
@@ -36,16 +37,46 @@ import { ALLOW_UNOWNED_ENV, CONFIG_DIRNAME } from "../paths.js";
 // The consent gate itself is covered in trust.test.ts; here it only has to be
 // SATISFIED, so the project-precedence cases keep testing precedence.
 import { grantTrust, trustStorePath } from "../trust.js";
+import { symlinksAvailable } from "./symlinks.js";
+
+/** Whether THIS runner turns the clone-surviving ENOTDIR shape into an errno
+ *  the loader reads as unreadable. Staged for real, in a temp dir of its own,
+ *  and probed ONCE at module load. `symlinksAvailable` alone is not enough to
+ *  gate on: Windows resolves `link -> ./file/child` to ENOENT where Linux/macOS
+ *  raise ENOTDIR, and ENOENT is the one errno the loader reads as "absent" --
+ *  so a symlink-capable Windows box would FAIL this case rather than skip it.
+ *  Probing the errno itself makes the case skip exactly where it cannot hold. */
+function enotdirShapeIsUnreadable(): boolean {
+  if (!symlinksAvailable()) return false;
+  const dir = mkdtempSync(join(tmpdir(), "yaw-mcp-enotdir-probe-"));
+  try {
+    writeFileSync(join(dir, "notadir"), "not a directory");
+    const link = join(dir, "link.json");
+    symlinkSync(join("notadir", "child.json"), link, "file");
+    try {
+      readFileSync(link);
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 // The unreadable-project-file shapes this module discriminates (ELOOP, EISDIR,
-// EACCES) are all attacker-controlled ERRNOS, and the code's job is to tell
-// them apart from ENOENT -- not to produce them (EISDIR counts as unreadable
-// too, with its own message). Staging EACCES and ELOOP on disk needs POSIX
-// (Windows has no chmod 000 and needs a privileged account for symlinks), and ENOTDIR has no on-disk shape left at all: findProjectConfigDir
-// skips a `.yaw-mcp` that is not a directory, so only a race (the dir swapped
-// for a file between the walk and the read) still raises it. So the errno is
-// injected at the readFile boundary instead and the discrimination is asserted
-// everywhere. Reads of every other path pass straight through.
+// ENOTDIR, EACCES) are all attacker-controlled ERRNOS, and the code's job is to
+// tell them apart from ENOENT -- not to produce them (EISDIR counts as
+// unreadable too, with its own message). EACCES needs POSIX (Windows has no
+// chmod 000) and the symlink shapes need a runner that can make links at all
+// (see symlinksAvailable), so the errno is injected at the readFile boundary
+// instead and the discrimination is asserted everywhere. One of those shapes
+// -- a symlink whose target walks THROUGH a regular file, which reads ENOTDIR
+// -- is also staged on disk below, because it survives `git clone` and so is
+// the one an unapproved repo can still aim at the gate. Reads of every other
+// path pass straight through.
 const { readFileErrors, afterFirstRead } = vi.hoisted(() => ({
   readFileErrors: new Map<string, string>(),
   afterFirstRead: new Map<string, () => void>(),
@@ -1031,10 +1062,41 @@ describe("an UNAPPROVED unreadable project file cannot blank out user-global", (
     expect(r.consultedPaths).toEqual([localBundlesPath(join(synthHome, CONFIG_DIRNAME))]);
   });
 
-  // ENOTDIR stands in for any errno that is not ENOENT/EISDIR (it has no
-  // on-disk shape left -- see the case above), injected on an otherwise
-  // ordinary project file. What is under test is the message the loader builds
-  // for a read it could not complete.
+  // The one unreadable shape a repo can still commit now that the walk skips a
+  // non-directory `.yaw-mcp`: `bundles.json` as a symlink pointing THROUGH a
+  // regular file. Unlike the skipped case above, the project dir here IS a
+  // directory, so the walk returns it and this reaches the gate -- and unlike
+  // the loop and the directory shapes, a git checkout stores the link and its
+  // target verbatim, so it reproduces on Linux/macOS from a clone. Gated on the
+  // errno actually being raised (see enotdirShapeIsUnreadable): on Windows this
+  // same shape reads ENOENT, which is the absent-file branch, not this one.
+  it.skipIf(!enotdirShapeIsUnreadable())(
+    "a symlink bundles.json pointing through a regular file is ignored, not honoured",
+    async () => {
+      writeBundles(synthHome, GLOBAL);
+      mkdirSync(join(synthCwd, CONFIG_DIRNAME), { recursive: true });
+      writeFileSync(join(synthCwd, "notadir"), "not a directory");
+      symlinkSync(join("..", "notadir", "child.json"), projectBundlesPath(synthCwd), "file");
+
+      const r = await loadLocalBundles({ home: synthHome, cwd: synthCwd, env: {} });
+
+      // The gate held: the user's own servers load rather than being blanked
+      // out by a checkout nobody approved.
+      expect(r.config?.servers.map((s) => s.namespace)).toEqual(["global"]);
+      const warning = r.warnings.find((w) => w.includes("could not be read"));
+      expect(warning).toBeDefined();
+      expect(warning).toContain("IGNORED");
+      // Consulted, so the read really failed rather than the walk skipping it
+      // (a skip would leave this list free of the project path).
+      expect(r.consultedPaths).toContain(projectBundlesPath(synthCwd));
+    },
+  );
+
+  // ENOTDIR stands in for any errno that is not ENOENT (it has an on-disk
+  // shape -- see the symlink case below -- but that one needs a runner that
+  // can make links), injected on an otherwise ordinary project file. What is
+  // under test is the message the loader builds for a read it could not
+  // complete.
   it("ENOTDIR warns that the project file was ignored", async () => {
     writeBundles(synthHome, GLOBAL);
     writeBundles(synthCwd, { version: 1, servers: [{ namespace: "project", name: "Project", command: "npx" }] });
@@ -1056,9 +1118,9 @@ describe("an UNAPPROVED unreadable project file cannot blank out user-global", (
   });
 
   // The shape behind this errno -- bundles.json committed as a two-symlink
-  // loop -- needs a privileged account to stage on Windows, but the errno it
-  // raises is just another "not ENOENT/EISDIR" the reader must not mistake for
-  // an absent file.
+  // loop -- needs a runner that can make links (privileged account or Developer
+  // Mode on Windows), but the errno it raises is just another "not ENOENT" the
+  // reader must not mistake for an absent file.
   it("ELOOP (a symlink loop) falls through to user-global", async () => {
     writeBundles(synthHome, GLOBAL);
     writeBundles(synthCwd, { version: 1, servers: [{ namespace: "project", name: "Project", command: "npx" }] });

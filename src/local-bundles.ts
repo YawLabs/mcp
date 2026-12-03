@@ -20,7 +20,9 @@
 // the same bug -- a hostile repo blanking out your real servers). That
 // covers a project file yaw-mcp cannot READ, too: unreadability is
 // attacker-controlled from inside a repo (commit `bundles.json` as a symlink
-// loop -> ELOOP, or as a directory -> EISDIR), so an unreadable file counts as authoritative only when its path was approved
+// loop -> ELOOP, as a directory -> EISDIR, or as a symlink whose target has a
+// file where a directory should be -> ENOTDIR), so an unreadable file counts
+// as authoritative only when its path was approved
 // before -- see projectFileIsHonoured. The user-global
 // ~/.yaw-mcp/bundles.json is the user's own file and is NEVER gated.
 // YAW_MCP_TRUST_PROJECT=1 opts out of the check for CI/automation.
@@ -1048,13 +1050,14 @@ export function untrustedProjectWarning(probe: ProjectTrustProbe, opts: { detail
  *  one yields zero servers AND suppresses the user-global file. That is
  *  exactly the denial-of-service variant the module header warns about, and
  *  unreadability is attacker-controlled from inside a repo: committing
- *  `bundles.json` as a symlink loop makes the read fail with ELOOP, and
- *  committing it as a directory makes it fail with EISDIR. Both survive
- *  `git clone` on Linux/macOS, so any client opened in that checkout would
- *  silently lose every server. (Committing `.yaw-mcp` itself as a regular
- *  FILE no longer gets this far: findProjectConfigDir in paths.ts stats the
- *  candidate and skips anything that is not a directory, so no probe path is
- *  ever built under it.)
+ *  `bundles.json` as a symlink loop makes the read fail with ELOOP, as a
+ *  directory makes it fail with EISDIR, and as a symlink pointing THROUGH a
+ *  regular file (`bundles.json -> ../notadir/child.json`) makes it fail with
+ *  ENOTDIR. All three survive `git clone` on Linux/macOS, so any client opened
+ *  in that checkout would silently lose every server. (Committing `.yaw-mcp`
+ *  itself as a regular FILE no longer gets this far: findProjectConfigDir in
+ *  paths.ts stats the candidate and skips anything that is not a directory, so
+ *  no probe path is ever built under it.)
  *
  *  So an unreadable file is honoured ONLY when its PATH is already in the
  *  trust store -- the user approved that exact file before, and "an approved
@@ -1069,10 +1072,13 @@ export function untrustedProjectWarning(probe: ProjectTrustProbe, opts: { detail
  *  "treat this checkout as approved", which is a strictly larger grant than
  *  the one being made here.
  *
- *  Exported for tests: the unreadable shapes that reach this branch (ELOOP,
- *  EISDIR, EACCES) cannot all be produced on every platform -- Windows needs
- *  a privileged account for symlinks and has no chmod 000 -- so the decision
- *  itself is unit-tested over synthesized probes. */
+ *  Exported for tests: the unreadable shapes that reach this branch -- every
+ *  errno the read can fail with EXCEPT ENOENT, since readBundlesRawAt reads
+ *  "absent" out of ENOENT alone (ELOOP, EISDIR, ENOTDIR and EACCES are the
+ *  shapes a repo or a chmod can actually produce) -- cannot all be staged on
+ *  every platform: Windows has no chmod 000, and symlinks need either a
+ *  privileged account or Developer Mode. So the decision itself is unit-tested
+ *  over synthesized probes. */
 export function projectFileIsHonoured(probe: ProjectTrustProbe): boolean {
   if (probe.status === "none") return false;
   if (probe.status === "unreadable") return probe.bypassed || probe.pathTrusted === true;
