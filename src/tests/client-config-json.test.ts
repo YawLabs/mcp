@@ -433,19 +433,20 @@ describe("strict JSON refuses what its client cannot read", () => {
     }
   });
 
-  // KNOWN DEFECT, pinned with it.fails so the suite stays green until it is
-  // fixed -- flip both of these to `it` in the same change as the fix.
+  // On LINE 1 of a BOM-prefixed file the column must not count the BOM.
+  // positionAt derives the column from an offset that (correctly, per
+  // ConfigPosition's doc) includes the BOM, and line 1 is the only line whose
+  // start would otherwise sit BEFORE the BOM. ConfigPosition promises "the
+  // spelling every editor uses", no editor shows a BOM as a column, and V8's
+  // own message would disagree with the position in the SAME refusal line.
+  // Measured on Node 22.22.2:
+  //   BOM + `{// c ...`   -> V8 says column 2
+  //   BOM + `{"a" "b"}`   -> V8 says column 6
+  // Lines 2+ never had the problem (the two tests above).
   //
-  // On LINE 1 of a BOM-prefixed file the COLUMN counts the BOM. positionAt
-  // derives the column from an offset that (correctly, per ConfigPosition's
-  // doc) includes the BOM, and line 1 is the only line whose start is BEFORE
-  // the BOM. ConfigPosition promises "the spelling every editor uses", no
-  // editor shows a BOM as a column, and V8's own message disagrees with the
-  // position in the SAME refusal line. Measured on Node 22.22.2:
-  //   BOM + `{// c ...`   -> position {offset 2, line 1, column 3}; V8 says column 2
-  //   BOM + `{"a" "b"}`   -> position {offset 6, line 1, column 7}; V8 says column 6
-  // Lines 2+ are unaffected (the two tests above).
-  it.fails("KNOWN DEFECT: reports an editor column for a comment on line 1 of a BOM-prefixed file", () => {
+  // MUTATION: start positionAt's `lineStart` at 0 whatever the first character
+  // (client-config-values.ts) -- both come back one column to the right.
+  it("reports an editor column for a comment on line 1 of a BOM-prefixed file", () => {
     // [0] U+FEFF  [1] {  [2] the first slash -- the 2nd character an editor
     // shows on line 1, so column 2. The offset keeps counting the BOM.
     const raw = `${UTF8_BOM}{// c\n"mcpServers":{}}\n`;
@@ -453,14 +454,16 @@ describe("strict JSON refuses what its client cannot read", () => {
     expect(violationOf(raw, STRICT).position).toEqual({ offset: 2, line: 1, column: 2 });
   });
 
-  it.fails("KNOWN DEFECT: renders an editor column for a syntax error on line 1 of a BOM-prefixed file", () => {
+  it("renders an editor column for a syntax error on line 1 of a BOM-prefixed file", () => {
     // [0] U+FEFF  [1] {  [2..4] "a"  [5] space  [6] "b" -- the 6th character
     // an editor shows on line 1. Both parsers refuse (no colon), so this is
     // the malformed path and its rendered refusal.
     const raw = `${UTF8_BOM}{"a" "b"}\n`;
     expect(raw.slice(6, 9)).toBe('"b"');
     const read = classifyClientConfig(raw, STRICT).read;
-    if (read.kind !== "malformed") throw new Error(`expected malformed, got ${read.kind}`);
+    expect(read.kind).toBe("malformed");
+    if (read.kind !== "malformed") return;
+    expect(read.position).toEqual({ offset: 6, line: 1, column: 6 });
     expect(refusalOf(() => install(raw, STRICT)).message).toBe(
       `/home/u/cfg.json is not valid JSON at line 1 column 6 (${read.detail})`,
     );

@@ -51,10 +51,9 @@ describe("prepareClaudeCodeSettingsPatch -- splice guard", () => {
   it("never reports an addition when the add splice left the pattern out of the bytes", async () => {
     // The add side of the same guard: the report is computed from the PARSED
     // allow, the bytes are what install publishes, and a splice that no-ops
-    // must not read as "changed: true, added: [pattern]". The mocked
-    // removeJsoncArrayElements above no-ops every call, and
-    // patchPermissionsAllowText routes the add through addJsoncArrayElement,
-    // which is NOT mocked -- so pin the mock to the op the test drives.
+    // must not read as "changed: true, added: [pattern]".
+    // patchPermissionsAllowText routes the add through addJsoncArrayElement;
+    // both splices are no-oped by the mock above.
     const home = mkdtempSync(join(tmpdir(), "yaw-ccs-guard-"));
     homes.push(home);
     mkdirSync(join(home, ".claude"), { recursive: true });
