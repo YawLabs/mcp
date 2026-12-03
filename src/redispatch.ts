@@ -12,7 +12,7 @@
 // so a test controls the clock. Nothing here is persisted or restorable: the
 // ring lives and dies with the process.
 
-import { QUERY_FUNCTION_WORDS } from "./relevance.js";
+import { ACTION_VERBS, GENERIC_PRODUCT_WORDS, QUERY_FUNCTION_WORDS, tokenize } from "./relevance.js";
 
 export interface RedispatchMiss {
   loser: string;
@@ -25,6 +25,11 @@ interface DispatchRecord {
   // words (see contentTokens) -- stored as a Set so similarity is a straight
   // set operation with no re-tokenizing.
   tokens: Set<string>;
+  // The tokens that can NAME this record's namespace (see namingTokens).
+  // Whether the record's intent actually named it is decided in detectMiss,
+  // the only place holding the NEW intent to compare against: a boolean
+  // computed at push() time cannot tell "github" from "memory".
+  ownNaming: Set<string>;
   time: number;
   // True once ANY reply (clean or not) has been observed for this record.
   // The SECOND observed reply flips furtherUse, so an error-then-success
@@ -73,6 +78,42 @@ function contentTokens(intentTokens: readonly string[]): Set<string> {
   return out;
 }
 
+// The tokens of a namespace that can NAME it in an intent: its own tokens,
+// minus the ones no intent ever uses as a name. "brave-search" and "fetch"
+// carry the verbs an intent uses to say what it wants done, so "search for
+// login bug docs" -> brave-search names no server, and a re-dispatch to
+// confluence for the same task is still brave-search's miss. A namespace token
+// under tokenize's 3-character floor ("gh") cannot match. The non-generic half
+// of a namespace still names it ("brave" in "brave search for login bug docs").
+function namingTokens(namespace: string): Set<string> {
+  const out = new Set<string>();
+  for (const t of tokenize(namespace)) {
+    if (!ACTION_VERBS.has(t) && !GENERIC_PRODUCT_WORDS.has(t)) out.add(t);
+  }
+  return out;
+}
+
+// Whether the record's intent named its own server in a way the new intent
+// does NOT. A route the intent asked for by name is the right route even when
+// the next dispatch is a near-copy: "create github issue for login bug" ->
+// github, then "create linear issue for login bug" -> linear share 4 of 6
+// tokens (0.67), but the second intent drops the name the first carried, so
+// that is a second task on a second tracker, not a correction.
+//
+// Presence alone is NOT enough, and neither is "the new intent names the
+// server it went to". Several bundled namespaces ARE ordinary English words
+// (memory, filesystem, git, time, vault, redis), so "the memory usage spiked"
+// contains "memory" without asking for the memory server. What separates that
+// from a genuine switch is that the name DISCRIMINATES: "github" is in the
+// first intent and gone from the second, whereas "memory" is in both and
+// therefore identifies nothing about which route was wanted.
+function namedOwnServerElsewhere(recNaming: Set<string>, recTokens: Set<string>, newTokens: Set<string>): boolean {
+  for (const t of recNaming) {
+    if (recTokens.has(t) && !newTokens.has(t)) return true;
+  }
+  return false;
+}
+
 function jaccard(a: Set<string>, b: Set<string>): { score: number; shared: number } {
   if (a.size === 0 || b.size === 0) return { score: 0, shared: 0 };
   let shared = 0;
@@ -98,9 +139,11 @@ export class RedispatchTracker {
     for (const rec of this.ring) {
       if (rec.namespace === namespace && !rec.consumed) rec.furtherUse = true;
     }
+    const tokens = contentTokens(intentTokens);
     this.ring.push({
       namespace,
-      tokens: contentTokens(intentTokens),
+      tokens,
+      ownNaming: namingTokens(namespace),
       time: now,
       replied: false,
       cleanReply: false,
@@ -160,8 +203,8 @@ export class RedispatchTracker {
 
   // When a new dispatch (newNamespace) lands, look back over the recent ring
   // for an ABANDONED record (cleanReply && !furtherUse) on a DIFFERENT
-  // namespace whose intent is SIMILAR to newTokens and within the time
-  // window. If found, that earlier server was the wrong route -> return
+  // namespace, whose intent did not name that namespace, and whose intent is
+  // SIMILAR to newTokens and within the time window. If found, that earlier server was the wrong route -> return
   // { loser }. isExcluded(a, b) returns true when a->b is a known legitimate
   // multi-server chain (curated bundle / detected pack) and must NOT be
   // treated as a miss. Returns null when no miss.
@@ -182,6 +225,10 @@ export class RedispatchTracker {
       if (rec.namespace === newNamespace) continue;
       // Must have been tried-and-abandoned.
       if (!rec.cleanReply || rec.furtherUse) continue;
+      // The record's intent named its own server in a way this one does not
+      // -> a switch of named target, not a correction. See
+      // namedOwnServerElsewhere for why presence alone is not enough.
+      if (namedOwnServerElsewhere(rec.ownNaming, rec.tokens, newSet)) continue;
       // Time window: gate on the timestamps, not array position.
       if (now - rec.time > WINDOW_MS) continue;
       // Legitimate multi-server chain -> not a miss.

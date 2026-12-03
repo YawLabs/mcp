@@ -14,7 +14,8 @@
 //   0  corpus written
 //   1  nothing to export -- no harvest file, no parseable traces, or no usable
 //      entries after folding (every trace's `chosen` is unknown to the local
-//      server catalog, or all tokens were empty)
+//      server catalog, or all tokens were empty); or the default --out from
+//      a cwd that is not the repo root
 //   2  bad argv (from parseFoundryArgs, via index.ts)
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -37,7 +38,8 @@ import { loadState, statePath } from "./persistence.js";
 import type { RankableServer } from "./relevance.js";
 
 /** Default corpus destination, relative to the repo root. The parser's
- *  default and the usage text below both read it. The routing gate
+ *  default and the usage text below both read it; runFoundryExport refuses
+ *  it when the cwd is not the repo root (see isRepoRoot). The routing gate
  *  (src/tests/foundry-routing.test.ts) does NOT: it loads FOUNDRY_FIXTURE
  *  from src/tests/foundry-fixture.ts, resolved from a module URL so it works
  *  from any cwd. Exported so foundry-cmd.test.ts can pin this against that
@@ -45,6 +47,22 @@ import type { RankableServer } from "./relevance.js";
  *  of `foundry export` writing where the gate never looks and routing going
  *  un-gated. */
 export const DEFAULT_OUT = path.join("src", "tests", "fixtures", "foundry-corpus.json");
+
+/** The package name whose checkout DEFAULT_OUT is relative to. */
+const REPO_PACKAGE_NAME = "@yawlabs/mcp";
+
+/** True when `dir` is a yaw-mcp checkout's root: its package.json names this
+ *  package. DEFAULT_OUT resolves against the cwd, so from anywhere else it
+ *  used to create a stray src/tests/fixtures/foundry-corpus.json there, exit
+ *  0, and leave the routing gate dormant. */
+export function isRepoRoot(dir: string): boolean {
+  try {
+    const pkg: unknown = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
+    return typeof pkg === "object" && pkg !== null && (pkg as { name?: unknown }).name === REPO_PACKAGE_NAME;
+  } catch {
+    return false;
+  }
+}
 
 export interface ParsedFoundryArgs {
   action: "export";
@@ -59,7 +77,8 @@ export const FOUNDRY_USAGE = `Usage: yaw-mcp foundry export [--out <path>] [--ca
   regression corpus consumed by the foundry-routing test gate. Maintainer
   command: requires a local bundles.json for the server-catalog snapshot.
 
-  --out <path>   Where to write the corpus (default: ${DEFAULT_OUT}).
+  --out <path>   Where to write the corpus (default: ${DEFAULT_OUT},
+                 which needs the yaw-mcp repo root as the cwd).
   --cap <n>      Max entries, stratified by chosen server (default: ${DEFAULT_CORPUS_CAP}).
   --json         Emit a machine-readable summary instead of text.`;
 
@@ -227,6 +246,19 @@ export async function runFoundryExport(opts: FoundryExportOptions): Promise<{ ex
     writeErr(`${s}\n`);
   };
 
+  // Checked before any work, so a maintainer in the wrong directory learns it
+  // without a stray fixture tree to clean up. Compared NORMALIZED: DEFAULT_OUT
+  // is built with path.join, so on Windows it carries backslashes and a
+  // maintainer typing the same path with forward slashes -- exactly what the
+  // usage text prints -- would slip past a raw string compare.
+  const cwd = opts.cwd ?? process.cwd();
+  if (path.normalize(opts.out) === path.normalize(DEFAULT_OUT) && !isRepoRoot(cwd)) {
+    printErr(
+      `yaw-mcp foundry: the default --out (${DEFAULT_OUT}) is relative to the yaw-mcp repo root, and ${cwd} is not one. Run from the repo root, or pass --out <path>.`,
+    );
+    return { exitCode: 1, lines };
+  }
+
   const home = opts.home ?? homedir();
   const harvestPath = path.join(userConfigDir(home), FOUNDRY_FILENAME);
 
@@ -325,7 +357,7 @@ export async function runFoundryExport(opts: FoundryExportOptions): Promise<{ ex
     );
   }
 
-  const outPath = path.resolve(opts.cwd ?? process.cwd(), opts.out);
+  const outPath = path.resolve(cwd, opts.out);
   mkdirSync(path.dirname(outPath), { recursive: true });
   // Indent 2 for a reviewable diff when the fixture is committed. Verified
   // against biome 2.4.16: `biome check` WOULD reformat this (it collapses the

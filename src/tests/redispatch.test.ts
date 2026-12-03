@@ -6,11 +6,13 @@ import { tokenize } from "../relevance.js";
 const noExclude = () => false;
 
 // Two intents that share >= 3 tokens (each >= 3 chars, so they survive
-// tokenize's MIN_TOKEN_LEN filter) and clear Jaccard >= 0.4.
-//   tokens(A): create github issue tracker  -> {create, github, issue, tracker}
+// tokenize's MIN_TOKEN_LEN filter) and clear Jaccard >= 0.4. A does not
+// name github, the server it is routed to: a route asked for by name is
+// never a miss (see "does not book a miss against a server the intent named").
+//   tokens(A): create issue tracker         -> {create, issue, tracker}
 //   tokens(B): create gitlab issue tracker  -> {create, gitlab, issue, tracker}
-// shared = {create, issue, tracker} = 3; union = 5; jaccard = 0.6.
-const INTENT_A = "create github issue tracker";
+// shared = {create, issue, tracker} = 3; union = 4; jaccard = 0.75.
+const INTENT_A = "create issue tracker";
 const INTENT_B = "create gitlab issue tracker";
 
 describe("RedispatchTracker", () => {
@@ -50,9 +52,87 @@ describe("RedispatchTracker", () => {
   });
 
   it("markUse on an unknown namespace is a no-op", () => {
+    // A graded, abandoned github record is live, so a markUse that strayed
+    // onto it (flipping furtherUse) would hide the real miss below.
     const t = new RedispatchTracker();
+    t.push("github", tokenize(INTENT_A), 1000);
+    t.markReply("github", true);
     t.markUse("never-dispatched");
-    expect(t.detectMiss("gitlab", tokenize(INTENT_B), 2000, noExclude)).toBeNull();
+    expect(t.detectMiss("gitlab", tokenize(INTENT_B), 2000, noExclude)).toEqual({ loser: "github" });
+  });
+
+  it("does not book a miss against a server the intent named", () => {
+    // One clean call that did its job, then a sibling task on another
+    // tracker: 4 of 6 content tokens shared (0.67), but github was asked for.
+    const t = new RedispatchTracker();
+    t.push("github", tokenize("create github issue for login bug"), 1000);
+    t.markReply("github", true);
+    expect(t.detectMiss("linear", tokenize("create linear issue for login bug"), 2000, noExclude)).toBeNull();
+    // The same pair with github unnamed is still a miss: only the name exempts.
+    const u = new RedispatchTracker();
+    u.push("github", tokenize("create issue for login bug"), 1000);
+    u.markReply("github", true);
+    expect(u.detectMiss("linear", tokenize("create linear issue for login bug"), 2000, noExclude)).toEqual({
+      loser: "github",
+    });
+  });
+
+  it("does not count a namespace's action verb as naming the server", () => {
+    // "search" and "fetch" are what the intent wants done, not a server's
+    // name, so a re-dispatch of the same task is still a miss for both.
+    const t = new RedispatchTracker();
+    t.push("brave-search", tokenize("search for login bug docs"), 1000);
+    t.markReply("brave-search", true);
+    expect(t.detectMiss("confluence", tokenize("search confluence for login bug docs"), 2000, noExclude)).toEqual({
+      loser: "brave-search",
+    });
+    const u = new RedispatchTracker();
+    u.push("fetch", tokenize("fetch the login bug report page"), 1000);
+    u.markReply("fetch", true);
+    expect(u.detectMiss("github", tokenize("fetch the login bug report from github"), 2000, noExclude)).toEqual({
+      loser: "fetch",
+    });
+    // The non-generic half of a namespace still names it -- but only when the
+    // new intent drops that name (see the sibling-task test above).
+    const v = new RedispatchTracker();
+    v.push("brave-search", tokenize("brave search for login bug docs"), 1000);
+    v.markReply("brave-search", true);
+    expect(v.detectMiss("confluence", tokenize("search confluence for login bug docs"), 2000, noExclude)).toBeNull();
+  });
+
+  it("still books a miss when an ordinary-word namespace is not asked for", () => {
+    // "git", "memory", "time" and "notion" are real bundled namespaces that are
+    // also ordinary English words. Exempting a record on the mere PRESENCE of
+    // its namespace token dropped every miss for them: "check the git history
+    // for the login bug" contains "git" without asking for the git server.
+    const pairs: Array<[string, string, string]> = [
+      ["git", "check the git history for the login bug", "linear"],
+      ["memory", "remember the login bug in memory", "linear"],
+      ["time", "list the issues from last time", "linear"],
+      ["notion", "the notion of a login bug", "linear"],
+    ];
+    for (const [ns, intent, newNs] of pairs) {
+      const t = new RedispatchTracker();
+      t.push(ns, tokenize(intent), 1000);
+      t.markReply(ns, true);
+      // The same intent re-dispatched to a different server, nothing renamed:
+      // the earlier server did its job on a task the model then re-routed.
+      expect(t.detectMiss(newNs, tokenize(intent), 2000, noExclude), ns).toEqual({ loser: ns });
+    }
+    // The NEAR-COPY case, which "did the new intent name its own server?" does
+    // not reach: the ordinary word is in BOTH intents, so it identifies nothing
+    // about which route was wanted, and the first route is still the miss. This
+    // is the shape that regressed against main.
+    const copies: Array<[string, string, string, string]> = [
+      ["memory", "the memory usage spiked", "redis", "the memory usage spiked on redis"],
+      ["filesystem", "the filesystem is nearly full", "ssh", "the filesystem is nearly full on ssh"],
+    ];
+    for (const [ns, intent, newNs, newIntent] of copies) {
+      const t = new RedispatchTracker();
+      t.push(ns, tokenize(intent), 1000);
+      t.markReply(ns, true);
+      expect(t.detectMiss(newNs, tokenize(newIntent), 2000, noExclude), ns).toEqual({ loser: ns });
+    }
   });
 
   it("markReply grades the record for ITS namespace, not the newest dispatch", () => {

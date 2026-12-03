@@ -720,13 +720,16 @@ describe("runSidecarsInstall", () => {
     );
     // The loader gates a project file on `yaw-mcp trust`; the documented CI
     // escape hatch is what makes this reachable without a trust store fixture.
-    // runSidecarsInstall does not take an `env`, so it has to be the real one.
+    // It goes in through the INJECTED env with the real one cleared, which also
+    // pins that the bundles.json load reads opts.env (as the git build does)
+    // rather than process.env -- otherwise the project file is ignored here.
     const priorBypass = process.env.YAW_MCP_TRUST_PROJECT;
-    process.env.YAW_MCP_TRUST_PROJECT = "1";
+    delete process.env.YAW_MCP_TRUST_PROJECT;
     try {
       const res = await runSidecarsInstall({
         home,
         cwd: project,
+        env: { ...process.env, YAW_MCP_TRUST_PROJECT: "1" },
         runNpm: async () => 0,
         out: () => {},
         err: () => {},
@@ -1278,6 +1281,38 @@ describe("runSidecarsInstall", () => {
     });
 
     expect(res.lines.join("\n")).toContain("None of these servers will be hosted on oam:");
+  });
+
+  it("reads the default runtime from the INJECTED env, not process.env", async () => {
+    // describeDefaultRuntime is where YAW_MCP_DEFAULT_RUNTIME is read for this
+    // note, and it must read the env this command was handed -- the same one
+    // buildGitEntriesFor gets. Otherwise an embedder that injects `node`
+    // (or `oam`) gets a note describing the real process's environment.
+    //
+    // Discriminating on purpose: the bundles set no `defaultRuntime`, so the
+    // ONLY source of "node" here is the injected env. Were that env ignored,
+    // configDefault would be null, which means oam-when-installed -- and the
+    // injected probe below is a working oam, so the note would come back EMPTY.
+    writeBundles([FETCH_SERVER]);
+    const prior = process.env.YAW_MCP_DEFAULT_RUNTIME;
+    delete process.env.YAW_MCP_DEFAULT_RUNTIME;
+    try {
+      const res = await runSidecarsInstall({
+        home,
+        cwd: home,
+        env: { ...process.env, YAW_MCP_DEFAULT_RUNTIME: "node" },
+        out: () => {},
+        runNpm: npmLandsFetchMcp(home),
+        oamProbe: async () => probeWith("oam"),
+      });
+
+      const text = res.lines.join("\n");
+      expect(text).toContain("None of these servers will be hosted on oam:");
+      expect(text).toContain('config default runtime:"node"');
+    } finally {
+      if (prior === undefined) delete process.env.YAW_MCP_DEFAULT_RUNTIME;
+      else process.env.YAW_MCP_DEFAULT_RUNTIME = prior;
+    }
   });
 
   it("does not print the success closing lines when npm exited 0 and nothing landed", async () => {

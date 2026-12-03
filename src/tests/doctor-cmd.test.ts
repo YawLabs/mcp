@@ -72,12 +72,14 @@ import {
 // "could not be read" line, and the approved-but-unreadable "loads NO
 // servers" line), and the only way to reach it is for the loader's single
 // read of that file -- readFile in local-bundles.readBundlesRawAt -- to fail
-// with something other than ENOENT/EISDIR. Staging that on disk needs POSIX:
-// chmod 000 is a no-op on Windows, the `.yaw-mcp`-is-a-file shape reports
-// ENOENT there rather than ENOTDIR, and symlink loops need a privileged
-// account -- which is why these two cases used to be skipped on win32 and so
-// never ran on this machine at all. The errno is therefore injected at the
-// readFile boundary instead, exactly as src/tests/local-bundles.test.ts does
+// with something other than ENOENT. Short of EISDIR (a directory at the
+// bundles.json path, which stages anywhere), staging that on disk needs POSIX:
+// chmod 000 is a no-op on Windows, and a symlink at bundles.json -- whether a
+// loop, or a link that walks through a regular file (ENOTDIR) -- needs either
+// a privileged account or Developer Mode -- which is why these two cases used
+// to be skipped on win32 and so never ran on this machine at all. The errno is
+// therefore injected at the readFile boundary instead, exactly as
+// src/tests/local-bundles.test.ts does
 // for the same module. Nothing else changes: the SUT still walks to the real
 // project file, still consults the real trust store, and still renders the
 // warning from the errno it saw, so the assertions below are the same ones
@@ -1027,6 +1029,66 @@ describe("runDoctor — STATE section", () => {
     expect(txt).toMatch(/tool caches: +0/);
     expect(txt).toMatch(/pre-warm failures: +0/);
     expect(txt).toMatch(/last saved: +5m ago/);
+  });
+
+  it("counts the rows of a file whose savedAt did not parse, on both surfaces, with the age unknown", async () => {
+    // persistence.ts maps a non-numeric savedAt to 0 and still loads every
+    // row, and the broker and `yaw-mcp status` use them. doctor gated on
+    // savedAt === 0 alone, so this file read as "no persisted state yet",
+    // zero counts and no RELIABILITY.
+    mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
+    const now = Date.now();
+    writeFileSync(
+      join(synthHome, ".yaw-mcp", STATE_FILENAME),
+      JSON.stringify({
+        version: STATE_SCHEMA_VERSION,
+        savedAt: "2026-11-01T00:00:00Z",
+        learning: { flaky: { dispatched: 10, succeeded: 2, lastUsedAt: now - 3 * 24 * 60 * 60 * 1000 } },
+        packHistory: [{ namespace: "flaky", toolName: "x", at: now - 1000 }],
+      }),
+    );
+    const cap = captureOut();
+    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, skipRegistryCheck: true });
+    const txt = cap.text();
+    expect(txt).not.toMatch(/no persisted state yet/);
+    expect(txt).toMatch(/last saved: +unknown\n/);
+    expect(txt).toMatch(/learning entries: +1/);
+    expect(txt).toMatch(/pack history entries: +1/);
+    expect(txt).toMatch(/RELIABILITY[^\n]*\n {2}flaky -- 10 calls, 20% success/);
+
+    const json = await runDoctor({
+      cwd: synthCwd,
+      home: synthHome,
+      env: {},
+      os: "linux",
+      out: () => {},
+      json: true,
+      skipRegistryCheck: true,
+    });
+    const parsed = JSON.parse(json.lines[0]);
+    expect(parsed.state).toMatchObject({ status: "ok", savedAt: null, learningEntries: 1, packHistoryEntries: 1 });
+    expect(parsed.reliability.map((r: { namespace: string }) => r.namespace)).toEqual(["flaky"]);
+  });
+
+  it("still calls a file with no savedAt and no rows fresh", async () => {
+    mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
+    writeFileSync(
+      join(synthHome, ".yaw-mcp", STATE_FILENAME),
+      JSON.stringify({ version: STATE_SCHEMA_VERSION, learning: {}, packHistory: [] }),
+    );
+    const cap = captureOut();
+    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, skipRegistryCheck: true });
+    expect(cap.text()).toMatch(/no persisted state yet/);
+    const json = await runDoctor({
+      cwd: synthCwd,
+      home: synthHome,
+      env: {},
+      os: "linux",
+      out: () => {},
+      json: true,
+      skipRegistryCheck: true,
+    });
+    expect(JSON.parse(json.lines[0]).state).toMatchObject({ savedAt: null, learningEntries: 0, packHistoryEntries: 0 });
   });
 
   it("shows 'disabled via YAW_MCP_DISABLE_PERSISTENCE' and skips the file read", async () => {
@@ -3547,7 +3609,7 @@ describe("runDoctor — project-trust gate", () => {
   // the trust probe locates, and whose bytes will not come back.
   //
   // Two errnos because the branch keys on "the read failed with something
-  // that is not ENOENT/EISDIR", not on EACCES in particular: EACCES is the
+  // that is not ENOENT", not on EACCES in particular: EACCES is the
   // chmod-000 shape, and ELOOP is the attacker-controlled one that survives
   // a git clone -- a real `.yaw-mcp/` DIRECTORY (so it passes the isDirectory
   // gate in findProjectConfigDir) holding a bundles.json committed as a
@@ -3555,13 +3617,13 @@ describe("runDoctor — project-trust gate", () => {
   // it fails. src/tests/local-bundles.test.ts injects ELOOP for that same
   // shape. Both must produce this same warning.
   //
-  // NOT ENOTDIR, which local-bundles.ts documents for the sibling shape (a
-  // repo committing `.yaw-mcp` itself as a regular file): that one is honest
-  // there because those tests synthesize the probe path directly and bypass
-  // the walk, but it is unreachable end-to-end from here. findProjectConfigDir
-  // stats each candidate and SKIPS a non-directory rather than returning it
-  // (src/paths.ts:223-225), then keeps walking up, so no path ever reaches
-  // readBundlesRawAt for doctor's read to fail with ENOTDIR on.
+  // Only two errnos are injected here because the SHAPES the branch keys on
+  // are already covered there: EISDIR (a directory at bundles.json) and
+  // ENOTDIR (a symlink walking through a regular file) both have on-disk
+  // forms, and the .yaw-mcp-is-a-file shape that would have been ENOTDIR never
+  // reaches the read at all -- findProjectConfigDir stats each candidate and
+  // SKIPS a non-directory rather than returning it (src/paths.ts:335-337),
+  // then keeps walking up.
   it.each(["EACCES", "ELOOP"])("reports an unreadable, never-approved project file (%s)", async (code) => {
     const path = writeProjectBundles(synthCwd, HOSTILE);
     failReadsOf(path, code);
@@ -4391,6 +4453,55 @@ describe("runDoctor — SECRET VAULT", () => {
 
     writeFileSync(join(synthHome, ".yaw-mcp", "secrets.json"), "{ not json at all");
     expect(await vaultBlock()).toMatchObject({ unreadable: expect.any(String), recovery: null, recoveryCreated: null });
+  });
+
+  it("reports vault load faults in its own words, never through loadVault's own stderr line", async () => {
+    // loadVault was called with no onWarning, so on each of these it wrote a
+    // server-worded `warning:` line straight to process.stderr -- past
+    // doctor's `err` sink, on every `doctor --json` poll -- for a fault the
+    // section reports itself.
+    writeBundlesWithRef();
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const run = async (json: boolean) => {
+        const cap = captureOut();
+        const r = await runDoctor({
+          cwd: synthCwd,
+          home: synthHome,
+          env: {},
+          os: "linux",
+          out: cap.out,
+          err: () => {},
+          json,
+          skipRegistryCheck: true,
+        });
+        return { text: cap.text(), vault: json ? JSON.parse(r.lines[0]).vault : null };
+      };
+
+      // A v2 vault whose check marker is malformed: loadVault drops it and
+      // the vault still loads. Nothing else in the section carries the fact.
+      writeLegacyVault(2, {});
+      const file = join(synthHome, ".yaw-mcp", "secrets.json");
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), check: "garbage" }));
+      expect((await run(true)).vault).toMatchObject({ checkMarkerIgnored: true, unreadable: null });
+      expect((await run(false)).text).toContain(
+        "  check:      verification marker malformed and ignored -- the vault still opens; the",
+      );
+
+      // A damaged recovery slot: the `recovery:` line already says so.
+      writeV3Fixture((v) => {
+        v.keyslots.recovery.kdf = "scrypt";
+      });
+      expect((await run(true)).vault).toMatchObject({ recovery: "malformed", checkMarkerIgnored: false });
+
+      // Not JSON: `entries: unreadable -- ...`, under the `file:` line.
+      writeFileSync(file, "{ not json at all");
+      expect((await run(true)).vault.unreadable).toMatch(/not valid JSON/);
+
+      expect(stderr.mock.calls.map((c) => String(c[0])).filter((s) => /vault|Vault/.test(s))).toEqual([]);
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   // The two JSON surfaces PROMISE the same value for the same bytes:

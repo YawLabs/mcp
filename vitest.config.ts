@@ -36,6 +36,8 @@ const TIMING_SENSITIVE = [
   // Two "stays linear" budgets on the secret scrubber: elapsed time is the
   // only observable for a quadratic regex, so they are measured serialized.
   "src/tests/health-score.test.ts",
+  // The same class: the grader prompt's fence strip, timed over 400 KB.
+  "src/tests/reward-grader-linear.test.ts",
   // The same kind of "stays linear" budget, on detectMissingCredentials's
   // patterns: seven 100 KB probes, each timed.
   "src/tests/credentials.test.ts",

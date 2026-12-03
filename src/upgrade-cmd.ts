@@ -31,7 +31,9 @@
 // Exit codes:
 //   0  already on the latest version (a global install on a Yaw Terminal
 //      machine: on the bundled version), there is nothing to run (npx /
-//      bundled-app), the registry was unreachable (see OFFLINE below), OR
+//      bundled-app), the registry was unreachable (see OFFLINE below), the
+//      copy is an unbuilt checkout whose "dev" version cannot be compared
+//      (--json: `current: "dev"`, `stale: false` -- unknown, not current), OR
 //      --run installed successfully (even when the post-run WARNING below
 //      fires)
 //   1  upgrade available but nothing was installed -- either --run was not
@@ -717,12 +719,33 @@ export function comparablePath(p: string): string {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
+/** Is `argvPath` this package's own entry in the global tree of npm prefix
+ *  `prefix`? Both global layouts count -- `<prefix>/node_modules` on Windows,
+ *  `<prefix>/lib/node_modules` on POSIX -- anchored on the `@yawlabs/mcp`
+ *  segment like every path marker. Without the anchor a copy nested under
+ *  ANOTHER global package (`<prefix>/lib/node_modules/foo/node_modules/
+ *  @yawlabs/mcp/...`) matched too, and detectRunningInstallPrefix then took
+ *  `<prefix>/lib/node_modules/foo` as the prefix: `upgrade --run` wrote a
+ *  stray lib/ + bin/ tree inside foo's package directory. Such a copy is that
+ *  package's dependency, and stays local-node-modules.
+ *
+ *  Shared by refineInstallMethod (prefix from `npm prefix -g`) and
+ *  auto-upgrade's runsUnderNpmConfigPrefix (prefix from the environment). */
+export function entryUnderGlobalPrefix(argvPath: string, prefix: string): boolean {
+  const root = comparablePath(prefix).replace(/\/+$/, "");
+  const entry = comparablePath(argvPath);
+  return (
+    entry.startsWith(`${root}/lib/node_modules/@yawlabs/mcp/`) || entry.startsWith(`${root}/node_modules/@yawlabs/mcp/`)
+  );
+}
+
 /** Second-chance classification for the methods the path markers can't
  *  distinguish: when an install looks like `local-node-modules` (or
  *  `unknown`), ask npm for its real global prefix and reclassify as
- *  `global-npm` when the entrypoint lives inside it. Catches exotic
- *  prefixes the markers don't know (custom NPM_CONFIG_PREFIX, new tool
- *  managers) without spawning npm on the unambiguous fast paths. */
+ *  `global-npm` when the entrypoint is this package's own entry in that
+ *  prefix (entryUnderGlobalPrefix). Catches exotic prefixes the markers don't
+ *  know (custom NPM_CONFIG_PREFIX, new tool managers) without spawning npm on
+ *  the unambiguous fast paths. */
 export async function refineInstallMethod(
   method: InstallMethod,
   argvPath: string | undefined,
@@ -732,13 +755,7 @@ export async function refineInstallMethod(
   if (!argvPath) return method;
   const prefix = await npmPrefix();
   if (!prefix) return method;
-  const entry = comparablePath(argvPath);
-  const pfx = comparablePath(prefix);
-  // Windows global layout: <prefix>/node_modules; POSIX: <prefix>/lib/node_modules.
-  if (entry.startsWith(`${pfx}/node_modules/`) || entry.startsWith(`${pfx}/lib/node_modules/`)) {
-    return "global-npm";
-  }
-  return method;
+  return entryUnderGlobalPrefix(argvPath, prefix) ? "global-npm" : method;
 }
 
 /** The package spec every whitelisted upgrade installs by default -- `@latest`,
@@ -790,6 +807,11 @@ export const UPGRADE_COMMANDS: Readonly<
   binary: null,
   unknown: null,
 };
+
+/** How a source checkout is brought up to date: the dev-checkout plan's
+ *  command, and what `upgrade` prints for an unbuilt copy whose "dev" version
+ *  cannot be compared with any release. */
+const DEV_CHECKOUT_COMMAND = "git pull && npm run build";
 
 /** The global-install methods -- the ones the background self-upgrade may act
  *  on with the owning tool; everything else it only logs about. */
@@ -911,7 +933,7 @@ export function buildUpgradePlan(input: {
       command = null; // standalone binary -- replace the executable manually.
       break;
     case "dev-checkout":
-      command = "git pull && npm run build";
+      command = DEV_CHECKOUT_COMMAND;
       break;
     case "unknown":
       // Best guess for an unrecognized path: the global install line, as
@@ -930,7 +952,7 @@ export function buildUpgradePlan(input: {
  *  has nothing to print until this answers and can afford to wait. */
 export const REGISTRY_FETCH_TIMEOUT_MS = 3000;
 
-export interface FetchLatestVersionOptions {
+interface FetchLatestVersionOptions {
   /** Abort budget in ms. Defaults to REGISTRY_FETCH_TIMEOUT_MS.
    *
    *  Per-caller on purpose, and not a tuning detail: `doctor` deliberately runs
@@ -1391,7 +1413,16 @@ export async function runUpgrade(opts: UpgradeCommandOptions = {}): Promise<Upgr
   const bare = (s: string): string => (s.startsWith("v") ? s.slice(1) : s);
   if (!plan.stale) {
     print("");
-    if (bundled !== null) {
+    if (current === "dev") {
+      // buildUpgradePlan never calls "dev" stale -- it is no version at all, so
+      // nothing can be compared -- but that is UNKNOWN staleness, and saying
+      // "latest" here told an unbuilt checkout it was current. Exit 0 stays:
+      // there is still nothing this command can run.
+      print("This copy is an unbuilt source checkout (version: dev), so it cannot be compared with a release.");
+      print("To update a checkout, run:");
+      print("");
+      print(`  ${DEV_CHECKOUT_COMMAND}`);
+    } else if (bundled !== null) {
       print(`OK: This copy matches the yaw-mcp Yaw Terminal bundles (${bundled}) -- nothing to do.`);
       // "global X vs bundled Y" is the whole answer even when npm has moved on:
       // say why this command does not offer the newer release.

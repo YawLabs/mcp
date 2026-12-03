@@ -339,7 +339,10 @@ if (subcommand === "compliance") {
                              reads it as invalid JSON and so loads no server
                              from it, whatever the list holds,
                              \`unreadable: <reason>\` that its bytes could not
-                             be read, and \`not supported yet\` that yaw-mcp
+                             be read, \`check failed: <reason>\` that the file
+                             was read but yaw-mcp's own check of that list
+                             threw (a bug to report), and
+                             \`not supported yet\` that yaw-mcp
                              cannot configure that client on this OS. An
                              \`installed\` or \`legacy\` row can add \`(other
                              drive case)\`, for a Claude Code local-scope entry

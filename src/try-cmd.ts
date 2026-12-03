@@ -64,7 +64,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { atomicWriteFile } from "./atomic-write.js";
 import { CATALOG_SLUG_RE, ENV_KEY_RE, resolveCatalogSlug } from "./catalog.js";
 import { clientChoices, resolveClientArg } from "./client-aliases.js";
@@ -1809,6 +1809,11 @@ export async function scanTrials(opts: { home?: string; now?: () => number } = {
       assertTrialMarkerShape(parsed);
       if (
         typeof parsed.slug !== "string" ||
+        // The slug reaches printed output verbatim -- doctor's line, and the
+        // `yaw-mcp try-cleanup <slug>` command trialGcFailureWarning suggests
+        // -- so a hand-edited one has to have the shape `try` writes, not
+        // arbitrary text.
+        !CATALOG_SLUG_RE.test(parsed.slug) ||
         typeof parsed.expiresAt !== "number" ||
         // Not consumed by the peel, but doctor PRINTS it verbatim ("demo ->
         // claude-code (expires in 42m)"), so a hand-rolled marker without it
@@ -1957,7 +1962,16 @@ export function trialGcFailureWarning(f: TrialGcFailure): string {
   // Printed verbatim: the replaced case has two outcomes (marker deleted or
   // not), and a tail appended here could only be right for one of them.
   if (f.stage === "replaced") return `trial "${f.slug}": ${f.error}`;
-  return f.stage === "unlink"
-    ? `trial "${f.slug}": its entry is no longer in ${f.clientPath}, but the marker ${f.markerPath} could not be deleted (${f.error}) -- delete that marker by hand`
-    : `trial "${f.slug}": expired but could not be removed from ${f.clientPath} (${f.error}) -- still wired in; run \`yaw-mcp try-cleanup ${f.slug}\` or edit that file by hand`;
+  if (f.stage === "unlink") {
+    return `trial "${f.slug}": its entry is no longer in ${f.clientPath}, but the marker ${f.markerPath} could not be deleted (${f.error}) -- delete that marker by hand`;
+  }
+  const stillWired = `trial "${f.slug}": expired but could not be removed from ${f.clientPath} (${f.error}) -- still wired in;`;
+  // try-cleanup finds a marker by its slug (trialMarkerPath), while the sweep
+  // reads every *.json in the directory. A marker whose filename is not
+  // `<slug>.json` is one try-cleanup cannot see -- it would answer "nothing to
+  // do" -- so name both files to fix by hand instead.
+  if (basename(f.markerPath) !== `${f.slug}.json`) {
+    return `${stillWired} edit that file by hand, then delete the marker ${f.markerPath} (its filename does not match the slug, so \`yaw-mcp try-cleanup\` cannot find it)`;
+  }
+  return `${stillWired} run \`yaw-mcp try-cleanup ${f.slug}\` or edit that file by hand`;
 }

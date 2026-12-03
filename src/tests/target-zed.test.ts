@@ -31,7 +31,7 @@
 // exists on the machine this was written on, and install never spawns one
 // anyway.
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
@@ -689,6 +689,33 @@ describe("an entry that is already there", () => {
     const dropped = parseJsonc(readFileSync(path, "utf8")) as { context_servers: Record<string, unknown> };
     expect(dropped.context_servers[ENTRY_NAME]).toEqual({ command: "npx", args: ["-y", "@yawlabs/mcp@latest"] });
   });
+
+  it("leaves a current entry the user switched off byte-identical, and --repair keeps it off", async () => {
+    // Zed owns `enabled`; install threads it through view.carried(), so a
+    // server the user turned off is neither drift nor switched back on.
+    const path = seedEntry({ command: "npx", args: ["-y", "@yawlabs/mcp@latest"], enabled: false });
+    // A day back, so a rewrite in the seed's own millisecond still shows.
+    const stale = new Date(Date.now() - 86_400_000);
+    utimesSync(path, stale, stale);
+    const before = readFileSync(path, "utf8");
+    const mtime = statSync(path).mtimeMs;
+    const again = await install();
+    expect(again.exitCode, again.stderr).toBe(0);
+    expect(again.stdout).toContain("Nothing to do: Zed (user) is already configured.");
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(statSync(path).mtimeMs).toBe(mtime);
+
+    // Stale args: --repair has real work to do, and the flag still survives it.
+    seedEntry({ command: "npx", args: ["-y", "@yawlabs/mcp"], enabled: false });
+    const repaired = await install({ repair: true });
+    expect(repaired.exitCode, repaired.stderr).toBe(0);
+    const after = parseJsonc(readFileSync(path, "utf8")) as { context_servers: Record<string, unknown> };
+    expect(after.context_servers[ENTRY_NAME]).toEqual({
+      enabled: false,
+      command: "npx",
+      args: ["-y", "@yawlabs/mcp@latest"],
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -786,13 +813,16 @@ describe("Zed's own per-server fields, carried through the core", () => {
     // The well-typed field rides along; the ill-typed one does not, so the
     // stored entry and the entry to write differ -- which is drift.
     expect(entry).toEqual({ enabled: false, command: "npx", args: ["-y", "@yawlabs/mcp@latest"] });
+    // Defined first: `undefined` is not equal to anything either.
+    expect(view.entry()).toBeDefined();
     expect(view.entry()?.value).not.toEqual(entry);
   });
 
-  it("leaves a well-typed stored entry byte-identical, so an enabled:false server is not switched back on", () => {
+  it("composes exactly the entry a well-typed stored one holds, enabled:false included", () => {
     // The reason the carry list exists at all: without it this entry differs
     // from the one install would write on EVERY run, so a scripted re-install
-    // refuses and `--repair` quietly turns the server back on.
+    // refuses and `--repair` quietly turns the server back on. The install
+    // itself, bytes and all, is "an entry that is already there" above.
     const raw = `{
   "context_servers": {
     "mcp": { "command": "npx", "args": ["-y", "@yawlabs/mcp@latest"], "enabled": false }
@@ -808,9 +838,10 @@ describe("Zed's own per-server fields, carried through the core", () => {
       carried: view.carried(),
     });
     expect(entry).toEqual({ enabled: false, command: "npx", args: ["-y", "@yawlabs/mcp@latest"] });
-    // Key ORDER differs (the carried field comes first), which is why the
-    // comparison a consumer makes is deepEqualJson over the key SET rather
-    // than a string compare.
-    expect(new Set(Object.keys(entry))).toEqual(new Set(Object.keys(view.entry()?.value as object)));
+    // Equal as JSON, values included. Key ORDER differs (the carried field
+    // comes first), which is why the comparison a consumer makes is over the
+    // value rather than a string compare -- toEqual ignores order too.
+    expect(view.entry()).toBeDefined();
+    expect(view.entry()?.value).toEqual(entry);
   });
 });

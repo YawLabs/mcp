@@ -53,7 +53,8 @@ describe("closestNames", () => {
   });
 
   it("surfaces a substring match (score 2)", () => {
-    // "hub" is inside "github" but not a prefix or suffix.
+    // "hub" ends "github": a suffix, which the prefix tier does not cover, so
+    // it lands in the substring tier.
     const r = closestNames("hub", candidates, 3);
     expect(r).toContain("github");
   });
@@ -73,9 +74,23 @@ describe("closestNames", () => {
   });
 
   it("surfaces a near-typo via edit distance (score 3–4)", () => {
-    // "githu" → github is distance 1.
-    const r = closestNames("githu", candidates, 3);
-    expect(r[0]).toBe("github");
+    // Neither a prefix nor a substring of github, so only the Levenshtein
+    // tier can reach it ("githu" would not: it is a prefix, scored 1).
+    expect(closestNames("guthub", candidates, 3)).toEqual(["github"]); // distance 1
+    expect(closestNames("guthab", candidates, 3)).toEqual(["github"]); // distance 2
+    // ...and distance 3 is past the threshold.
+    expect(closestNames("abchub", candidates, 3)).toEqual([]);
+  });
+
+  it("sorts a better tier ahead of an alphabetically earlier hit", () => {
+    // Alphabetical alone would give digit, gist, github, gitx: the tier must
+    // win before the name is consulted.
+    expect(closestNames("git", ["digit", "gist", "gitx", "github"], 4)).toEqual([
+      "github", // prefix, tier 1
+      "gitx", // prefix, tier 1
+      "digit", // substring, tier 2
+      "gist", // distance 1, tier 3
+    ]);
   });
 
   it("respects the limit and sorts tier-first, alphabetically within tier", () => {

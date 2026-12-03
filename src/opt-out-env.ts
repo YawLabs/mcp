@@ -5,8 +5,9 @@
 // YAW_MCP_SIDECAR_REFRESH (sidecar-refresh.ts), YAW_MCP_AUTO_HEAL
 // (heal-entries.ts), YAW_MCP_PREWARM, YAW_MCP_CONFIG_RELOAD and
 // YAW_MCP_AUTO_ACTIVATE (server.ts), and YAW_MCP_PRUNE_RESPONSES (prune.ts).
-// The first five used to spell their own parse, and every copy carried a comment promising to match the others.
-// They did not. Three shapes had grown:
+// Five of those seven -- every one but AUTO_ACTIVATE and PRUNE_RESPONSES --
+// used to spell their own parse, and every copy carried a comment promising
+// to match the others. They did not. Three shapes had grown:
 //
 //   - `=== "0"` only, untrimmed (AUTO_HEAL): `false` was not an opt-out there,
 //     while its own comment said it took the same spellings as its siblings.

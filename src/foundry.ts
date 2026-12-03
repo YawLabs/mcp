@@ -36,7 +36,8 @@
 // on intents that routinely carry such PII.
 //
 // It also does NOT catch a secret or identifier that punctuation cuts into
-// SHORT groups, unless it starts with one of SECRET_PREFIXES. tokenizeQuery
+// SHORT groups, unless it starts with one of SECRET_PREFIXES and carries a
+// key-length tail after it (see hasSecretTail). tokenizeQuery
 // splits on the '-' / '.' / '_' first, and every token-level rule below has a
 // length floor (12 for mixed letters+digits, 16 for hex or pure alpha), so a
 // license key such as `AB12C-DE34F-GH56I-JK78L` persists as four 5-char
@@ -55,6 +56,7 @@
 import { appendFile, mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { escapeRegex } from "./escape-regex.js";
 import { isFeatureEnabled } from "./opt-out-env.js";
 import { userConfigDir } from "./paths.js";
 import { tokenizeQuery } from "./relevance.js";
@@ -118,11 +120,12 @@ function looksSensitive(token: string): boolean {
 }
 
 // A raw-string scrub rule. `re` NOMINATES a match; `applies`, when present,
-// decides whether it is really PII. The two are split because the phone and
-// ticket-ref shapes are ambiguous with ordinary technical vocabulary, and the
-// disambiguation (count the digits, exclude the standards prefixes) reads as
-// code but not as a lookaround. Over-redaction is not free: every token
-// wrongly dropped here is a token the routing corpus can never be scored on.
+// decides whether it is really PII. The two are split because the phone,
+// ticket-ref and secret-prefix shapes are ambiguous with ordinary technical
+// vocabulary, and the disambiguation (count the digits, exclude the standards
+// prefixes, measure the key tail) reads as code but not as a lookaround.
+// Over-redaction is not free: every token wrongly dropped here is a token the
+// routing corpus can never be scored on.
 interface RawScrubRule {
   re: RegExp;
   /** Return false to keep the nominated match verbatim (not PII after all).
@@ -269,16 +272,55 @@ const RAW_PII_RULES: RawScrubRule[] = [
 const RAW_SECRET_PREFIX_PATTERN: RegExp | null =
   RAW_SECRET_PREFIXES.length > 0
     ? new RegExp(
-        `(?<![A-Za-z0-9])(?:${RAW_SECRET_PREFIXES.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})[A-Za-z0-9_-]+(?![A-Za-z0-9])`,
+        `(?<![A-Za-z0-9])(?:${RAW_SECRET_PREFIXES.map(escapeRegex).join("|")})[A-Za-z0-9_-]+(?![A-Za-z0-9])`,
         "gi",
       )
     : null;
+
+/** True when a nominated prefix match carries key material, not just a
+ *  prefix-shaped identifier. The pattern needs only one character after the
+ *  prefix, so on its own it scrubbed "sk-learn", "pk_id", "tok_count" and
+ *  "SK-II" whole. Two shapes count as key material:
+ *
+ *    (a) One long unbroken run after the prefix (ghp_<36>, sk_live_<24>,
+ *        sk-proj-<long>): 16+ characters, or 12+ mixing letters and digits.
+ *        That run is exactly the single run looksSensitive would see as a
+ *        token, so the floors are the same ones.
+ *    (b) Several groups cut apart by '-' / '_' -- the shape the privacy note
+ *        above calls out (AB12C-DE34F-GH56I-JK78L). A key of that shape has
+ *        two or more groups, 16+ alphanumeric characters between them, and at
+ *        least TWO groups mixing letters and digits. Requiring more than one
+ *        is what separates a key from a multi-word identifier:
+ *        "tok_count_per_request" and "pk_order_items_2024" have no mixed group
+ *        at all, while "tok_2fa_recovery_codes" and "sk_sha256_checksum_field"
+ *        have exactly one -- an ordinary word that merely contains a digit --
+ *        and a key's material is mixed throughout (AB12C / DE34F, not one
+ *        "2fa").
+ *
+ *  Both halves are needed. Measuring only one unbroken run let the punctuated
+ *  keys through as their groups; measuring only the tail's total length counted
+ *  separators and scrubbed the multi-word identifiers. */
+function hasSecretTail(match: string): boolean {
+  const lower = match.toLowerCase();
+  const prefix = RAW_SECRET_PREFIXES.find((p) => lower.startsWith(p)) ?? "";
+  const runs = match
+    .slice(prefix.length)
+    .split(/[^A-Za-z0-9]+/)
+    .filter((run) => run.length > 0);
+  if (runs.some((run) => run.length >= 16 || (run.length >= 12 && /[A-Za-z]/.test(run) && /[0-9]/.test(run)))) {
+    return true;
+  }
+  if (runs.length < 2) return false;
+  const alnum = runs.reduce((total, run) => total + run.length, 0);
+  const mixedRuns = runs.filter((run) => /[A-Za-z]/.test(run) && /[0-9]/.test(run)).length;
+  return alnum >= 16 && mixedRuns >= 2;
+}
 
 // Scrubbed off the raw string in order. The secret-prefix pattern runs FIRST so
 // a key is consumed whole before a narrower pattern (e.g. the phone shape) can
 // nibble a digit run out of its middle and double-count it.
 const RAW_SCRUB_RULES: RawScrubRule[] = [
-  ...(RAW_SECRET_PREFIX_PATTERN ? [{ re: RAW_SECRET_PREFIX_PATTERN }] : []),
+  ...(RAW_SECRET_PREFIX_PATTERN ? [{ re: RAW_SECRET_PREFIX_PATTERN, applies: hasSecretTail }] : []),
   ...RAW_PII_RULES,
 ];
 

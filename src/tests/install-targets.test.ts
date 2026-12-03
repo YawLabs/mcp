@@ -32,13 +32,14 @@ describe("INSTALL_TARGETS metadata", () => {
   // literal here would be a second copy of the same fact that every landing
   // target has to edit, and it could not see an insert (sorting hides it).
   // What is checked here is the shape a row must have, whatever the ids are.
-  it("gives every client an id, a label, a config root and at least one scope", () => {
+  it("gives every client an id, a label, a config root, at least one OS and at least one scope", () => {
     expect(INSTALL_TARGETS.length).toBeGreaterThan(0);
     for (const t of INSTALL_TARGETS) {
       expect(t.clientId, "a row with no clientId").toBeTruthy();
       expect(t.label, `${t.clientId} has no label`).toBeTruthy();
       expect(t.config.root, `${t.clientId} has no config root`).toBeTruthy();
       expect(t.availableOn.length, `${t.clientId} is available nowhere`).toBeGreaterThan(0);
+      expect(t.scopes.length, `${t.clientId} has no scopes`).toBeGreaterThan(0);
     }
     // Ids are unique: two rows sharing one would make `--list` print the file
     // twice and `resolveInstallPath`'s find return whichever came first.
@@ -130,12 +131,6 @@ describe("INSTALL_TARGETS metadata", () => {
           t.config.root,
         );
       }
-    }
-  });
-
-  it("every client lists at least one scope", () => {
-    for (const t of INSTALL_TARGETS) {
-      expect(t.scopes.length, `${t.clientId} has no scopes`).toBeGreaterThan(0);
     }
   });
 });
@@ -1213,16 +1208,30 @@ describe("escapeCmdArg / buildLaunchEntry -- spawn-through-shim (win32 only)", (
     return m ? (JSON.parse(m[1]) as string[]) : null;
   }
 
+  // `cmd /c <args...>` in `tmp`, bounded. The per-test budget above cannot
+  // interrupt a SYNCHRONOUS spawn, so a hung child would block the worker for
+  // good; a per-spawn timeout turns it into a failure (spawnSync reports the
+  // kill as `error`), and the budget it needs is one spawn under contention.
+  function runCmd(args: string[], env?: NodeJS.ProcessEnv): string {
+    const r = spawnSync("cmd", ["/c", ...args], {
+      cwd: tmp,
+      encoding: "utf8",
+      env,
+      timeout: 30_000,
+      windowsHide: true,
+    });
+    expect(r.error, `cmd /c ${args.join(" ")}`).toBeUndefined();
+    return r.stdout;
+  }
+
   // Spawn `cmd /c myshim <stored...>` -- shim resolves off PATH like npx does.
   function deliverViaShim(stored: string[], env: NodeJS.ProcessEnv): string[] | null {
-    const r = spawnSync("cmd", ["/c", "myshim", ...stored], { cwd: tmp, encoding: "utf8", env });
-    return argvFrom(r.stdout);
+    return argvFrom(runCmd(["myshim", ...stored], env));
   }
 
   // Spawn `cmd /c node echo.js <stored...>` -- node.exe is a real exe (direct).
   function deliverViaDirect(stored: string[], echo: string): string[] | null {
-    const r = spawnSync("cmd", ["/c", "node", echo, ...stored], { cwd: tmp, encoding: "utf8" });
-    return argvFrom(r.stdout);
+    return argvFrom(runCmd(["node", echo, ...stored]));
   }
 
   it.runIf(runWin)(
@@ -1299,10 +1308,7 @@ describe("escapeCmdArg / buildLaunchEntry -- spawn-through-shim (win32 only)", (
       rmSync(join(tmp, "PWNED.txt"), { force: true });
       const stored = escapeCmdArg("x&cd>PWNED.txt", { shim: true });
       expect(deliverViaShim([stored], env)).toEqual(["x&cd>PWNED.txt"]);
-      const exists = spawnSync("cmd", ["/c", "if", "exist", "PWNED.txt", "echo", "YES"], {
-        cwd: tmp,
-        encoding: "utf8",
-      }).stdout;
+      const exists = runCmd(["if", "exist", "PWNED.txt", "echo", "YES"]);
       expect(exists).not.toContain("YES");
     },
     WIN_SPAWN_TIMEOUT_MS,

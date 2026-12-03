@@ -14,7 +14,10 @@ import { collectStatus, parseStatusArgs, runStatus, STATUS_SCHEMA_VERSION, STATU
 // module boundary, only while `loaderFault.error` is set; every other call
 // passes straight through to the real loader (doctor-cmd.test.ts stages the
 // same fault the same way).
-const { loaderFault } = vi.hoisted(() => ({ loaderFault: { error: null as Error | null } }));
+const { loaderFault, gradesFault } = vi.hoisted(() => ({
+  loaderFault: { error: null as Error | null },
+  gradesFault: { error: null as Error | null, value: null as unknown },
+}));
 
 vi.mock("../local-bundles.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../local-bundles.js")>();
@@ -23,6 +26,21 @@ vi.mock("../local-bundles.js", async (importOriginal) => {
     return actual.loadLocalBundles(...args);
   };
   return { ...actual, loadLocalBundles };
+});
+
+// readGradesCache swallows its own read and parse failures, so its rejection
+// has no on-disk shape either; staged the same way, only while
+// `gradesFault.error` is set. `gradesFault.value` makes it RESOLVE a caller-
+// chosen map instead -- the only way to reach a plain-object grades map from
+// outside, which is what the own-property guard exists for.
+vi.mock("../grades-cache.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../grades-cache.js")>();
+  const readGradesCache: typeof actual.readGradesCache = (...args) => {
+    if (gradesFault.error !== null) return Promise.reject(gradesFault.error);
+    if (gradesFault.value !== null) return Promise.resolve(gradesFault.value as never);
+    return actual.readGradesCache(...args);
+  };
+  return { ...actual, readGradesCache };
 });
 
 // Every test runs against an isolated fake home so the developer's real
@@ -190,6 +208,87 @@ describe("status", () => {
     writeServers([{ namespace: "gh", name: "GitHub", command: "npx" }]);
     const payload = await collect();
     expect(payload.servers[0]).toMatchObject({ grade: null, gradeSource: null });
+  });
+
+  it("reads a server namespaced `constructor` as never called, not as NaN%", async () => {
+    // NAMESPACE_RE admits `constructor`, and the learning map is a plain {}:
+    // a bare index with no row found Object's constructor function, and
+    // successRateOf turned it into NaN -- `NaN%` in the text table.
+    writeServers([{ namespace: "constructor", name: "Ctor", command: "npx", complianceGrade: "B" }]);
+    writeState({ version: STATE_SCHEMA_VERSION, savedAt: 1, learning: {}, packHistory: [] });
+    const payload = await collect();
+    expect(payload.servers[0]).toMatchObject({
+      calls: 0,
+      successRate: null,
+      lastUsedAt: null,
+      grade: "B",
+      gradeSource: "catalog",
+    });
+    const io = captureIO();
+    await runStatus({ home, cwd: home, env: {}, out: io.push, err: io.pushErr });
+    expect(io.out.join("")).not.toContain("NaN");
+  });
+
+  it("keeps the config letter of a server namespaced `constructor` when the grade map is a plain object", async () => {
+    // A plain-object grades map -- an injected reader's, or the catch
+    // fallback -- indexed bare finds Object.prototype's constructor function:
+    // truthy, with no `.grade`, so the row claimed an "audit" grade of
+    // undefined and blanked the catalog letter. Asserting the OUTCOME alone
+    // does NOT pin the guard: a null-prototype map and a plain {} agree on it
+    // for a namespace with NO row (both read undefined), so the injected map
+    // has to be the plain one. Measured: reverting the guard to a bare index
+    // fails the two assertions below.
+    //
+    // The `Object.create(null)` catch fallback is NOT pinned here, and cannot
+    // be: with the guard in place its prototype is unobservable through
+    // StatusPayload, which carries no grades map. It is defence in depth for
+    // the injected-reader shape this test covers.
+    writeServers([{ namespace: "constructor", name: "Ctor", command: "npx", complianceGrade: "B" }]);
+    gradesFault.value = {};
+    try {
+      const payload = await collect();
+      expect(payload.servers[0]).toMatchObject({
+        grade: "B",
+        gradeSource: "catalog",
+        score: null,
+        gradedAt: null,
+      });
+      expect(payload.servers[0].gradeSource).not.toBe("audit");
+    } finally {
+      gradesFault.value = null;
+    }
+  });
+
+  it("keeps the config letter of a server namespaced `constructor` when the grade reader rejects", async () => {
+    // The other plain-object shape: the catch fallback itself, standing in for
+    // a reader that rejected.
+    writeServers([{ namespace: "constructor", name: "Ctor", command: "npx", complianceGrade: "B" }]);
+    gradesFault.error = new Error("EIO: grades read failed");
+    try {
+      const payload = await collect();
+      expect(payload.servers[0]).toMatchObject({ grade: "B", gradeSource: "catalog", score: null, gradedAt: null });
+    } finally {
+      gradesFault.error = null;
+    }
+  });
+
+  it("keeps a malformed grades.json off stderr: the cache reads as empty", async () => {
+    // readGradesCache's own warn reached process.stderr on every `status
+    // --json` poll, past the command's `err` sink.
+    writeServers([{ namespace: "gh", name: "GitHub", command: "npx", complianceGrade: "C" }]);
+    mkdirSync(yawMcpDir, { recursive: true });
+    writeFileSync(join(yawMcpDir, GRADES_FILENAME), "{ not json", "utf8");
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const io = captureIO();
+      const r = await runStatus({ home, cwd: home, env: {}, json: true, out: io.push, err: io.pushErr });
+      expect(r.exitCode).toBe(0);
+      expect(JSON.parse(io.out.join("")).servers[0]).toMatchObject({ grade: "C", gradeSource: "catalog" });
+      expect(stderr.mock.calls.map((c) => String(c[0])).filter((s) => s.includes("grades.json"))).toEqual([]);
+      expect(io.err).toEqual([]);
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   // --- unreadable config --------------------------------------------------

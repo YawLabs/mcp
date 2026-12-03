@@ -57,6 +57,7 @@
 // claim a guarantee it cannot keep. Containment and attribution are claims
 // that hold; detection is not one.
 
+import { escapeRegex } from "./escape-regex.js";
 import { cutToBytes } from "./result-cap.js";
 
 /** Ceiling on one server's instructions, in UTF-8 bytes.
@@ -80,11 +81,6 @@ const FENCE_CLOSE = "<<<END UPSTREAM SERVER TEXT";
  *  (the cap notice in result-cap.ts, the guide nudge in server.ts).
  *  Neutralized inside a payload so an upstream cannot borrow it. */
 const BROKER_VOICE = "[yaw-mcp]";
-
-/** Escape the regex metacharacters in a literal. */
-function escapeRegex(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 /** A fence delimiter as a pattern that tolerates respacing: any run of
  *  whitespace where the constant has one space, and optional whitespace

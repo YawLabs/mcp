@@ -1,4 +1,5 @@
 import type { CreateMessageRequestParamsBase, ProtocolEra } from "@modelcontextprotocol/server";
+import { escapeRegex } from "./escape-regex.js";
 import { log } from "./logger.js";
 import {
   capForPrompt,
@@ -181,10 +182,6 @@ export function parseTiebreakResponse(response: string, candidates: TiebreakCand
     if (bestNs) return bestNs;
   }
   return null;
-}
-
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 // Build TiebreakCandidate descriptors for a subset of servers sharing

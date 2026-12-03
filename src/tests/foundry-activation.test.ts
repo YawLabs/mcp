@@ -1,7 +1,6 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { appendFoundryTrace, FOUNDRY_FILENAME, redactIntent } from "../foundry.js";
 import { DEFAULT_OUT, runFoundryExport } from "../foundry-cmd.js";
@@ -14,6 +13,7 @@ import {
 } from "../foundry-corpus.js";
 import { userConfigDir } from "../paths.js";
 import { type RankableServer, rankServers } from "../relevance.js";
+import { FOUNDRY_FIXTURE, REPO_ROOT } from "./foundry-fixture.js";
 
 // ═══════════════════════════════════════════════════════════════════════
 // Foundry ACTIVATION path: harvest -> export -> load, end to end.
@@ -116,12 +116,6 @@ const INTENTS: Array<{ intent: string; chosen: string }> = [
   { intent: "post a message to the deploys channel", chosen: "slack" },
   { intent: "to the deploys channel post a message", chosen: "slack" },
 ];
-
-// The real fixture path, resolved from THIS module's URL exactly as
-// foundry-routing.test.ts resolves it (not from process.cwd()). Nothing in
-// this file may write here; the guard test at the bottom asserts every --out
-// this file uses is somewhere else entirely.
-const REAL_FIXTURE = fileURLToPath(new URL("./fixtures/foundry-corpus.json", import.meta.url));
 
 interface ExportSummary {
   entries: number;
@@ -317,7 +311,7 @@ describe("foundry activation path (mechanism only -- synthetic traces, temp home
     // computation being dropped entirely -- a production `belowFloor` pinned
     // to a constant false leaves this file green.
     //
-    // The below-floor side is covered next door, in foundry-cmd.test.ts:103
+    // The below-floor side is covered next door, in foundry-cmd.test.ts
     // ("warns at export time when the corpus scores below the routing-gate
     // floor"), which feeds traces whose tokens name neither server's
     // vocabulary and asserts both the stderr warning and `belowFloor === true`
@@ -344,8 +338,11 @@ describe("foundry activation path (mechanism only -- synthetic traces, temp home
     // `out` left unset here would land ON the fixture the routing gate loads.
     const e = await harvestAndExport(home);
     expect(e.exitCode, e.stderr).toBe(0);
-    expect(resolve(e.outPath)).not.toBe(resolve(REAL_FIXTURE));
-    expect(resolve(e.outPath)).not.toBe(resolve(DEFAULT_OUT));
+    // FOUNDRY_FIXTURE is the gate's own path (foundry-fixture.ts), and
+    // DEFAULT_OUT is resolved against the repo root it is relative to, so a
+    // moved fixture moves this guard with it.
+    expect(resolve(e.outPath)).not.toBe(resolve(FOUNDRY_FIXTURE));
+    expect(resolve(e.outPath)).not.toBe(resolve(REPO_ROOT, DEFAULT_OUT));
     expect(resolve(e.outPath).startsWith(resolve(tmpdir()))).toBe(true);
     expect(resolve(e.harvestPath).startsWith(resolve(tmpdir()))).toBe(true);
     expect(resolve(home)).not.toBe(resolve(homedir()));

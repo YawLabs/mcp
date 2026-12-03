@@ -14,9 +14,10 @@
  *  .yaw-mcp/bundles.json defines servers too, and while one is in effect it
  *  replaces the user-global file outright (local-bundles.ts -- no merge), so
  *  an edit sent to ~/.yaw-mcp/bundles.json would land in a file this session
- *  never reads. Where `yaw-mcp add` WRITES is a different fact -- always the
- *  user-global file -- so server.ts's NO_SERVERS_INSTALLED_TEXT names that one
- *  alone. */
+ *  never reads. Where `yaw-mcp add <slug>` WRITES is a different fact -- the
+ *  user-global file (only `add --git --project` targets a project file) -- so
+ *  server.ts's NO_SERVERS_INSTALLED_TEXT, which names `add <slug>`, names that
+ *  one alone. */
 export function bundlesFileHint(which: "defines-it" | "in-effect"): string {
   const file = which === "defines-it" ? "the bundles.json that defines it" : "the bundles.json in effect";
   return `${file} (~/.yaw-mcp/bundles.json, or a trusted project-local .yaw-mcp/bundles.json)`;

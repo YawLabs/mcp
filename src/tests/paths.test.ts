@@ -38,6 +38,7 @@ import {
   GUIDE_FILENAME,
   guidePath,
   isUnderHome,
+  normalizeForCompare,
   tildePath,
   userConfigDir,
 } from "../paths.js";
@@ -161,8 +162,10 @@ describe("userConfigDir", () => {
   });
 
   it("uses os.homedir() when no arg passed", () => {
-    // Just assert the tail — the prefix is whatever the host reports.
-    expect(userConfigDir().endsWith(CONFIG_DIRNAME)).toBe(true);
+    // The whole path, not just the tail: a suffix check passes for ANY
+    // default home, hard-coded or empty, and the oam verdict cache, the
+    // sidecar tree and state.json all hang off this default.
+    expect(userConfigDir()).toBe(join(homedir(), CONFIG_DIRNAME));
   });
 });
 
@@ -200,6 +203,21 @@ describe("isUnderHome case folding", () => {
   it("still rejects a sibling of $HOME under darwin folding", () => {
     Object.defineProperty(process, "platform", { value: "darwin" });
     expect(isUnderHome("/users/bob/project", "/users/alice")).toBe(false);
+  });
+
+  // The three isUnderHome cases above stub the PLATFORM, but path.relative
+  // keeps the HOST's flavour, and win32's relative folds case by itself --
+  // on the Windows box that runs this suite they pass with the darwin fold
+  // deleted. The fold is observable on any host one level down, in
+  // normalizeForCompare, which reads the stubbed platform and nothing else.
+  it("normalizeForCompare folds case on darwin", () => {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    expect(normalizeForCompare("/Users/Alice/Project")).toBe("/users/alice/project");
+  });
+
+  it("normalizeForCompare stays byte-exact on linux", () => {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    expect(normalizeForCompare("/Users/Alice/Project")).toBe("/Users/Alice/Project");
   });
 });
 

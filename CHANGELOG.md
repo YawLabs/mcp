@@ -4,6 +4,28 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Fixed -- `doctor` and `status` report their own faults, in their own words**
+
+`yaw-mcp doctor` no longer writes yaw-mcp's server-style `warning:` lines to stderr on every run when the vault cannot be read, is not valid JSON, or has a damaged check marker or recovery slot -- the SECRET VAULT section already reports these itself. A v1/v2 vault whose verification marker is malformed (it still opens, and the next `yaw-mcp secrets set` re-stamps it) now gets its own `check:` line and a `vault.checkMarkerIgnored` field in `--json`. `yaw-mcp status` likewise no longer logs a malformed `grades.json` to stderr on each poll.
+
+`yaw-mcp status` showed `NaN%` for a server whose namespace is `constructor`. It now reports that server as never called.
+
+When one of doctor's own checks on a client config throws, the CLIENTS line no longer says the file "could not be read" and tells you to check its permissions. It now says doctor could not check the entry -- or, for a throw in the walk before any entry, the file -- and asks for a bug report. The `--json` row carries this in a new `checkFailed` field instead of `unreadable`. The warning is now given once per container, not once for the whole file, so it no longer appears under every scope that reads the file. `install --list` shows `check failed: <reason>` for such a row.
+
+`yaw-mcp doctor` reported a `state.json` whose `savedAt` is missing or not a number as "no persisted state yet", with zero counts and no RELIABILITY, even though the broker and `status` load its rows. It now counts those rows and prints `last saved: unknown`.
+
+`status` and `doctor` now share one check for which `bundles.json` is the user-global one, so they cannot disagree about it.
+
+**Fixed -- dismissing a secret prompt no longer locks the vault for the session**
+
+Closing the vault-passphrase or missing-credential prompt without answering (Esc, or the dialog's own close control) used to count as a decline: one reflexive dismissal of the startup prompt left every vault-backed server failing with "vault locked" until the client restarted. A dismissal now uses up only that one attempt, so a later activate asks again while the attempt budget lasts. Declining is still a decision and still ends the asking.
+
+A prompt the startup pre-warm raised, for a server you have not called yet, is treated differently in both cases: declining or dismissing it stops only pre-warm from asking again, and activating a server yourself still prompts. And a vault passphrase that could not be checked -- the vault changed while the prompt was open -- no longer uses up your last attempt, so the "activate again" the reply promises is honoured even at the budget.
+
+**Fixed -- a locked vault that will not be asked about again says so**
+
+When the vault passphrase attempt budget ran out -- every prompt dismissed or its page expired, so nobody ever typed anything -- an activation of a vault-backed server fell through to the generic failure path: it reported "spawn failed" against a server that never ran, and booked an activation failure that down-ranked the server in `mcp_connect_dispatch` for the life of the entry. It now says the vault is still locked and that yaw-mcp will not ask again this session, and points at `YAW_MCP_VAULT_PASSPHRASE` or `yaw-mcp secrets unlock`, with no failure booked. Declining a prompt is still the user's own answer and still reports the original failure.
+
 **Changed -- the oam floor moves to 0.23.0**
 
 `npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.23.0 through `oam run` on 2026-12-02 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.22.0. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.
@@ -21,6 +43,14 @@ A `git ls-remote` or `git clone` killed by a signal (OOM, Ctrl+C in the process 
 **Fixed -- a failed `git rev-list` no longer reports an update as 0 commits**
 
 `update` printed "(0 commits)" between an old pin and a different new commit when `git rev-list --count` failed or printed nothing, because an empty answer parses as 0. The count is now reported only when the command succeeds and prints one.
+
+**Fixed -- a plural like "sizes" now folds to the same index term as "size", and a re-dispatch that named its own server is no longer a miss**
+
+Routing: a plural ending in `-es` after `x`, `z`, `ch` or `sh` had its stem left without the `e` its singular keeps, so "sizes" indexed as `siz` and never met `size` -- "image sizes" could not find a `get_size` tool. The stem now takes the `e` back (the `-ze` case included: "oozes" meets "ooze"), while "fixes"/"boxes" still fold to `fix`/`box`. A numeronym two installed servers would both produce -- cloudflare and confluence are both "c8e" -- is now dropped as ambiguous instead of routing to whichever server was listed last. And the re-dispatch miss detector no longer books a persisted miss against a server the intent asked for by name: "create github issue ..." followed by "create linear issue ..." is two tasks, not a routing correction, because the second intent drops the name the first carried. A namespace token that is only an action verb or a generic product word ("search", "fetch") does not count as naming the server, and neither does an ordinary word that merely coincides with a namespace -- "the memory usage spiked" is not a request for the `memory` server, so the same task re-routed to `redis` is still `memory`'s miss.
+
+**Fixed -- the foundry harvest keeps ordinary identifiers that only start like a secret key, and `foundry export` no longer writes a stray fixture outside the repo**
+
+Foundry: the secret-prefix scrub matched on the prefix alone, so `sk-learn`, `pk_id`, `tok_count` and `SK-II` were redacted whole. It now redacts only when key material follows the prefix -- one long unbroken run (16+ characters, or 12+ mixing letters and digits), or several `-`/`_`-cut groups that are long in total and include two or more mixing letters and digits -- so multi-word identifiers such as `tok_count_per_request` and `tok_2fa_recovery_codes` survive while real keys (`ghp_<36>`, `sk_live_<24>`, `sk-proj-<long>`, and a license key the punctuation cuts up such as `AB12C-DE34F-GH56I-JK78L`) are still scrubbed. `yaw-mcp foundry export` with the default `--out` now exits 1 when run from a cwd that is not the yaw-mcp repo root, instead of creating a stray `src/tests/fixtures/foundry-corpus.json` in whatever directory it was run from.
 
 ## 1.2.5
 

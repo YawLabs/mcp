@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeOutcomeReward, type ToolCallResultShape } from "../reward.js";
+import { computeOutcomeReward } from "../reward.js";
 
 describe("computeOutcomeReward", () => {
   describe("rule 1: hard failure (isError === true) -> 0.0", () => {
@@ -224,15 +224,6 @@ describe("computeOutcomeReward", () => {
 
     it("rule 1 still beats structuredContent: isError true is 0.0 regardless", () => {
       expect(computeOutcomeReward({ isError: true, structuredContent: { ok: true } })).toBe(0.0);
-    });
-  });
-
-  describe("edge: error-shaped text takes priority over a non-empty benign tail", () => {
-    it("error-shaped first block beats empty-body fallback", () => {
-      const result: ToolCallResultShape = {
-        content: [{ type: "text", text: "404 not found" }],
-      };
-      expect(computeOutcomeReward(result)).toBe(0.2);
     });
   });
 

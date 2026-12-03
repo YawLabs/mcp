@@ -317,20 +317,9 @@ describe("the fixtures themselves", () => {
 });
 
 describe("the continue row, as data", () => {
-  // The invariant is APPENDED-NEVER-INSERTED, not "continue is the last row":
-  // `try`'s auto-detect returns the first usable probe slot in array order, so
-  // inserting a row AHEAD of the six that shipped in 1.0.0 would silently
-  // change which client an existing user's `try` picks. Landing a row after
-  // them cannot. This test asserted `at(-1)` while continue happened to be the
-  // newest row; codex-cli landed after it, so the literal-last form was a
-  // statement about merge order rather than about the invariant.
-  it("is APPENDED after the rows that shipped in 1.0.0, so try's auto-detect picks the same client it did before", () => {
-    const ids = INSTALL_TARGETS.map((t) => t.clientId);
-    const shippedIn100 = ["claude-code", "claude-desktop", "cursor", "vscode", "windsurf", "gemini-cli"];
-    expect(ids.slice(0, shippedIn100.length)).toEqual(shippedIn100);
-    expect(ids.indexOf("continue")).toBeGreaterThanOrEqual(shippedIn100.length);
-    expect(ids[0]).toBe("claude-code");
-  });
+  // Where continue sits in INSTALL_TARGETS (appended, never inserted, since
+  // `try`'s auto-detect takes the first usable row in table order) is pinned
+  // once, as the table's ordered prefix, in target-typed.test.ts.
 
   it("declares a DEDICATED jsonc file keyed mcpServers, on every OS, user before project", () => {
     expect(row.config).toEqual({ format: "jsonc", root: "mcpServers", ownership: "dedicated" });
