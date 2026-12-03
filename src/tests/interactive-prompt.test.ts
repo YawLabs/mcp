@@ -10,12 +10,28 @@ import { sourceFiles } from "./source-files.js";
 const tty = (isTTY: boolean): PassThrough => Object.assign(new PassThrough(), { isTTY });
 
 /** One end of a hand-rolled verdict: `process.stdin.isTTY`, optionally inside
- *  `Boolean(...)` and optionally compared `=== true`. */
-const end = (stream: string): string => `(?:Boolean\\()?process\\.${stream}\\.isTTY\\)?(?:\\s*===\\s*true)?`;
+ *  `Boolean(...)`, optionally compared `=== true` or `!== true`. The negated
+ *  form is not hypothetical -- git-source.ts shipped
+ *  `process.stdin.isTTY !== true || process.stderr.isTTY !== true`. */
+const end = (stream: string): string =>
+  `(?:Boolean\\()?process\\.${stream}\\.isTTY\\)?(?:\\s*!==\\s*true|\\s*===\\s*true)?`;
 
-/** Both ends joined by `&&`, in either order -- the shape every private copy had. */
+/** Two ends joined by `&&`, in either order -- the shape every private copy had. */
+const anded = (a: string, b: string): string => `${end(a)}\\s*&&\\s*${end(b)}`;
+
+/** The same two ends spelled the other way: `x !== true || y !== true`, a
+ *  predicate that bails out on the first non-TTY. Matched too, because a rule
+ *  that only knew `&&` would pass a re-introduced copy written this way. */
+const oredNegated = (a: string, b: string): string => `${end(a)}\\s*!==\\s*true\\s*\\|\\|\\s*${end(b)}\\s*!==\\s*true`;
+
 const PRIVATE_VERDICT = new RegExp(
-  `${end("stdin")}\\s*&&\\s*${end("stdout")}|${end("stdout")}\\s*&&\\s*${end("stdin")}`,
+  [
+    anded("stdin", "stdout"),
+    anded("stdout", "stdin"),
+    oredNegated("stdin", "stdout"),
+    oredNegated("stdin", "stderr"),
+    oredNegated("stdout", "stdin"),
+  ].join("|"),
 );
 
 describe("isInteractivePrompt", () => {
@@ -72,6 +88,9 @@ describe("isInteractivePrompt", () => {
       "Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY)",
       "process.stdin.isTTY === true && process.stdout.isTTY === true",
       "process.stdout.isTTY===true&&process.stdin.isTTY",
+      // The form git-source.ts shipped, verbatim.
+      "if (process.stdin.isTTY !== true || process.stderr.isTTY !== true) return null;",
+      "process.stdout.isTTY !== true || process.stdin.isTTY !== true",
     ]) {
       expect(PRIVATE_VERDICT.test(spelling), spelling).toBe(true);
     }

@@ -352,8 +352,12 @@ export async function runFoundryExport(opts: FoundryExportOptions): Promise<{ ex
   // read it as a bad corpus.
   const toolless = servers.filter((s) => s.tools.length === 0).length;
   if (toolless > 0) {
+    // "snapshot servers" is a hardcoded plural, so it needs the direct count to
+    // be two or more: `1 snapshot servers` is the same "1 tools" bug the
+    // count-plurals scan exists for, and `${toolless}/${servers.length} ...`
+    // reads as "0/1 snapshot servers" whenever the corpus holds one server.
     printErr(
-      `yaw-mcp foundry: warning -- ${toolless}/${servers.length} snapshot servers carry no tools (no entry in ~/.yaw-mcp/state.json, or it aged past the tool-cache TTL, and no bundled fallback list for that server). Those rank on namespace, name and description only, which depresses the accuracy printed below; activate them once and re-export.`,
+      `yaw-mcp foundry: warning -- ${toolless}/${servers.length} snapshot ${servers.length === 1 ? "server" : "servers"} ${servers.length === 1 ? "carries" : "carry"} no tools (no entry in ~/.yaw-mcp/state.json, or it aged past the tool-cache TTL, and no bundled fallback list for that server). Those rank on namespace, name and description only, which depresses the accuracy printed below; activate them once and re-export.`,
     );
   }
 

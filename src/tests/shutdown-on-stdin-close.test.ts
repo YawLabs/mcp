@@ -120,26 +120,35 @@ describe("closing stdin shuts the broker down and reaps its upstreams", () => {
     const home = await mkdtemp(join(tmpdir(), "yaw-mcp-shutdown-home-"));
     const pidFile = join(home, "upstream.pid");
     const upstreamPath = join(home, "upstream.mjs");
-    await writeFile(upstreamPath, UPSTREAM_SOURCE(pidFile), "utf8");
-    await mkdir(join(home, ".yaw-mcp"), { recursive: true });
-    await writeFile(
-      join(home, ".yaw-mcp", "bundles.json"),
-      JSON.stringify({
-        servers: [
-          {
-            id: "probe",
-            name: "probe",
-            namespace: "probe",
-            type: "local",
-            command: process.execPath,
-            args: [upstreamPath],
-            isActive: true,
-            description: "probe upstream",
-          },
-        ],
-      }),
-      "utf8",
-    );
+    // These setup writes are the only work outside the main try/finally, whose
+    // cleanup owns `home`. A throw from any of them used to leave the temp dir
+    // behind with nothing to remove it, so they carry that guarantee too.
+    try {
+      await writeFile(upstreamPath, UPSTREAM_SOURCE(pidFile), "utf8");
+      await mkdir(join(home, ".yaw-mcp"), { recursive: true });
+      await writeFile(
+        join(home, ".yaw-mcp", "bundles.json"),
+        JSON.stringify({
+          servers: [
+            {
+              id: "probe",
+              name: "probe",
+              namespace: "probe",
+              type: "local",
+              command: process.execPath,
+              args: [upstreamPath],
+              isActive: true,
+              description: "probe upstream",
+            },
+          ],
+        }),
+        "utf8",
+      );
+    } catch (err) {
+      // Never throw from cleanup, and never let it mask the setup error.
+      await rm(home, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(childEnv)) {

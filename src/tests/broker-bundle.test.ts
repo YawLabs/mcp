@@ -1,23 +1,27 @@
-import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { BROKER_BUNDLE_CONSUMERS, runNeedsBrokerBundle } from "./broker-bundle.js";
+import { sourceFiles } from "./source-files.js";
 
 // The global setup builds the broker bundle only for a run that includes one
 // of BROKER_BUNDLE_CONSUMERS. A consumer the list misses still passes -- its
 // useBrokerBundle falls back to building its own -- so nothing else would
 // notice the build count creeping back up. These pin the list and the match.
 
-const TESTS_DIR = fileURLToPath(new URL(".", import.meta.url));
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
 describe("BROKER_BUNDLE_CONSUMERS", () => {
   it("names exactly the test files that call useBrokerBundle", () => {
-    const callers = readdirSync(TESTS_DIR)
-      .filter((f) => f.endsWith(".test.ts"))
-      .filter((f) => /\buseBrokerBundle\(/.test(readFileSync(join(TESTS_DIR, f), "utf8")))
-      .map((f) => `src/tests/${f}`)
+    // The recursive walker, not a flat readdirSync(TESTS_DIR): the flat form
+    // would silently miss a consumer moved into a src/tests/ subdirectory,
+    // which is the same blind spot the sibling scans were fixed for. A test
+    // fixture that merely QUOTES the call would be a false positive in both
+    // forms, so this keeps the plain substring test.
+    const callers = sourceFiles({ includeTests: true })
+      .filter((f) => f.path.endsWith(".test.ts"))
+      .filter((f) => /\buseBrokerBundle\(/.test(f.text))
+      .map((f) => f.path)
       .sort();
     expect([...BROKER_BUNDLE_CONSUMERS].sort()).toEqual(callers);
   });

@@ -237,10 +237,31 @@ const LOOP_IS_A_WALK = /containerPath|variantPath|claudeCodeContainerPaths/;
  *  has no bracket in front of the word and is not a match. */
 const PROJECTS_READ = /\.projects\b|\[\s*(?:"projects"|'projects'|PROJECTS_KEY)\s*[,\]]/g;
 
+/** The last non-whitespace character of `s`, or "" -- used to decide whether a
+ *  `/` opens a regex literal or is division. Comment blanking leaves spaces, so
+ *  this skips back past a blanked comment to the code that precedes it, which
+ *  is the character that actually governs the `/`. */
+function lastSignificant(s: string): string {
+  for (let i = s.length - 1; i >= 0; i--) {
+    const c = s[i] as string;
+    if (c !== " " && c !== "\t" && c !== "\n" && c !== "\r") return c;
+  }
+  return "";
+}
+
 /** Comments blanked, newlines and offsets preserved, string literals left
  *  alone. Without this the prose in this repo's doc comments -- which
  *  necessarily quotes the very shapes being scanned for -- would register as
- *  code, and the table would fill up with sentences. */
+ *  code, and the table would fill up with sentences.
+ *
+ *  Regex literals are consumed whole, which is load-bearing rather than tidy:
+ *  doctor-cmd.ts:2469 holds `/`[^`]*`\S*|\S+/g`, and treating its backtick as a
+ *  string opener swallowed everything up to the next backtick. From there the
+ *  blanking desynced and ~190 comment lines stopped being blanked -- the exact
+ *  failure this function exists to prevent, in the one direction that makes a
+ *  scan silently WEAK. A `/` opens a regex unless the character before it ends
+ *  a value (an identifier, `)`, or `]`), which is what `text.match(/.../)` and
+ *  `return /.../` need and what leaves `a / b` alone. */
 function stripComments(src: string): string {
   let out = "";
   let i = 0;
@@ -261,6 +282,34 @@ function stripComments(src: string): string {
       if (i < src.length) {
         out += "  ";
         i += 2;
+      }
+      continue;
+    }
+    if (c === "/" && !/[A-Za-z0-9_$)\]"'`]/.test(lastSignificant(out))) {
+      // Regex literal: consume to the unescaped closing `/`, ignoring a `/`
+      // inside a `[...]` character class.
+      out += c;
+      i++;
+      let inClass = false;
+      while (i < src.length) {
+        const r = src[i] as string;
+        if (r === "\\") {
+          out += r + (src[i + 1] ?? "");
+          i += 2;
+          continue;
+        }
+        out += r;
+        if (r === "[") inClass = true;
+        else if (r === "]") inClass = false;
+        else if (r === "/" && !inClass) {
+          i++;
+          break;
+        } else if (r === "\n") {
+          // An unterminated regex (a division misread, say). Every char is
+          // already mirrored into `out`, so just stop rather than run away.
+          break;
+        }
+        i++;
       }
       continue;
     }
@@ -594,5 +643,23 @@ describe("scanSource catches the shapes a new reader actually reaches for", () =
 
   it("ignores a for-loop that has nothing to do with a container path", () => {
     expect(scanSource("for (const line of preview) log(line);\n")).toEqual([]);
+  });
+});
+
+describe("stripComments keeps blanking after a regex literal", () => {
+  it("does not treat a backtick inside a regex literal as a string opener", () => {
+    // Verbatim shape from doctor-cmd.ts:2469. The backtick is regex syntax,
+    // not a string; reading it as one swallowed the following comment.
+    const src =
+      "for (const w of text.match(/`[^`]*`\\S*|\\S+/g) ?? []) {\n  // a reader naming readNested(existing, containerPath) in prose\n}\n";
+    const stripped = stripComments(src);
+    expect(stripped).not.toContain("readNested");
+    // The regex literal itself is left intact -- only comments are blanked.
+    expect(stripComments("const re = /a\\/b/g;\n")).toContain("/a\\/b/g");
+  });
+
+  it("still leaves division alone, and still blanks // and /*", () => {
+    expect(stripComments("const half = total / 2;\n// gone\n")).not.toContain("gone");
+    expect(stripComments("const half = total / 2;\n")).toBe("const half = total / 2;\n");
   });
 });

@@ -357,7 +357,10 @@ describe("runFoundryExport", () => {
       writeErr: (s) => errs.push(s),
     });
     expect(r.exitCode).toBe(0);
-    expect(errs.join("")).toContain("1/1 snapshot servers carry no tools");
+    // Singular: the count here is 1, and "1/1 snapshot servers carry no tools"
+    // was the "1 tools" bug the count-plurals scan exists for. The noun AND the
+    // verb each track the count.
+    expect(errs.join("")).toContain("1/1 snapshot server carries no tools");
     // The same count rides the machine-readable summary so a script can gate.
     expect(JSON.parse(jsonLines.join("")).toollessServers).toBe(1);
   });

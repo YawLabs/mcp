@@ -18,28 +18,66 @@ import { sourceFiles } from "./source-files.js";
 // which is exactly what a scan catches and a pinned assertion does not.
 //
 // The predicate is `${...length}` or `${...size}` -- a count that can be 1 --
-// immediately followed by a bare plural word. A count held in a plain variable
-// (`${n} tools`) is out of its reach: nothing in the name says it is a count.
-// Two kinds of line are skipped, because both demonstrably handle the 1 case
-// on the line itself:
+// followed by a plural noun, adjectives allowed (`${n} servers`, `${n} snapshot
+// servers`). A count held in a plain variable (`${n} tools`) is out of its
+// reach: nothing in the name says it is a count.
 //
-//   - it carries an inline `=== 1 ?` ternary, the house idiom; or
-//   - its ternary selects a hardcoded singular, `? "1 tool" : ...`. That form
-//     earns its place where one boolean drives several swaps at once --
-//     shadowedToolNote computes `one` once and uses it for the subject, for
-//     "That name routes" vs "Those names route", and for "the name" vs "the
-//     names". Rewriting those as four inline comparisons would be worse code,
-//     so the scan accommodates the shape rather than the code contorting to
-//     satisfy the scan.
+// A count+plural SITE is settled when the 1 case is handled AT that site --
+// not when some ternary shares its line. Two settled shapes exist:
+//
+//   - an inline `=== 1 ?` inside the interpolation carrying the count, the
+//     house idiom: `${n === 1 ? "tool" : "tools"}`;
+//   - the plural as the false branch of `one ? "1 tool" : `${n} tools`` -- a
+//     single boolean drives several swaps at once, which shadowedToolNote
+//     does for the subject, for "That name routes" vs "Those names route",
+//     and for "the name" vs "the names". Rewriting those as four inline
+//     comparisons would be worse code, so the scan accommodates the shape.
+//
+// Both are judged at the SITE. That is the correction, and it is not a
+// refinement: a line-scoped test waved through
+// `${n} tools${flag === 1 ? " (one)" : ""}`, which renders "1 tools". The
+// ternary has nothing to do with the count; the two differ only in which
+// interpolation the `=== 1 ?` sits in.
 
-/** A `${...length}` or `${...size}` interpolation followed by a hardcoded
- *  lowercase plural. */
-const COUNT_THEN_PLURAL = /\$\{[^}]*\.(?:length|size)\}[ ]+[a-z]+s\b/;
+/** A `${...length}` or `${...size}` interpolation followed by a plural noun,
+ *  adjectives allowed. STATELESS on purpose -- a `/g` here would make `.test`
+ *  and `.exec` carry `lastIndex` between calls, so a later check would start
+ *  mid-string and silently miss. Group 1 is the interpolation body up to and
+ *  including the count. */
+const COUNT_THEN_PLURAL = /\$\{([^}]*\.(?:length|size))\}[ ]+(?:[a-z]+[ ]+)*[a-z]+s\b/;
+/** The same pattern, global, for iterating every site on a line. Built fresh
+ *  from the source so the two can never drift. */
+const COUNT_THEN_PLURAL_ALL = new RegExp(COUNT_THEN_PLURAL.source, "g");
 
-/** A line that settles the singular case itself: an inline `=== 1 ?`, or a
- *  ternary picking a hardcoded `"1 <noun>"`. Either way the plural on that
- *  line only renders when the count is not 1. */
-const HANDLES_ONE = /=== 1 \?|\?\s*"1 [a-z]/;
+/** A hardcoded singular branch, `? "1 <noun>"`. */
+const SINGULAR_BRANCH = /\?\s*"1 [a-z]/;
+
+/** Whether the count+plural site matched by `m` in `line` settles the 1 case
+ *  at the site -- an inline `=== 1 ?`, or a singular branch governing it from
+ *  the same interpolation (nested-template form) or from just before it
+ *  (the flat form). */
+function siteIsSettled(line: string, m: RegExpMatchArray): boolean {
+  // `[^}]*` up to the count means the body can span a nested `${...}` false
+  // branch, which is exactly how import-cmd.ts and sidecar-refresh.ts spell
+  // `${one ? "1 x" : `${n} xs`}`.
+  const body = m[1] ?? "";
+  if (/=== 1 \?/.test(body)) return true;
+  // Or the plural is the false branch of `one ? "1 tool" : ...`: the singular
+  // branch sits in the body itself, or in the text ending where the count
+  // begins.
+  return SINGULAR_BRANCH.test(body) || SINGULAR_BRANCH.test(line.slice(0, m.index ?? 0));
+}
+
+/** Every count+plural site on `line` the 1 case is not settled for, once
+ *  `removed` has been taken out of it -- every occurrence, because removing
+ *  only the first would leave a second copy of an exempt count as a phantom. */
+function unsettledSites(line: string, removed = ""): RegExpMatchArray[] {
+  const rest = removed === "" ? line : line.split(removed).join("");
+  return [...rest.matchAll(COUNT_THEN_PLURAL_ALL)].filter((m) => !siteIsSettled(rest, m));
+}
+
+/** Whether `line` carries any count+plural site the 1 case is not settled for. */
+const stillUnsettled = (line: string, removed = ""): boolean => unsettledSites(line, removed).length > 0;
 
 /** Sites where the count provably cannot be 1, each named with its reason
  *  rather than listed for convenience. A compile-time constant is the only
@@ -47,9 +85,11 @@ const HANDLES_ONE = /=== 1 \?|\?\s*"1 [a-z]/;
  *  runtime state does not, however unlikely 1 seems.
  *
  *  Keyed on the COUNT, not the file or the line: `contains` is the count the
- *  reason is about, and an exemption waives only that interpolation. A
+ *  reason is about, and the exemption waives only a line whose ONLY unsettled
+ *  count is that one. `contains` must carry the whole flagged site (count AND
+ *  the plural it governs), since that is the text the check strips out. A
  *  file-wide waiver would wave through the next `${x.length} servers` written
- *  anywhere in the same file, and a whole-line one would wave through a second
+ *  anywhere in the same file; a whole-line one would wave through a second
  *  count on the exempt line itself. */
 const EXEMPT: Array<{ file: string; contains: string; reason: string }> = [
   {
@@ -57,27 +97,26 @@ const EXEMPT: Array<{ file: string; contains: string; reason: string }> = [
     contains: "${CURATED_BUNDLES.length} bundles",
     reason: "CURATED_BUNDLES is a literal array in bundles.ts with six entries, fixed at compile time",
   },
+  {
+    file: "src/bundles-cmd.ts",
+    contains: "${CURATED_BUNDLES.length} curated bundles",
+    reason: "same compile-time constant, rendered bare at the head of the list `bundles` prints",
+  },
 ];
 
 /** The exemption covering `line` of `file`, if any: one whose count the line
- *  carries, and which leaves nothing for the predicate to flag once that
- *  count is taken out. */
+ *  carries and which settles every OTHER count on the line. */
 const exemptionFor = (file: string, line: string) =>
-  EXEMPT.find(
-    (e) => e.file === file && line.includes(e.contains) && !COUNT_THEN_PLURAL.test(line.replace(e.contains, "")),
-  );
+  EXEMPT.find((e) => e.file === file && line.includes(e.contains) && !stillUnsettled(line, e.contains));
 
-/** Every line under `src/` (recursively, tests excluded) the predicate flags and HANDLES_ONE does
- *  not settle, with the exemption (if any) that waives it. */
+/** Every line under `src/` (recursively, tests excluded) carrying a count+plural
+ *  the 1 case is not settled for, with the exemption (if any) that waives it. */
 function unsettledCounts(): Array<{ site: string; line: string; exemption: (typeof EXEMPT)[number] | undefined }> {
   const out: Array<{ site: string; line: string; exemption: (typeof EXEMPT)[number] | undefined }> = [];
   for (const { path: file, text } of sourceFiles()) {
     const lines = text.split("\n");
     lines.forEach((line, i) => {
-      if (!COUNT_THEN_PLURAL.test(line)) return;
-      // The line already pluralizes, either way the header describes, so
-      // what matched is the false branch of a correct ternary.
-      if (HANDLES_ONE.test(line)) return;
+      if (!stillUnsettled(line)) return;
       out.push({ site: `${file}:${i + 1}`, line: line.trim(), exemption: exemptionFor(file, line) });
     });
   }
@@ -111,12 +150,40 @@ describe("a count is never printed in front of a hardcoded plural", () => {
   });
 
   it("flags the shapes it claims to, so an empty offender list means something", () => {
-    // The predicates driven directly: a scan whose regex silently stopped
+    // The predicate driven directly: a scan whose regex silently stopped
     // matching would report the same clean tree.
     expect(COUNT_THEN_PLURAL.test("`${tools.length} tools`")).toBe(true);
     expect(COUNT_THEN_PLURAL.test("`${seen.size} servers`")).toBe(true);
+    // Adjectival: the plural does not have to sit flush against the count.
+    expect(COUNT_THEN_PLURAL.test("`${servers.length} snapshot servers carry no tools`")).toBe(true);
     expect(COUNT_THEN_PLURAL.test("`${tools.length} tool`")).toBe(false);
-    expect(HANDLES_ONE.test('`${n.length} ${n.length === 1 ? "tool" : "tools"}`')).toBe(true);
+    // Stateless: `.test` twice in a row, and a fresh match found after the
+    // first -- a `/g` here would carry `lastIndex` and fail the second call.
+    expect(COUNT_THEN_PLURAL.test("`${a.length} tools`")).toBe(true);
+    expect(COUNT_THEN_PLURAL.test("`${a.length} tools`")).toBe(true);
+  });
+
+  it("settles a site on its OWN interpolation, not on the line's ternaries", () => {
+    // The correction this file's own history earned: an unrelated `=== 1 ?`
+    // elsewhere on the line no longer waves the count through.
+    expect(stillUnsettled('const m = `${n.length} tools${flag === 1 ? " (one)" : ""}`;')).toBe(true);
+    // The house idiom, inside the count's own interpolation.
+    expect(stillUnsettled('const m = `${n.length === 1 ? "tool" : "tools"}`;')).toBe(false);
+    // The flat singular-branch form: `one ? "1 tool" : `${n} tools``.
+    expect(stillUnsettled('const subject = one ? "1 tool" : `${n.length} tools`;')).toBe(false);
+    // The nested form, the singular branch inside the same `${...}`.
+    expect(stillUnsettled('const s = `${one ? "1 tool" : `${n.length} tools`}`;')).toBe(false);
+  });
+
+  it("strips every occurrence of an exempt count, so a repeated one is not a phantom", () => {
+    const twice = "`Checked ${CURATED_BUNDLES.length} bundles and ${CURATED_BUNDLES.length} bundles`";
+    expect(
+      exemptionFor("src/bundles-cmd.ts", twice),
+      "the exempt count appearing twice must still be exempt",
+    ).toBeDefined();
+  });
+
+  it("keeps the exemption from covering a second, different count", () => {
     expect(exemptionFor("src/bundles-cmd.ts", "`Checked ${CURATED_BUNDLES.length} bundles`")).toBeDefined();
     // Same file, a different count: not covered by the exemption.
     expect(exemptionFor("src/bundles-cmd.ts", "`${installed.length} servers`")).toBeUndefined();
