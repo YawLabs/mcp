@@ -1,6 +1,4 @@
 import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -29,15 +27,17 @@ vi.mock("../logger.js", () => ({ log: vi.fn() }));
 // cached uv binary that a previous bootstrap left under the OS cache root
 // (e.g. %LOCALAPPDATA%\yaw-mcp\Cache) and RESOLVES -- defeating the spawn
 // mock and making the rejection-path tests below pass in clean CI but fail
-// on any dev box that has run uv. require() inside the factory because
-// vi.mock is hoisted above the top-level imports.
-vi.mock("../paths.js", () => {
+// on any dev box that has run uv. Unique per run (mkdtemp), not a fixed name,
+// so a concurrent run of this file on the machine cannot rm -rf it mid-test.
+// vi.hoisted so the one value reaches both the hoisted mock and the cleanup
+// below; require() because hoisted code runs above the top-level imports.
+const TEMP_CACHE = vi.hoisted(() => {
+  const nodeFs = require("node:fs");
   const nodeOs = require("node:os");
   const nodePath = require("node:path");
-  return {
-    cacheDir: () => nodePath.join(nodeOs.tmpdir(), "yaw-mcp-uvbf-test-cache"),
-  };
+  return nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "yaw-mcp-uvbf-test-cache-")) as string;
 });
+vi.mock("../paths.js", () => ({ cacheDir: () => TEMP_CACHE }));
 
 // Mock undici so resolveUv's download path fails fast rather than hitting
 // the network (which makes the test suite slow and flaky in CI).
@@ -107,7 +107,7 @@ afterEach(async () => {
   __resetUvBootstrap();
   // resolveUv() mkdir's the (mocked) cache dir before the download fails;
   // clean the empty tree so we don't litter the OS temp dir.
-  await fs.rm(path.join(os.tmpdir(), "yaw-mcp-uvbf-test-cache"), { recursive: true, force: true }).catch(() => {});
+  await fs.rm(TEMP_CACHE, { recursive: true, force: true }).catch(() => {});
 });
 
 // ── Fix 1: probePath resolves the binary the way the SDK's spawn does ────

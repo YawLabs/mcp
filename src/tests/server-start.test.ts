@@ -922,6 +922,37 @@ describe("ConnectServer.start() — persisted state hydration", () => {
     expect(spawnedNamespaces()).toEqual(["fresh", "known"]);
   });
 
+  it("keeps saving enabled after an UNREADABLE state.json, and lands the session once it reads again", async () => {
+    // A directory where state.json should be: EISDIR, the same "exists but
+    // could not be read" class as a win32 AV/indexer EBUSY. That used to
+    // disable saving for the whole session, dropping its learning over one
+    // locked read; StateSync's own deferral is what protects the file now.
+    writeBundles(synthHome, [serverEntry("gh")]);
+    const statePath = join(synthHome, CONFIG_DIRNAME, STATE_FILENAME);
+    mkdirSync(statePath, { recursive: true });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+    expect(priv.persistenceReady).toBe(true);
+
+    // The handle clears; this session's learning reaches disk on the next save.
+    rmSync(statePath, { recursive: true });
+    priv.learning.recordOutcome("gh", 1);
+    await priv.flushStateSave();
+    const saved = JSON.parse(readFileSync(statePath, "utf8")) as { learning: Record<string, { dispatched: number }> };
+    expect(saved.learning.gh?.dispatched).toBe(1);
+  });
+
+  it("keeps saving disabled for the session after a state.json written by a NEWER yaw-mcp", async () => {
+    writeBundles(synthHome, [serverEntry("gh")]);
+    writeState({ version: 999, savedAt: Date.now(), learning: {}, packHistory: [] });
+
+    const { priv, prewarmed } = await startServer();
+    await prewarmed;
+
+    expect(priv.persistenceReady).toBe(false);
+  });
+
   /** Spawn "known" with the tool its learned list promised, answering calls. */
   function knownAnswers(text: string): void {
     vi.mocked(connectToUpstream).mockImplementation((async (config: UpstreamServerConfig) => {
@@ -1297,6 +1328,28 @@ describe("ConnectServer.start() — opt-in auto-load of the recurring pack", () 
     const skipped = logs.find((l) => typeof l.msg === "string" && l.msg.includes("skipping auto-load"));
     expect(skipped).toBeDefined();
     expect(String(skipped?.reason)).toContain("YAW_MCP_DISABLE_PERSISTENCE");
+    expect(result.priv.sessionActivated.size).toBe(0);
+  });
+
+  it("names the NEWER-SCHEMA cause, not the env knob, when that is why history is unavailable", async () => {
+    // persistenceReady is false for two reasons and the log has to name the
+    // one that applies. The disable-persistence case above covers the env
+    // branch; this covers the other, which is the one this branch's state
+    // change created -- an unreadable file no longer lands here at all.
+    writeBundles(synthHome, [serverEntry("gh")]);
+    writeState({ version: 999, savedAt: Date.now(), learning: {}, packHistory: [] });
+    process.env.YAW_MCP_AUTO_LOAD = "1";
+
+    const { result, logs } = await captureLogs(() => startServer());
+    await result.prewarmed;
+
+    const skipped = logs.find((l) => typeof l.msg === "string" && l.msg.includes("skipping auto-load"));
+    expect(skipped).toBeDefined();
+    expect(String(skipped?.reason)).toBe("state.json was written by a newer yaw-mcp");
+    // Not the env explanation, which would send the user to unset a variable
+    // that is not set.
+    expect(String(skipped?.reason)).not.toContain("YAW_MCP_DISABLE_PERSISTENCE");
+    expect(result.priv.persistenceReady).toBe(false);
     expect(result.priv.sessionActivated.size).toBe(0);
   });
 

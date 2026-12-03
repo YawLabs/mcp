@@ -16,6 +16,16 @@ When one of doctor's own checks on a client config throws, the CLIENTS line no l
 
 `status` and `doctor` now share one check for which `bundles.json` is the user-global one, so they cannot disagree about it.
 
+**Fixed -- dismissing a secret prompt no longer locks the vault for the session**
+
+Closing the vault-passphrase or missing-credential prompt without answering (Esc, or the dialog's own close control) used to count as a decline: one reflexive dismissal of the startup prompt left every vault-backed server failing with "vault locked" until the client restarted. A dismissal now uses up only that one attempt, so a later activate asks again while the attempt budget lasts. Declining is still a decision and still ends the asking.
+
+A prompt the startup pre-warm raised, for a server you have not called yet, is treated differently in both cases: declining or dismissing it stops only pre-warm from asking again, and activating a server yourself still prompts. And a vault passphrase that could not be checked -- the vault changed while the prompt was open -- no longer uses up your last attempt, so the "activate again" the reply promises is honoured even at the budget.
+
+**Fixed -- a locked vault that will not be asked about again says so**
+
+When the vault passphrase attempt budget ran out -- every prompt dismissed or its page expired, so nobody ever typed anything -- an activation of a vault-backed server fell through to the generic failure path: it reported "spawn failed" against a server that never ran, and booked an activation failure that down-ranked the server in `mcp_connect_dispatch` for the life of the entry. It now says the vault is still locked and that yaw-mcp will not ask again this session, and points at `YAW_MCP_VAULT_PASSPHRASE` or `yaw-mcp secrets unlock`, with no failure booked. Declining a prompt is still the user's own answer and still reports the original failure.
+
 **Changed -- the oam floor moves to 0.23.0**
 
 `npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.23.0 through `oam run` on 2026-12-02 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.22.0. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.

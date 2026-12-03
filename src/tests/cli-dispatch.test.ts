@@ -19,6 +19,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { clientChoices } from "../client-aliases.js";
+import { WARM_UP_GUARD_MS } from "./broker-bundle.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const cli = join(repoRoot, "dist", "index.js");
@@ -42,6 +43,11 @@ function newestSourceMtime(): number {
 /** Throwaway HOME for every child spawned by runCli. See the beforeAll. */
 let workDir: string;
 
+/** Per-spawn ceiling, kept BELOW vitest's 30s testTimeout (vitest.config.ts):
+ *  at an equal value the two raced, and a hung CLI could surface as vitest's
+ *  bare "Test timed out" instead of runCli's named "did not exit normally". */
+const CLI_TIMEOUT_MS = 25_000;
+
 beforeAll(() => {
   // The child must not read the developer's own MCP stack. HOME, USERPROFILE
   // and CLAUDE_CONFIG_DIR all point here, and it is also the child's cwd, so
@@ -51,7 +57,11 @@ beforeAll(() => {
   // bundles.json, PRE-WARMED the servers in it, and blew the timeout about
   // one run in four for a reason nothing in that file mentioned.
   workDir = mkdtempSync(join(tmpdir(), "yaw-mcp-cli-"));
-  if (existsSync(cli) && statSync(cli).mtimeMs >= newestSourceMtime()) return;
+  if (!existsSync(cli) || statSync(cli).mtimeMs < newestSourceMtime()) buildCli();
+  warmUpCli();
+}, 180_000 + WARM_UP_GUARD_MS);
+
+function buildCli(): void {
   // npm on Windows is a .cmd shim, and Node refuses to exec one without a
   // shell since the CVE-2024-27980 fix -- same concession sidecars-cmd makes
   // for the same reason. Every argument here is a fixed literal.
@@ -72,7 +82,28 @@ beforeAll(() => {
       `npm run build failed -- the CLI under test was not rebuilt (${e.message ?? "no message"}).\n--- build stdout ---\n${e.stdout ?? "(empty)"}\n--- build stderr ---\n${e.stderr ?? "(empty)"}`,
     );
   }
-}, 180_000);
+}
+
+/** Run `--version` once, under a generous guard, before any test does. The
+ *  first execution of a freshly esbuild-written bundle -- which is what
+ *  tsup leaves in dist/ -- has been timed at 21.6-43.9s on the Windows ARM64
+ *  box (broker-bundle.ts's header; its warmUp exists for the same reason).
+ *  Paid by the first test, that cost lands inside its CLI_TIMEOUT_MS and
+ *  fails it as a hang it is not. `--version` prints and exits in the
+ *  dispatcher before any config is read. Run on every beforeAll, not only
+ *  after a rebuild here: dist/ may have been rebuilt by anything since. */
+function warmUpCli(): void {
+  const res = spawnSync(process.execPath, [cli, "--version"], {
+    encoding: "utf8",
+    timeout: WARM_UP_GUARD_MS,
+    cwd: workDir,
+    env: childEnv(),
+  });
+  if (res.error || res.status !== 0) {
+    const why = res.error ? res.error.message : `exit ${res.status ?? `signal ${res.signal}`}`;
+    throw new Error(`yaw-mcp --version warm-up failed (${why}).\n--- stderr ---\n${res.stderr ?? "(empty)"}`);
+  }
+}
 
 afterAll(() => {
   if (workDir) rmSync(workDir, { recursive: true, force: true });
@@ -84,29 +115,28 @@ interface CliRun {
   stderr: string;
 }
 
+/** The env every child runs under. Scrub inherited YAW_MCP_* so a
+ *  developer's own knobs cannot change which branch the child takes, then
+ *  point every home-shaped lookup at workDir. YAW_MCP_AUTO_UPGRADE=0 is
+ *  applied AFTER the scrub (which would delete it) to drop the startup
+ *  registry check. */
+function childEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (k.startsWith("YAW_MCP_")) delete env[k];
+  }
+  return { ...env, HOME: workDir, USERPROFILE: workDir, CLAUDE_CONFIG_DIR: workDir, YAW_MCP_AUTO_UPGRADE: "0" };
+}
+
 /** Run the built CLI. spawnSync gives the child PIPES rather than a tty,
  *  which is the condition the exitCode-instead-of-exit change exists for.
  *  The child is hermetic -- see the beforeAll note on workDir. */
 function runCli(args: string[]): CliRun {
-  // Scrub inherited YAW_MCP_* so a developer's own knobs cannot change which
-  // branch the child takes, then point every home-shaped lookup at workDir.
-  // YAW_MCP_AUTO_UPGRADE=0 is applied AFTER the scrub (which would delete it)
-  // to drop the startup registry check.
-  const childEnv: NodeJS.ProcessEnv = { ...process.env };
-  for (const k of Object.keys(childEnv)) {
-    if (k.startsWith("YAW_MCP_")) delete childEnv[k];
-  }
   const res = spawnSync(process.execPath, [cli, ...args], {
     encoding: "utf8",
-    timeout: 30_000,
+    timeout: CLI_TIMEOUT_MS,
     cwd: workDir,
-    env: {
-      ...childEnv,
-      HOME: workDir,
-      USERPROFILE: workDir,
-      CLAUDE_CONFIG_DIR: workDir,
-      YAW_MCP_AUTO_UPGRADE: "0",
-    },
+    env: childEnv(),
   });
   // Never collapse a spawn failure or a kill into a status number. The two
   // failure modes this file exists to catch -- a CLI that hangs now that
@@ -117,7 +147,7 @@ function runCli(args: string[]): CliRun {
   if (res.error || status === null) {
     const why = res.error ? res.error.message : `killed by ${res.signal ?? "an unknown signal"}`;
     throw new Error(
-      `yaw-mcp ${args.join(" ")}: did not exit normally -- ${why}. A 30s timeout here means the CLI hung instead of exiting.\n--- stdout ---\n${res.stdout ?? "(empty)"}\n--- stderr ---\n${res.stderr ?? "(empty)"}`,
+      `yaw-mcp ${args.join(" ")}: did not exit normally -- ${why}. A ${CLI_TIMEOUT_MS / 1000}s timeout here means the CLI hung instead of exiting.\n--- stdout ---\n${res.stdout ?? "(empty)"}\n--- stderr ---\n${res.stderr ?? "(empty)"}`,
     );
   }
   return { code: status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
