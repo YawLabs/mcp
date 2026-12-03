@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -7,11 +10,14 @@ import {
   parseClientIds,
   parseConfig,
   parseWrotePaths,
+  readInstalledEntries,
   SHARED_FILE_LANE,
   sandboxEnv,
+  startRegistry,
 } from "../../scripts/verify-clients.mjs";
 import { CLIENT_ALIASES, clientChoices } from "../client-aliases.js";
 import { CLIENT_ENV_VARS } from "../client-config.js";
+import { parseInstallArgs } from "../install-cmd.js";
 import { INSTALL_TARGETS } from "../install-targets.js";
 
 // The pure half of scripts/verify-clients.mjs, the release gate that installs
@@ -22,10 +28,12 @@ import { INSTALL_TARGETS } from "../install-targets.js";
 
 describe("verify-clients: what it reads off the CLI", () => {
   it("parses every id `install --help` names, aliases included", () => {
-    // The usage line is built from clientChoices(); the script's regex has to
-    // accept every character an id can hold.
-    const usage = `Usage: yaw-mcp install <${clientChoices("install").join("|")}> [--scope user|project|local]`;
-    expect(parseClientIds(usage)).toEqual(clientChoices("install"));
+    // The text index.ts prints for `install --help`, not a copy of its usage
+    // line: the script's regex has to fit what the CLI really says, and accept
+    // every character an id can hold.
+    const help = parseInstallArgs(["--help"]);
+    if (help.ok || !help.help) throw new Error("install --help did not parse as a help request");
+    expect(parseClientIds(help.error)).toEqual(clientChoices("install"));
   });
 
   it("returns no ids for text with no usage line, so the gate fails instead of passing over nothing", () => {
@@ -86,6 +94,65 @@ describe("verify-clients: finding the entry", () => {
     });
     expect(parseConfig("s.json", '{ // c\n "servers": { "mcp": {} }, }')).toEqual({ servers: { mcp: {} } });
     expect(() => parseConfig("s.json", '{ "servers": ')).toThrow(/parse error/);
+  });
+
+  it("reads every written file's npx entry, and hands back no entries at all when one file fails", () => {
+    // A partial list used to be queued, and the gemini CLI check's
+    // entries[0].command then threw a TypeError that ended the whole run
+    // before the uninstall step and the summary.
+    const good = JSON.stringify({ mcpServers: { mcp: { command: "npx", args: ["-y", "@yawlabs/mcp@latest"] } } });
+    const files: Record<string, string> = {
+      "a.json": good,
+      "b.json": '{ "mcpServers": ',
+      "c.json": JSON.stringify({ mcpServers: { other: {} } }),
+      "d.json": JSON.stringify({ mcpServers: { mcp: { command: "node", args: ["x.js"] } } }),
+    };
+    const read = (f: string) => files[f];
+    const all = readInstalledEntries(["a.json"], "user", "/p", read);
+    expect(all.failures).toEqual([]);
+    expect(all.entries).toEqual([{ command: "npx", args: ["-y", "@yawlabs/mcp@latest"] }]);
+    for (const broken of ["b.json", "c.json", "d.json"]) {
+      const r = readInstalledEntries(["a.json", broken], "user", "/p", read);
+      expect(r.entries, broken).toBeNull();
+      expect(r.failures, broken).toHaveLength(1);
+      expect(r.failures[0], broken).toMatch(new RegExp(`^${broken.replace(".", "\\.")}: `));
+    }
+    expect(readInstalledEntries(["c.json"], "user", "/p", read).failures[0]).toContain("no `mcp` entry");
+    expect(readInstalledEntries(["d.json"], "user", "/p", read).failures[0]).toContain("not the npx shape: node x.js");
+  });
+});
+
+describe("verify-clients: the local registry", () => {
+  it("serves the build as the only version of @yawlabs/mcp, and counts what it served", async () => {
+    // Every launch resolves @yawlabs/mcp@latest through this server, and the
+    // gate's "the entries ran this build" check is its tarball hit count.
+    const dir = mkdtempSync(join(tmpdir(), "verify-clients-registry-"));
+    const tarball = join(dir, "local.tgz");
+    const bytes = Buffer.from("not really a tarball, but bytes all the same");
+    writeFileSync(tarball, bytes);
+    const registry = await startRegistry(tarball, { name: "@yawlabs/mcp", description: "d" }, "9.9.9-clientmatrix.1");
+    try {
+      expect(registry.base).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      // npm asks for the scoped name with its slash escaped, and a query string.
+      const doc = (await (await fetch(`${registry.base}/@yawlabs%2fmcp?write=true`)).json()) as {
+        "dist-tags": Record<string, string>;
+        versions: Record<string, { name: string; version: string; dist: Record<string, string> }>;
+      };
+      expect(doc["dist-tags"]).toEqual({ latest: "9.9.9-clientmatrix.1" });
+      expect(Object.keys(doc.versions)).toEqual(["9.9.9-clientmatrix.1"]);
+      const v = doc.versions["9.9.9-clientmatrix.1"];
+      expect(v.name).toBe("@yawlabs/mcp");
+      expect(v.version).toBe("9.9.9-clientmatrix.1");
+      expect(v.dist.integrity).toBe(`sha512-${createHash("sha512").update(bytes).digest("base64")}`);
+      expect(v.dist.shasum).toBe(createHash("sha1").update(bytes).digest("hex"));
+      expect(v.dist.tarball).toBe(`${registry.base}/-/local.tgz`);
+      const served = Buffer.from(await (await fetch(v.dist.tarball)).arrayBuffer());
+      expect(served.equals(bytes)).toBe(true);
+      expect(registry.hits).toEqual({ packument: 1, tarball: 1 });
+    } finally {
+      registry.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
