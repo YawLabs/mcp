@@ -72,12 +72,14 @@ import {
 // "could not be read" line, and the approved-but-unreadable "loads NO
 // servers" line), and the only way to reach it is for the loader's single
 // read of that file -- readFile in local-bundles.readBundlesRawAt -- to fail
-// with something other than ENOENT/EISDIR. Staging that on disk needs POSIX:
-// chmod 000 is a no-op on Windows, the `.yaw-mcp`-is-a-file shape reports
-// ENOENT there rather than ENOTDIR, and symlink loops need a privileged
-// account -- which is why these two cases used to be skipped on win32 and so
-// never ran on this machine at all. The errno is therefore injected at the
-// readFile boundary instead, exactly as src/tests/local-bundles.test.ts does
+// with something other than ENOENT. Short of EISDIR (a directory at the
+// bundles.json path, which stages anywhere), staging that on disk needs POSIX:
+// chmod 000 is a no-op on Windows, and a symlink at bundles.json -- whether a
+// loop, or a link that walks through a regular file (ENOTDIR) -- needs either
+// a privileged account or Developer Mode -- which is why these two cases used
+// to be skipped on win32 and so never ran on this machine at all. The errno is
+// therefore injected at the readFile boundary instead, exactly as
+// src/tests/local-bundles.test.ts does
 // for the same module. Nothing else changes: the SUT still walks to the real
 // project file, still consults the real trust store, and still renders the
 // warning from the errno it saw, so the assertions below are the same ones
@@ -3607,7 +3609,7 @@ describe("runDoctor — project-trust gate", () => {
   // the trust probe locates, and whose bytes will not come back.
   //
   // Two errnos because the branch keys on "the read failed with something
-  // that is not ENOENT/EISDIR", not on EACCES in particular: EACCES is the
+  // that is not ENOENT", not on EACCES in particular: EACCES is the
   // chmod-000 shape, and ELOOP is the attacker-controlled one that survives
   // a git clone -- a real `.yaw-mcp/` DIRECTORY (so it passes the isDirectory
   // gate in findProjectConfigDir) holding a bundles.json committed as a
@@ -3615,13 +3617,13 @@ describe("runDoctor — project-trust gate", () => {
   // it fails. src/tests/local-bundles.test.ts injects ELOOP for that same
   // shape. Both must produce this same warning.
   //
-  // NOT ENOTDIR, which local-bundles.ts documents for the sibling shape (a
-  // repo committing `.yaw-mcp` itself as a regular file): that one is honest
-  // there because those tests synthesize the probe path directly and bypass
-  // the walk, but it is unreachable end-to-end from here. findProjectConfigDir
-  // stats each candidate and SKIPS a non-directory rather than returning it
-  // (src/paths.ts:223-225), then keeps walking up, so no path ever reaches
-  // readBundlesRawAt for doctor's read to fail with ENOTDIR on.
+  // Only two errnos are injected here because the SHAPES the branch keys on
+  // are already covered there: EISDIR (a directory at bundles.json) and
+  // ENOTDIR (a symlink walking through a regular file) both have on-disk
+  // forms, and the .yaw-mcp-is-a-file shape that would have been ENOTDIR never
+  // reaches the read at all -- findProjectConfigDir stats each candidate and
+  // SKIPS a non-directory rather than returning it (src/paths.ts:335-337),
+  // then keeps walking up.
   it.each(["EACCES", "ELOOP"])("reports an unreadable, never-approved project file (%s)", async (code) => {
     const path = writeProjectBundles(synthCwd, HOSTILE);
     failReadsOf(path, code);
