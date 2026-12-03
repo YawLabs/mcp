@@ -40,8 +40,11 @@
  *      SKIP line, not a failure. GUI clients (Claude Desktop, Cursor, VS Code,
  *      Windsurf, Zed, Cline, Continue) have no headless mode, so step 5 is
  *      their launch check.
- *   7. Uninstall. Every (client, scope) is uninstalled and every file
- *      re-parsed: the entry is gone and the file still parses.
+ *   7. Uninstall. Every (client, scope) whose entry parsed is uninstalled and
+ *      every file re-parsed: the entry is gone and the file still parses. A row
+ *      whose file did not parse is not queued, so it is not uninstalled either:
+ *      it already printed its own FAIL line, and uninstalling needs the entry's
+ *      scope and project dir anyway.
  *
  * Output: one line per check, then exactly one `[verify:clients] OK -- ...` or
  * `[verify:clients] FAIL -- ...` line on stdout, so release.sh can match it the
@@ -65,7 +68,11 @@ import { parse as parseJsonc } from "jsonc-parser";
 import { parse as parseToml } from "smol-toml";
 import { isMainModule } from "./is-main-module.mjs";
 
-export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+// Exported for the source-text contract release-sh.test.ts pins: it reads this
+// line and the two `${TAG} OK/FAIL -- ` templates below, because run_npm_check
+// matches the gate's output against them. A reworded TAG on either side leaves
+// the gate matching nothing, which reads as a pass.
 export const TAG = "[verify:clients]";
 
 const DIST = join(REPO_ROOT, "dist", "index.js");
@@ -121,6 +128,29 @@ export function findEntry(root, scope, projectDir) {
     if (entry && typeof entry === "object") return entry;
   }
   return null;
+}
+
+/** The npx-shaped `mcp` entry in each file install reported writing, or
+ *  `entries: null` with one failure per file that does not parse or does not
+ *  hold one. Null, never a partial list: the install is then not queued, since
+ *  the client-CLI checks read a queued install's files[0] and entries[0]
+ *  outside any try, and a gemini entries[0] of undefined threw a TypeError
+ *  that ended the run before the uninstall step and the summary. */
+export function readInstalledEntries(files, scope, projectDir, read = (f) => readFileSync(f, "utf8")) {
+  const entries = [];
+  const failures = [];
+  for (const f of files) {
+    try {
+      const entry = findEntry(parseConfig(f, read(f)), scope, projectDir);
+      if (!entry) throw new Error("no `mcp` entry under a known container key");
+      const line = [entry.command, ...(entry.args ?? [])].join(" ");
+      if (!line.includes("@yawlabs/mcp@latest")) throw new Error(`entry is not the npx shape: ${line}`);
+      entries.push(entry);
+    } catch (e) {
+      failures.push(`${f}: ${e.message}`);
+    }
+  }
+  return { entries: failures.length === 0 ? entries : null, failures };
 }
 
 function norm(p) {
@@ -553,20 +583,10 @@ async function main() {
           results.push(bad(`${id} ${scope}: install exited 0 but reported no "Wrote" file`));
           continue;
         }
-        const entries = [];
-        for (const f of files) {
-          try {
-            const entry = findEntry(parseConfig(f, readFileSync(f, "utf8")), scope, projectDir);
-            if (!entry) throw new Error("no `mcp` entry under a known container key");
-            const line = [entry.command, ...(entry.args ?? [])].join(" ");
-            if (!line.includes("@yawlabs/mcp@latest")) throw new Error(`entry is not the npx shape: ${line}`);
-            entries.push(entry);
-          } catch (e) {
-            results.push(bad(`${id} ${scope}: ${f}: ${e.message}`));
-          }
-        }
-        if (entries.length === files.length)
-          results.push(ok(`${id} ${scope}: install wrote ${files.length} file(s), entry parses${secs(t0)}`));
+        const { entries, failures } = readInstalledEntries(files, scope, projectDir);
+        for (const why of failures) results.push(bad(`${id} ${scope}: ${why}`));
+        if (!entries) continue;
+        results.push(ok(`${id} ${scope}: install wrote ${files.length} file(s), entry parses${secs(t0)}`));
         installs.push({ id, scope, projectDir, files, entries });
       }
       if (refused === scopes.length) results.push(skip(`${id}: install supports no scope on ${process.platform}`));

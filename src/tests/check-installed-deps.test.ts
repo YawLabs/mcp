@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { findDrift, formatDrift, readInstalledVersion } from "../../scripts/check-installed-deps.mjs";
+import { findDrift, formatDrift, MAX_LISTED, readInstalledVersion } from "../../scripts/check-installed-deps.mjs";
 
 const installed =
   (versions: Record<string, string>) =>
@@ -72,6 +72,19 @@ describe("formatDrift", () => {
     expect(formatDrift(drift, 2)).toBe(
       "node_modules/p0: locked 1.0.0, installed nothing\nnode_modules/p1: locked 1.0.0, installed nothing\n... and 2 more",
     );
+  });
+
+  it("caps at MAX_LISTED when the caller names no cap, as the script's own report does", () => {
+    const drift = Array.from({ length: MAX_LISTED + 3 }, (_, i) => ({
+      name: `node_modules/p${i}`,
+      locked: "1.0.0",
+      installed: "0.9.0",
+    }));
+    const lines = formatDrift(drift).split("\n");
+    expect(lines).toHaveLength(MAX_LISTED + 1);
+    expect(lines[MAX_LISTED - 1]).toBe(`node_modules/p${MAX_LISTED - 1}: locked 1.0.0, installed 0.9.0`);
+    expect(lines[MAX_LISTED]).toBe("... and 3 more");
+    expect(formatDrift(drift.slice(0, MAX_LISTED)).split("\n")).toHaveLength(MAX_LISTED);
   });
 });
 

@@ -1,9 +1,10 @@
 // The "was this file run as a script, or imported?" test that the scripts in
 // this directory which tests also import (check-installed-deps, verify-clients,
-// verify-oam-floor) guard their run block with. Its own module, importing node builtins
-// only, because check-installed-deps.mjs runs in release.sh's pre-flight
-// against a node_modules that may be stale or half-installed: it must not pull
-// in a script that imports a dependency to get this.
+// verify-oam-floor, verify-vault-v3-compat) guard their run block with. Its
+// own module, importing node builtins only, because check-installed-deps.mjs
+// runs in release.sh's pre-flight against a node_modules that may be stale or
+// half-installed: it must not pull in a script that imports a dependency to
+// get this.
 
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";

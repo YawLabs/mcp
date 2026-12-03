@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * `node scripts/verify-vault-v3-compat.mjs` -- what do SHIPPED builds of
+ * `npm run verify:vault-v3-compat` (or `node scripts/verify-vault-v3-compat.mjs`;
+ * script, file and output tag share the one name) -- what do SHIPPED builds of
  * @yawlabs/mcp say when they meet a schema-v3 vault?
  *
  * A user who upgrades, runs `secrets rotate` (which writes v3), and then runs
@@ -47,11 +48,11 @@
  * line per check, exit 0 only when every check passed. --keep leaves the temp
  * directory in place and prints its path.
  *
- * The run block is guarded by isMainModule so src/tests/verify-vault-compat.test.ts
+ * The run block is guarded by isMainModule so src/tests/verify-vault-v3-compat.test.ts
  * can import the half that needs no network: TARGETS and its expected messages,
- * plus evaluateV3Run, the pure verdict over {run, before/after sha256} that
- * decides OK vs FAIL. Running `node scripts/verify-vault-v3-compat.mjs` is
- * unchanged by that.
+ * prepareV3, which puts the fixture in place, and evaluateV3Run, the pure
+ * verdict over {run, before/after sha256} that decides OK vs FAIL. Running
+ * `node scripts/verify-vault-v3-compat.mjs` is unchanged by that.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -123,15 +124,35 @@ function installVersion(root, version) {
   return join(installDir, "node_modules", "@yawlabs", "mcp", "dist", "index.js");
 }
 
-/** A fresh sandbox home under `root`, with `fixture` (when given) copied in as
- *  its vault. */
-function sandbox(root, label, fixture) {
+/** A fresh sandbox home under `root`, with `fixture` (when given) copied in
+ *  from `fixtures` as its vault. */
+function sandbox(root, label, fixture, fixtures = FIXTURES) {
   const home = join(root, `home-${label}`);
   const vaultDir = join(home, ".yaw-mcp");
   mkdirSync(vaultDir, { recursive: true });
   const vault = join(vaultDir, "secrets.json");
-  if (fixture) copyFileSync(join(FIXTURES, fixture), vault);
+  if (fixture) copyFileSync(join(fixtures, fixture), vault);
   return { home, vault };
+}
+
+/**
+ * The v3 run's sandbox, holding the fixture as its vault, and that vault's
+ * sha256 before the run: `{ ok: true, home, vault, before }`. When the fixture
+ * cannot be put in place (missing or renamed under `fixtures`) it is
+ * `{ ok: false, message }`, the body main's `fail` prefixes, rather than a
+ * throw: one would leave main() through its finally, skipping the remaining
+ * TARGETS and printing no FAIL line at all.
+ */
+export function prepareV3(root, version, fixtures = FIXTURES) {
+  try {
+    const { home, vault } = sandbox(root, `${version}-v3`, V3.fixture, fixtures);
+    return { ok: true, home, vault, before: sha256Hex(readFileSync(vault)) };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `${version} on v3: could not put the fixture ${V3.fixture} in place (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
 }
 
 /** Run the CLI at `cli` with HOME (and every app-data root) inside `home`, the
@@ -170,7 +191,7 @@ const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
 
 /**
  * The verdict for ONE probed build's v3 run -- pure, no IO of its own and no
- * printing, so src/tests/verify-vault-compat.test.ts can drive every branch.
+ * printing, so src/tests/verify-vault-v3-compat.test.ts can drive every branch.
  *
  * `before` is the vault's sha256 taken before the run; `read` re-reads the
  * vault file AFTER it and may throw (a probed build may delete or rename it) --
@@ -238,8 +259,11 @@ function main() {
         continue; // the v3 verdict means nothing if the harness cannot open a readable vault
       }
 
-      const v3 = sandbox(root, `${t.version}-v3`, V3.fixture);
-      const hashBefore = sha256Hex(readFileSync(v3.vault));
+      const v3 = prepareV3(root, t.version);
+      if (!v3.ok) {
+        fail(v3.message);
+        continue;
+      }
       const r = runCli(cli, v3.home, V3.passphrase, ["secrets", "get", "github"]);
       // The whole verdict lives in evaluateV3Run (above): same conditions,
       // same lines, just not welded to main's `fail`/`console.log`.
@@ -248,7 +272,7 @@ function main() {
         expected: t.expected,
         vault: v3.vault,
         run: r,
-        before: hashBefore,
+        before: v3.before,
         read: () => readFileSync(v3.vault),
       });
       if (verdict.ok) console.log(verdict.message);
@@ -262,9 +286,9 @@ function main() {
   process.exitCode = failures === 0 ? 0 : 1;
 }
 
-// Run only when invoked as a script, so the tests can import TARGETS and
-// evaluateV3Run without the network probe starting (or an exit code landing on
-// vitest's process).
+// Run only when invoked as a script, so the tests can import TARGETS,
+// prepareV3 and evaluateV3Run without the network probe starting (or an exit
+// code landing on vitest's process).
 // isMainModule realpaths both sides: through a junctioned or symlinked
 // checkout a raw compare skipped this block and the script printed nothing and
 // exited 0 -- a silence that reads as a pass.

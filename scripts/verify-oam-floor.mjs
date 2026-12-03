@@ -288,6 +288,15 @@ export async function probeHosting(opts) {
     // Bounded: a chatty server must not grow the tail without limit.
     stderr = (stderr + d).slice(-2000);
   });
+  // The version initialize settled on. The SDK hands it to a transport that
+  // has this hook (the HTTP ones need it for their header) and stdio has none,
+  // so this one records it. Without the check, "2025-11-25" in the OK line
+  // meant only whatever LATEST_PROTOCOL_VERSION the installed SDK sends, and
+  // a server answering an older version passed as well.
+  let negotiated;
+  transport.setProtocolVersion = (v) => {
+    negotiated = v;
+  };
   const client = new Client({ name: "verify-oam-floor", version: "0" });
   const nonce = `${process.pid}-${started}`;
   let timer;
@@ -297,6 +306,9 @@ export async function probeHosting(opts) {
   try {
     const run = (async () => {
       await client.connect(transport);
+      if (negotiated !== ERAS[0]) {
+        throw new Error(`initialize negotiated protocol version ${JSON.stringify(negotiated)}, not "${ERAS[0]}"`);
+      }
       const tools = checkListed(await client.listTools());
       const text = checkCalled(await client.callTool({ name: "ping", arguments: { nonce } }), nonce);
       return { tools, reply: text, ms: Date.now() - started };
@@ -458,10 +470,13 @@ function moveOne(name, text, re, what, next) {
  * The block goes at the END of the first ## section, which must be headed
  * ## Unreleased: any other first section is a changelog whose next release
  * has already been named, and a raise filed under a shipped release would
- * document it in the wrong place. A ## line inside a ``` or ~~~ fence is not a
- * heading, so fenced lines are skipped; a fence that never closes stops the
- * run, since every heading after it would read as fenced. A block already in
- * the section that names the same target is refused rather than doubled.
+ * document it in the wrong place. The heading is `## Unreleased` alone or
+ * with a ` -- <summary>` suffix, the two spellings release.sh's retitle
+ * accepts, so the two never disagree on which section is next. A ## line inside
+ * a ``` or ~~~ fence is not a heading, so fenced lines are skipped; a fence
+ * that never closes stops the run, since every heading after it would read as
+ * fenced. A block already in the section that names the same target is refused
+ * rather than doubled.
  */
 function addFloorBlock(name, text, block, next) {
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
@@ -487,7 +502,7 @@ function addFloorBlock(name, text, block, next) {
   }
   const first = heads.length > 0 ? heads[0] : -1;
   const heading = first === -1 ? "" : lines[first];
-  if (!/^## [Uu]nreleased\b/.test(heading)) {
+  if (!/^## [Uu]nreleased(?: -- .*)?$/.test(heading)) {
     throw new Error(
       `${name}: its first ## section is ${JSON.stringify(heading || "(none)")}, not ## Unreleased, so there is no section to record the floor move in`,
     );
