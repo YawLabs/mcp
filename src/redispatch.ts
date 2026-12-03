@@ -25,8 +25,11 @@ interface DispatchRecord {
   // words (see contentTokens) -- stored as a Set so similarity is a straight
   // set operation with no re-tokenizing.
   tokens: Set<string>;
-  // The intent named this record's own server (see namesOwnServer).
-  namedOwnServer: boolean;
+  // The tokens that can NAME this record's namespace (see namingTokens).
+  // Whether the record's intent actually named it is decided in detectMiss,
+  // the only place holding the NEW intent to compare against: a boolean
+  // computed at push() time cannot tell "github" from "memory".
+  ownNaming: Set<string>;
   time: number;
   // True once ANY reply (clean or not) has been observed for this record.
   // The SECOND observed reply flips furtherUse, so an error-then-success
@@ -75,28 +78,40 @@ function contentTokens(intentTokens: readonly string[]): Set<string> {
   return out;
 }
 
-// Whether an intent's content tokens name the server it was routed to. A
-// route the intent asked for by name is the right route even when the next
-// dispatch is a near-copy: "create github issue for login bug" -> github,
-// then "create linear issue for login bug" -> linear share 4 of 6 tokens
-// (0.67), but that is a second task on a second tracker, not a correction,
-// and github used to take a persisted recordMiss for doing what it was asked.
-// A namespace token under tokenize's 3-character floor ("gh") cannot match.
-// Nor can one that is an action verb or a generic product word: "brave-search"
-// and "fetch" carry the verbs an intent uses to say what it wants done, so
-// "search for login bug docs" -> brave-search names no server, and a
-// re-dispatch to confluence for the same task is still brave-search's miss.
+// The tokens of a namespace that can NAME it in an intent: its own tokens,
+// minus the ones no intent ever uses as a name. "brave-search" and "fetch"
+// carry the verbs an intent uses to say what it wants done, so "search for
+// login bug docs" -> brave-search names no server, and a re-dispatch to
+// confluence for the same task is still brave-search's miss. A namespace token
+// under tokenize's 3-character floor ("gh") cannot match. The non-generic half
+// of a namespace still names it ("brave" in "brave search for login bug docs").
+function namingTokens(namespace: string): Set<string> {
+  const out = new Set<string>();
+  for (const t of tokenize(namespace)) {
+    if (!ACTION_VERBS.has(t) && !GENERIC_PRODUCT_WORDS.has(t)) out.add(t);
+  }
+  return out;
+}
+
+// Whether the record's intent named its own server in a way the new intent
+// does NOT. A route the intent asked for by name is the right route even when
+// the next dispatch is a near-copy: "create github issue for login bug" ->
+// github, then "create linear issue for login bug" -> linear share 4 of 6
+// tokens (0.67), but the second intent drops the name the first carried, so
+// that is a second task on a second tracker, not a correction.
 //
-// This is only HALF the exemption: detectMiss also requires the NEW intent to
-// name the server it went to. Several namespaces are ordinary English words as
-// well -- "git", "memory", "time" and "notion" are all real bundled namespaces
-// -- so "check the git history for the login bug" contains "git" without asking
-// for the git server, and exempting on presence alone silently dropped every
-// real miss for those servers. Requiring the new intent to name the new server
-// keeps them: a genuine switch of servers is what introduces the second name,
-// while a sibling task on another server names neither.
-function namesOwnServer(namespace: string, tokens: Set<string>): boolean {
-  return tokenize(namespace).some((t) => !ACTION_VERBS.has(t) && !GENERIC_PRODUCT_WORDS.has(t) && tokens.has(t));
+// Presence alone is NOT enough, and neither is "the new intent names the
+// server it went to". Several bundled namespaces ARE ordinary English words
+// (memory, filesystem, git, time, vault, redis), so "the memory usage spiked"
+// contains "memory" without asking for the memory server. What separates that
+// from a genuine switch is that the name DISCRIMINATES: "github" is in the
+// first intent and gone from the second, whereas "memory" is in both and
+// therefore identifies nothing about which route was wanted.
+function namedOwnServerElsewhere(recNaming: Set<string>, recTokens: Set<string>, newTokens: Set<string>): boolean {
+  for (const t of recNaming) {
+    if (recTokens.has(t) && !newTokens.has(t)) return true;
+  }
+  return false;
 }
 
 function jaccard(a: Set<string>, b: Set<string>): { score: number; shared: number } {
@@ -128,7 +143,7 @@ export class RedispatchTracker {
     this.ring.push({
       namespace,
       tokens,
-      namedOwnServer: namesOwnServer(namespace, tokens),
+      ownNaming: namingTokens(namespace),
       time: now,
       replied: false,
       cleanReply: false,
@@ -210,14 +225,10 @@ export class RedispatchTracker {
       if (rec.namespace === newNamespace) continue;
       // Must have been tried-and-abandoned.
       if (!rec.cleanReply || rec.furtherUse) continue;
-      // Asked for by name AND the new intent names the server it went to: a
-      // real swap of one named server for another, not a sibling task. Both
-      // halves matter. On presence alone, any ordinary-word namespace ("git",
-      // "memory", "time", "notion" are all real ones) exempts every miss for
-      // that server, because the word is in the intent without being asked
-      // for; requiring the NEW intent to name the NEW server keeps those,
-      // since a genuine switch is what introduces the second name.
-      if (rec.namedOwnServer && namesOwnServer(newNamespace, newSet)) continue;
+      // The record's intent named its own server in a way this one does not
+      // -> a switch of named target, not a correction. See
+      // namedOwnServerElsewhere for why presence alone is not enough.
+      if (namedOwnServerElsewhere(rec.ownNaming, rec.tokens, newSet)) continue;
       // Time window: gate on the timestamps, not array position.
       if (now - rec.time > WINDOW_MS) continue;
       // Legitimate multi-server chain -> not a miss.

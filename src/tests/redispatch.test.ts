@@ -93,7 +93,7 @@ describe("RedispatchTracker", () => {
       loser: "fetch",
     });
     // The non-generic half of a namespace still names it -- but only when the
-    // NEW intent names the NEW server too (see the sibling-task test above).
+    // new intent drops that name (see the sibling-task test above).
     const v = new RedispatchTracker();
     v.push("brave-search", tokenize("brave search for login bug docs"), 1000);
     v.markReply("brave-search", true);
@@ -105,7 +105,6 @@ describe("RedispatchTracker", () => {
     // also ordinary English words. Exempting a record on the mere PRESENCE of
     // its namespace token dropped every miss for them: "check the git history
     // for the login bug" contains "git" without asking for the git server.
-    // The exemption needs the new intent to name the server it went to as well.
     const pairs: Array<[string, string, string]> = [
       ["git", "check the git history for the login bug", "linear"],
       ["memory", "remember the login bug in memory", "linear"],
@@ -119,6 +118,20 @@ describe("RedispatchTracker", () => {
       // The same intent re-dispatched to a different server, nothing renamed:
       // the earlier server did its job on a task the model then re-routed.
       expect(t.detectMiss(newNs, tokenize(intent), 2000, noExclude), ns).toEqual({ loser: ns });
+    }
+    // The NEAR-COPY case, which "did the new intent name its own server?" does
+    // not reach: the ordinary word is in BOTH intents, so it identifies nothing
+    // about which route was wanted, and the first route is still the miss. This
+    // is the shape that regressed against main.
+    const copies: Array<[string, string, string, string]> = [
+      ["memory", "the memory usage spiked", "redis", "the memory usage spiked on redis"],
+      ["filesystem", "the filesystem is nearly full", "ssh", "the filesystem is nearly full on ssh"],
+    ];
+    for (const [ns, intent, newNs, newIntent] of copies) {
+      const t = new RedispatchTracker();
+      t.push(ns, tokenize(intent), 1000);
+      t.markReply(ns, true);
+      expect(t.detectMiss(newNs, tokenize(newIntent), 2000, noExclude), ns).toEqual({ loser: ns });
     }
   });
 

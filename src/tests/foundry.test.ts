@@ -174,6 +174,36 @@ describe("redactIntent", () => {
     expect(redactIntent("use sk-proj-abcd1234efgh5678 now").redactedCount).toBe(1);
   });
 
+  it("scrubs a key whose material punctuation cuts into groups", () => {
+    // REGRESSION: hasSecretTail required ONE unbroken [A-Za-z0-9] run, so the
+    // keys this very rule exists to catch -- the shape foundry.ts's privacy
+    // note calls out, a license key the '-' cuts into groups -- were declined
+    // and leaked as their groups. Both of these were scrubbed whole before the
+    // gate was added. A key cut this way is many groups, long in total, and
+    // key-shaped (a group mixing letters and digits); an identifier is groups
+    // of ordinary words with no digit inside any of them.
+    for (const secret of ["sk-AB12C-DE34F-GH56I-JK78L", "ghp_ab12-cd34-ef56-gh78-ij90-kl12-mn34-op56"]) {
+      const r = redactIntent(`use ${secret} here`);
+      expect(r.redactedCount, secret).toBe(1);
+      expect(r.tokens, secret).toEqual(["here", "use"]);
+    }
+    // The other side of that gate: several groups and 16+ characters in total,
+    // but no group is key-length, so these stay. The last four carry a short
+    // letter+digit segment ("2fa", "h2", "b2b", "sha256"): a bare "a group
+    // mixing letters and digits" test scrubbed them, and they are the same
+    // class of ordinary identifier as the two above.
+    for (const ident of [
+      "tok_count_per_request",
+      "pk_order_items_2024",
+      "tok_2fa_recovery_codes",
+      "pk_h2_database_config",
+      "sk_b2b_tenant_settings",
+      "sk_sha256_checksum_field",
+    ]) {
+      expect(redactIntent(`use ${ident} here`).redactedCount, ident).toBe(0);
+    }
+  });
+
   it("does not scrub an ordinary hyphenated word that merely contains a prefix", () => {
     // The `(?<![A-Za-z0-9])` boundary keeps the raw pattern off the "sk-" in
     // "task-list"; only a prefix at a real token boundary counts.

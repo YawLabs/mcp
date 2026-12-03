@@ -280,19 +280,40 @@ const RAW_SECRET_PREFIX_PATTERN: RegExp | null =
 /** True when a nominated prefix match carries key material, not just a
  *  prefix-shaped identifier. The pattern needs only one character after the
  *  prefix, so on its own it scrubbed "sk-learn", "pk_id", "tok_count" and
- *  "SK-II" whole. Real keys carry a long unbroken run after the prefix
- *  (ghp_<36>, sk-proj-<long>), so the test is on the tail's longest
- *  [A-Za-z0-9] run, which is the single run looksSensitive sees as a token:
- *  16+ characters, or 12+ that mix letters and digits. Measuring the whole
- *  tail instead counted separators, and scrubbed multi-word identifiers like
- *  "tok_count_per_request" and "pk_order_items_2024". */
+ *  "SK-II" whole. Two shapes count as key material:
+ *
+ *    (a) One long unbroken run after the prefix (ghp_<36>, sk_live_<24>,
+ *        sk-proj-<long>): 16+ characters, or 12+ mixing letters and digits.
+ *        That run is exactly the single run looksSensitive would see as a
+ *        token, so the floors are the same ones.
+ *    (b) Several groups cut apart by '-' / '_' -- the shape the privacy note
+ *        above calls out (AB12C-DE34F-GH56I-JK78L). A key of that shape has
+ *        two or more groups, 16+ alphanumeric characters between them, and at
+ *        least TWO groups mixing letters and digits. Requiring more than one
+ *        is what separates a key from a multi-word identifier:
+ *        "tok_count_per_request" and "pk_order_items_2024" have no mixed group
+ *        at all, while "tok_2fa_recovery_codes" and "sk_sha256_checksum_field"
+ *        have exactly one -- an ordinary word that merely contains a digit --
+ *        and a key's material is mixed throughout (AB12C / DE34F, not one
+ *        "2fa").
+ *
+ *  Both halves are needed. Measuring only one unbroken run let the punctuated
+ *  keys through as their groups; measuring only the tail's total length counted
+ *  separators and scrubbed the multi-word identifiers. */
 function hasSecretTail(match: string): boolean {
   const lower = match.toLowerCase();
   const prefix = RAW_SECRET_PREFIXES.find((p) => lower.startsWith(p)) ?? "";
-  return match
+  const runs = match
     .slice(prefix.length)
     .split(/[^A-Za-z0-9]+/)
-    .some((run) => run.length >= 16 || (run.length >= 12 && /[A-Za-z]/.test(run) && /[0-9]/.test(run)));
+    .filter((run) => run.length > 0);
+  if (runs.some((run) => run.length >= 16 || (run.length >= 12 && /[A-Za-z]/.test(run) && /[0-9]/.test(run)))) {
+    return true;
+  }
+  if (runs.length < 2) return false;
+  const alnum = runs.reduce((total, run) => total + run.length, 0);
+  const mixedRuns = runs.filter((run) => /[A-Za-z]/.test(run) && /[0-9]/.test(run)).length;
+  return alnum >= 16 && mixedRuns >= 2;
 }
 
 // Scrubbed off the raw string in order. The secret-prefix pattern runs FIRST so
