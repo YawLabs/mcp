@@ -4,6 +4,8 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+## 1.2.6
+
 **Fixed -- `doctor` and `status` report their own faults, in their own words**
 
 `yaw-mcp doctor` no longer writes yaw-mcp's server-style `warning:` lines to stderr on every run when the vault cannot be read, is not valid JSON, or has a damaged check marker or recovery slot -- the SECRET VAULT section already reports these itself. A v1/v2 vault whose verification marker is malformed (it still opens, and the next `yaw-mcp secrets set` re-stamps it) now gets its own `check:` line and a `vault.checkMarkerIgnored` field in `--json`. `yaw-mcp status` likewise no longer logs a malformed `grades.json` to stderr on each poll.
