@@ -613,14 +613,23 @@ export interface RevokeTrustResult {
  * recover the distinction this function had already made. A caller that
  * renders that kind itself passes `quiet` (see readTrustStore), so the same
  * failure is not also logged once per store read.
+ *
+ * `quietEntries` suppresses those per-entry warns, for a caller that has
+ * already logged them from an earlier read of the SAME store -- `yaw-mcp
+ * trust --revoke` with no explicit path runs probeProjectTrust first, which
+ * read the store. Only the FIRST of this function's two reads honours it: the
+ * second is a re-read of the same file microseconds later (the write's own
+ * guard), so anything it drops was already dropped and logged by the first,
+ * and repeating it would put the same line on the terminal twice for one
+ * revoke regardless of the caller.
  */
 export async function revokeTrust(
   path: string,
-  opts: { home?: string; platform?: NodeJS.Platform; quiet?: boolean } = {},
+  opts: { home?: string; platform?: NodeJS.Platform; quiet?: boolean; quietEntries?: boolean } = {},
 ): Promise<RevokeTrustResult> {
   const home = opts.home ?? homedir();
   const platform = opts.platform ?? process.platform;
-  const readOpts = { quiet: opts.quiet };
+  const readOpts = { quiet: opts.quiet, quietEntries: opts.quietEntries };
   const store = await readTrustStore(home, platform, readOpts);
   const storePath = trustStorePath(home);
   const refused = (s: TrustStore): RevokeTrustResult => ({
@@ -655,7 +664,10 @@ export async function revokeTrust(
   // was added to fix.
   const keys = candidates.filter((c) => Object.hasOwn(store.entries, c));
   if (keys.length === 0) return done(false);
-  const fresh = await readTrustStore(home, platform, readOpts);
+  // quietEntries forced on the re-read: the first read above already reported
+  // any record this file has to drop, so this guard read must not repeat it
+  // (see the doc comment).
+  const fresh = await readTrustStore(home, platform, { ...readOpts, quietEntries: true });
   if (fresh.malformed) return refused(fresh);
   const present = keys.filter((k) => Object.hasOwn(fresh.entries, k));
   if (present.length === 0) return done(false);

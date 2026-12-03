@@ -994,7 +994,7 @@ async function runTrustList(opts: TrustCommandOptions): Promise<TrustCommandResu
   print(fmt(cols.map(([h]) => h)));
   for (const r of rows) print(fmt(cols.map(([, get]) => get(r))));
   print("");
-  print(`${rows.length} approved in ${trustStorePath(home)}`);
+  print(`${rows.length} approved in ${displaySafe(trustStorePath(home))}`);
   // One footer line PER STATUS, because the loader treats the three differently
   // and a single "not loaded -- re-approve" line was wrong for two of them. An
   // UNREADABLE approved file is still honoured (projectFileIsHonoured: the path
@@ -1107,13 +1107,19 @@ async function runTrustRevoke(opts: TrustCommandOptions): Promise<TrustCommandRe
   }
 
   // Quiet: a refused revoke is reported below from malformedKind/Reason.
-  let res = await revokeTrust(target, { home, quiet: true });
+  // quietEntries only when the probe above already read the store: with no
+  // explicit path, probeProjectTrust logged any dropped record once already,
+  // and revokeTrust's own first read would repeat it. An explicit path runs no
+  // probe, so that read stays the one place a drop is reported. (revokeTrust's
+  // second read never repeats a drop either way -- see its doc comment.)
+  const readOpts = { quiet: true, ...(opts.path === undefined ? { quietEntries: true } : {}) };
+  let res = await revokeTrust(target, { home, ...readOpts });
   // The named path is gone from disk and no row carries it verbatim: try it
   // as the project directory it may have been (see resolveRevokeTarget). The
   // first call wrote nothing, so this is still one store write at most. A
   // miss here too reports the path as the user spelled it.
   if (!res.removed && !res.storeWasMalformed && ifNotApproved !== undefined) {
-    const second = await revokeTrust(ifNotApproved, { home, quiet: true });
+    const second = await revokeTrust(ifNotApproved, { home, ...readOpts });
     if (second.removed || second.storeWasMalformed) {
       res = second;
       target = ifNotApproved;
@@ -1152,7 +1158,11 @@ async function runTrustRevoke(opts: TrustCommandOptions): Promise<TrustCommandRe
   // raw target for consumers. A revoke target can come from an attacker-named
   // repo directory just like a grant target can.
   print(`Revoked ${displaySafe(target)}`);
-  print(`  removed from ${res.storePath}`);
+  // storePath is here too, for the same reason -- it is the same class of
+  // value the two lines above and the grant path's "recorded in" line render
+  // through displaySafe, and leaving one site raw is how a hostile control
+  // byte in $HOME reaches the terminal.
+  print(`  removed from ${displaySafe(res.storePath)}`);
   if (bypassed) {
     // "Restart to stop loading it" would credit the revoke for something the
     // escape hatch overrides: with the env var set the file keeps loading,

@@ -745,8 +745,9 @@ export interface StateSyncOptions {
  * defers every save for as long as the file stays, and an unreadable re-read
  * is usually a passing AV/indexer handle but can be a permission or a
  * directory where the file should be. server.ts retries an "unreadable" save
- * on a backed-off timer, so a line per attempt would repeat without end. Each of the two is logged once per stretch of deferrals
- * (newerFileWarned / unreadableWarned), not once per attempt.
+ * on a backed-off timer, so a line per attempt would repeat without end.
+ * Each of the two is logged once per stretch of deferrals (newerFileWarned /
+ * unreadableWarned), not once per attempt.
  */
 export class StateSync {
   private baseline: SavableState = { learning: {}, packHistory: [], toolCache: {} };
@@ -783,9 +784,10 @@ export class StateSync {
    *  (lock wait, failed write) worth retrying soon; "unreadable" means
    *  state.json exists but could not be re-read, usually a passing handle but
    *  possibly a permission or a directory that never clears, so a retry
-   *  should back off rather than re-read every second; "newer-file" means state.json was written by a newer yaw-mcp, which
-   *  defers every save for as long as the file stays, so retrying on a
-   *  timer only re-reads it under the lock to the same answer. */
+   *  should back off rather than re-read every second; "newer-file" means
+   *  state.json was written by a newer yaw-mcp, which defers every save for as
+   *  long as the file stays, so retrying on a timer only re-reads it under the
+   *  lock to the same answer. */
   saveWithOutcome(): Promise<StateSaveOutcome> {
     return chained(() => this.saveLocked());
   }

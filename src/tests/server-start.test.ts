@@ -1331,6 +1331,28 @@ describe("ConnectServer.start() — opt-in auto-load of the recurring pack", () 
     expect(result.priv.sessionActivated.size).toBe(0);
   });
 
+  it("names the NEWER-SCHEMA cause, not the env knob, when that is why history is unavailable", async () => {
+    // persistenceReady is false for two reasons and the log has to name the
+    // one that applies. The disable-persistence case above covers the env
+    // branch; this covers the other, which is the one this branch's state
+    // change created -- an unreadable file no longer lands here at all.
+    writeBundles(synthHome, [serverEntry("gh")]);
+    writeState({ version: 999, savedAt: Date.now(), learning: {}, packHistory: [] });
+    process.env.YAW_MCP_AUTO_LOAD = "1";
+
+    const { result, logs } = await captureLogs(() => startServer());
+    await result.prewarmed;
+
+    const skipped = logs.find((l) => typeof l.msg === "string" && l.msg.includes("skipping auto-load"));
+    expect(skipped).toBeDefined();
+    expect(String(skipped?.reason)).toBe("state.json was written by a newer yaw-mcp");
+    // Not the env explanation, which would send the user to unset a variable
+    // that is not set.
+    expect(String(skipped?.reason)).not.toContain("YAW_MCP_DISABLE_PERSISTENCE");
+    expect(result.priv.persistenceReady).toBe(false);
+    expect(result.priv.sessionActivated.size).toBe(0);
+  });
+
   it("auto-loads nothing when YAW_MCP_AUTO_LOAD is unset", async () => {
     // Negative control: identical history and servers, gate off. `autoLoaded`
     // is deliberately not awaited — start() never calls autoLoadRecurringPack

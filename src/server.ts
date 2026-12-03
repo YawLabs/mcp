@@ -1750,8 +1750,8 @@ export class ConnectServer {
 
   // How long shutdown() will wait for in-flight activations before it
   // stops caring and tears down anyway. Sized against runShutdown's 10s
-  // SHUTDOWN_FORCE_EXIT_MS timer (shutdown-triggers.ts) — see the drain comment in shutdown() for the
-  // arithmetic.
+  // SHUTDOWN_FORCE_EXIT_MS timer (shutdown-triggers.ts) — see the drain
+  // comment in shutdown() for the arithmetic.
   private static readonly SHUTDOWN_DRAIN_MS = 2000;
 
   constructor() {
@@ -10211,7 +10211,8 @@ export class ConnectServer {
     // BOUNDED, deliberately. A single runActivateOne can burn a 15s connect
     // timeout (upstream.ts) retried once, plus a 60s elicitInput round-trip
     // — an unbounded await here outlives runShutdown's 10s force-exit timer
-    // (SHUTDOWN_FORCE_EXIT_MS, shutdown-triggers.ts), so a SIGTERM landing on a cold npx handshake would sit for 10s and then
+    // (SHUTDOWN_FORCE_EXIT_MS, shutdown-triggers.ts), so a SIGTERM landing on
+    // a cold npx handshake would sit for 10s and then
     // exit(1) instead of exiting 0 promptly. 2s is what we can spend and
     // still finish: the downstream close is quick, and the disconnects
     // below race the SDK's stdio close timers (2s, twice), which leaves ~4s
@@ -10253,8 +10254,9 @@ export class ConnectServer {
     // Close the downstream face BEFORE the upstream teardown below: closing
     // it answers any open 2026-07-28 subscriptions/listen with its graceful
     // close result, and the staged upstream closes can take most of
-    // runShutdown's 10s force-exit budget (SHUTDOWN_FORCE_EXIT_MS). A host that never served (tests, an
-    // embedder that skipped start()) closes the instance it holds.
+    // runShutdown's 10s force-exit budget (SHUTDOWN_FORCE_EXIT_MS). A host
+    // that never served (tests, an embedder that skipped start()) closes the
+    // instance it holds.
     if (this.stdioHandle) await this.stdioHandle.close();
     else await this.server.close();
 

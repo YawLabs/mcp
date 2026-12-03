@@ -225,6 +225,35 @@ describe("yaw-mcp trust (grant)", () => {
     expect(io.text()).not.toContain("lin_secret_value");
   });
 
+  it("renders an EMPTY-string url entry as remote, the same answer isRemoteEntry gives", async () => {
+    // The disagreement the shared predicate exists to close, on the one shape
+    // that can still tell the two forms apart. renderLaunch and pinGaps used
+    // to spell `!s.command && s.url` (TRUTHY), which reads "" as no url and
+    // falls through to the local-command branch -- while isRemoteEntry (and
+    // so the loader's remote/local classification) reads `url !== undefined`
+    // and calls the same entry remote. Measured: the preview prints "HTTP "
+    // for this entry, not a local command line.
+    writeBundles(synthCwd, {
+      version: 1,
+      servers: [{ namespace: "empt", name: "Empty", type: "local", url: "" }],
+    });
+    const io = captureIO();
+    await runTrust({ home: synthHome, cwd: synthCwd, env: {}, yes: true, out: io.push, err: io.pushErr });
+    const launch = io
+      .text()
+      .split("\n")
+      .find((l) => l.includes("empt"));
+    expect(launch).toBeDefined();
+    // The line right after the namespace is the rendered launch.
+    const rendered = io
+      .text()
+      .split("\n")
+      .find((l) => l.trimStart().startsWith("HTTP "));
+    expect(rendered).toBeDefined();
+    // No command line -- a truthy test would have printed `node ...` here.
+    expect(io.text()).not.toMatch(/^\s+node\b/m);
+  });
+
   it("quotes an argument containing whitespace so it reads as one argument", async () => {
     writeBundles(synthCwd, HOSTILE);
     const io = captureIO();
@@ -1843,6 +1872,97 @@ describe("an unusable trust store is logged once per command, not once per read"
       spy.mockRestore();
     }
     expect(r.exitCode).toBe(0);
+    expect(dropped).toBe(1);
+  });
+
+  // The same accounting for the withdrawal command, which the grant test above
+  // does not reach: revokeTrust reads the store twice on its own, and the
+  // no-explicit-path flow reads it a THIRD time in probeProjectTrust before
+  // either. Measured on the code before the fix: an explicit-path revoke
+  // printed the drop twice, a cwd-probed revoke three times.
+  const BAD_RECORD_STORE = (): string =>
+    JSON.stringify({
+      version: 1,
+      trusted: {
+        "/elsewhere/bundles.json": "not-a-record",
+        // The row the revoke actually removes, so the command takes its real
+        // path (a store with no match short-circuits before the second read).
+        [projectBundlesPath(synthCwd)]: {
+          path: projectBundlesPath(synthCwd),
+          sha256: "a".repeat(64),
+          grantedAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    });
+
+  /** Count `needle` lines on stderr around one runTrust call. */
+  async function countStderr(needle: string, fn: () => Promise<unknown>): Promise<number> {
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      await fn();
+      return spy.mock.calls.map((c) => String(c[0])).filter((l) => l.includes(needle)).length;
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("--revoke <explicit path> over one bad record drops it with ONE warning", async () => {
+    writeBundles(synthCwd, HOSTILE);
+    mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
+    writeFileSync(trustStorePath(synthHome), BAD_RECORD_STORE());
+    const io = captureIO();
+    const dropped = await countStderr("Dropping malformed trust entry", () =>
+      runTrust({
+        mode: "revoke",
+        path: projectBundlesPath(synthCwd),
+        home: synthHome,
+        cwd: synthCwd,
+        env: {},
+        out: io.push,
+        err: io.pushErr,
+      }),
+    );
+    // No probe ran on this path, so the line still appears -- once.
+    expect(dropped).toBe(1);
+    expect(io.text()).toContain("Revoked ");
+  });
+
+  it("--revoke with no path (the probe ran) drops it with ONE warning", async () => {
+    writeBundles(synthCwd, HOSTILE);
+    mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
+    writeFileSync(trustStorePath(synthHome), BAD_RECORD_STORE());
+    const io = captureIO();
+    const dropped = await countStderr("Dropping malformed trust entry", () =>
+      runTrust({ mode: "revoke", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr }),
+    );
+    // The probe's read is the one that reports it.
+    expect(dropped).toBe(1);
+    expect(io.text()).toContain("Revoked ");
+  });
+
+  it("a bad-record store logs the sha256 drop once per revoke too", async () => {
+    // The SECOND per-entry warn -- a record whose value is an object but whose
+    // hash is unusable. It had no CLI-surface assertion at all.
+    writeBundles(synthCwd, HOSTILE);
+    mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
+    writeFileSync(
+      trustStorePath(synthHome),
+      JSON.stringify({
+        version: 1,
+        trusted: {
+          "/elsewhere/bundles.json": { path: "/elsewhere/bundles.json", sha256: "nope" },
+          [projectBundlesPath(synthCwd)]: {
+            path: projectBundlesPath(synthCwd),
+            sha256: "a".repeat(64),
+            grantedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+      }),
+    );
+    const io = captureIO();
+    const dropped = await countStderr("Dropping trust entry with a missing or malformed sha256", () =>
+      runTrust({ mode: "revoke", home: synthHome, cwd: synthCwd, env: {}, out: io.push, err: io.pushErr }),
+    );
     expect(dropped).toBe(1);
   });
 });
