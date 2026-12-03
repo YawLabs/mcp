@@ -20,6 +20,10 @@ import {
 const lf = (...lines: string[]): string => lines.join("\n");
 const crlf = (...lines: string[]): string => lines.join("\r\n");
 
+/** A UTF-8 BOM (U+FEFF) as text, spelled out rather than pasted into the file
+ *  so the source itself stays plain ASCII. */
+const BOM = String.fromCharCode(0xfeff);
+
 const ENTRY = { command: "npx", args: ["-y", "@yawlabs/mcp"] };
 
 /** The cursor repro: a 4-space file whose only server is written on one line
@@ -517,6 +521,42 @@ describe("editJsoncPath -- the bundles.json splice (yaw-mcp set)", () => {
   });
 });
 
+describe("a BOM-prefixed bundles.json through the three writers", () => {
+  // `debom` is called at the top of editJsoncPath, addJsoncArrayElement and
+  // removeJsoncArrayElements -- the same strip parseJsonc and the reading
+  // helpers already pin. Measured: all three edit and return the debommed
+  // text, so the BOM is dropped by an edit and KEPT byte for byte on a no-op
+  // (`return src`), which is the contract each doc states. parseJsonc strips a
+  // BOM itself, so comparing its value is the check that the edit reached the
+  // content rather than dying on the prefix.
+  it("editJsoncPath debomms: setting a scalar in a BOM-prefixed document lands", () => {
+    const src = `${BOM}{"servers":[{"isActive":true}]}`;
+    const out = editJsoncPath(src, ["servers", 0, "isActive"], false);
+    expect(parseJsonc(out)).toEqual({ servers: [{ isActive: false }] });
+    // Not a silent no-op: the bytes really changed and `true` is gone.
+    expect(out).not.toBe(src);
+    expect(out).toContain('"isActive":false');
+  });
+
+  it("addJsoncArrayElement debomms: appending to a BOM-prefixed allow list lands", () => {
+    const src = `${BOM}{"permissions":{"allow":["x"]}}`;
+    const out = addJsoncArrayElement(src, ["permissions", "allow"], "y");
+    expect(parseJsonc(out)).toEqual({ permissions: { allow: ["x", "y"] } });
+    expect(out).not.toBe(src);
+    // The element already there is still a no-op on the same BOM-prefixed
+    // input, and a no-op returns the input byte for byte, BOM included.
+    expect(addJsoncArrayElement(src, ["permissions", "allow"], "x")).toBe(src);
+  });
+
+  it("removeJsoncArrayElements debomms: removing from a BOM-prefixed allow list lands", () => {
+    const src = `${BOM}{"permissions":{"allow":["x","y"]}}`;
+    const out = removeJsoncArrayElements(src, ["permissions", "allow"], (v) => v === "x");
+    expect(parseJsonc(out)).toEqual({ permissions: { allow: ["y"] } });
+    expect(out).not.toBe(src);
+    expect(removeJsoncArrayElements(src, ["permissions", "allow"], (v) => v === "z")).toBe(src);
+  });
+});
+
 describe("shapes left to jsonc-parser keep its behaviour and its messages", () => {
   it("a container key holding a non-object throws jsonc-parser's own message (install-cmd names the key first)", () => {
     expect(() => editJsoncEntry(lf("{", '  "mcpServers": null', "}", ""), ["mcpServers"], "mcp", ENTRY)).toThrow(
@@ -605,6 +645,29 @@ describe("addJsoncArrayElement / removeJsoncArrayElements over non-scalar elemen
     expect(removeJsoncArrayElements(only, ["rules"], () => true)).toBe(
       lf("{", '  "rules": [],', '  "other": 1', "}", ""),
     );
+  });
+
+  // The case above closes up only BLANK space between the brackets. A comment
+  // sitting there is content the user wrote, and the closing-up rule at
+  // jsonc.ts:882-887 tests for exactly that with `/^\s*$/` -- so an emptied
+  // list keeps its comment instead of collapsing to `[]`. Both spellings of
+  // the comment (on its own line, and on the element's line) land here,
+  // because the removal takes the element and leaves the comment where the
+  // shared block-comment stepping in `removeMember` puts it.
+  it("keeps a COMMENT between the brackets when a removal empties the list", () => {
+    const only = lf("{", '  "rules": [', "    /* keep me */", '    { "tool": "Bash" }', "  ]", "}", "");
+    const out = removeJsoncArrayElements(only, ["rules"], () => true);
+    expect(out).toBe(lf("{", '  "rules": [', "    /* keep me */", "  ]", "}", ""));
+    // Valid JSON, and the list the caller asked to empty really is empty --
+    // keeping the comment must not keep the element with it.
+    expect(parseJsonc(out)).toEqual({ rules: [] });
+  });
+
+  it("keeps a comment written on the removed element's own line ahead of it", () => {
+    const only = lf("{", '  "rules": [', '    /* keep me */ { "tool": "Bash" }', "  ]", "}", "");
+    const out = removeJsoncArrayElements(only, ["rules"], () => true);
+    expect(out).toBe(lf("{", '  "rules": [', "    /* keep me */", "  ]", "}", ""));
+    expect(parseJsonc(out)).toEqual({ rules: [] });
   });
 
   it("creates the list, and the objects above it, when the path names nothing", () => {
