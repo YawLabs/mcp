@@ -14,8 +14,10 @@
 //     but-garbled grade as a signal of misconfiguration or tampering, not
 //     as a synonym for "ungraded".
 //
-// Exposed as pure helpers so server.ts and the unit tests share one
-// implementation -- no env reads in here, callers pass the parsed value.
+// Exposed as helpers so server.ts, spawn-gate.ts and the unit tests share one
+// implementation -- no env reads in here, callers pass the parsed value. Not
+// pure: parseMinCompliance and passesMinCompliance log their warnings and hold
+// module-level one-shot latches for them.
 import { log } from "./logger.js";
 
 export type ComplianceGrade = "A" | "B" | "C" | "D" | "F";
@@ -61,7 +63,11 @@ export function gradeRank(grade: string | undefined | null): number {
 }
 
 let invalidWarned = false;
-const unrecognizedServerWarned = new Set<string>();
+/** One-shot latch for the unrecognized-grade warn, keyed on the server's
+ *  namespace AND its raw grade: two servers with the same garbled grade are
+ *  two refusals the log has to name, and one server whose grade changes is a
+ *  new misconfiguration. */
+const unrecognizedGradeWarned = new Set<string>();
 
 /**
  * Parse the YAW_MCP_MIN_COMPLIANCE env value into a canonical uppercase
@@ -91,24 +97,36 @@ export function parseMinCompliance(raw: string | undefined): ComplianceGrade | n
  */
 export function __resetComplianceWarningLatch(): void {
   invalidWarned = false;
-  unrecognizedServerWarned.clear();
+  unrecognizedGradeWarned.clear();
 }
 
 /**
  * True when `serverGrade` passes the minimum. Ungraded (absent / empty /
  * whitespace) servers pass when a min is set ("don't punish absent" --
  * most current deploys have no grade yet). Unrecognized grade strings
- * fail closed when a min is set, with a one-shot warn naming the value;
- * a garbled grade should not be treated as a free pass.
+ * fail closed when a min is set, with a one-shot warn per server and grade
+ * naming both; a garbled grade should not be treated as a free pass.
+ *
+ * `namespace` is the server whose grade this is, carried only into that
+ * warn: without it the log said a server failed closed without saying which.
+ * Required, so a new caller cannot bring the anonymous warn back by omission.
  */
-export function passesMinCompliance(serverGrade: string | undefined | null, min: ComplianceGrade | null): boolean {
+export function passesMinCompliance(
+  serverGrade: string | undefined | null,
+  min: ComplianceGrade | null,
+  namespace: string,
+): boolean {
   if (min === null) return true;
   const c = classifyGrade(serverGrade);
   if (c.kind === "ungraded") return true;
   if (c.kind === "unrecognized") {
-    if (!unrecognizedServerWarned.has(c.raw)) {
-      unrecognizedServerWarned.add(c.raw);
+    // NUL-joined: a namespace cannot carry one (NAMESPACE_RE), so the first
+    // NUL splits the pair unambiguously whatever the grade holds.
+    const key = `${namespace}\0${c.raw}`;
+    if (!unrecognizedGradeWarned.has(key)) {
+      unrecognizedGradeWarned.add(key);
       log("warn", "Unrecognized server compliance grade; failing closed under YAW_MCP_MIN_COMPLIANCE", {
+        namespace,
         grade: c.raw,
         min,
       });

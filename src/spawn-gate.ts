@@ -96,7 +96,7 @@ export function spawnGateVerdict(
       ...(identity ? { identity } : {}),
     };
   }
-  if (minCompliance !== null && !passesMinCompliance(server.complianceGrade, minCompliance)) {
+  if (minCompliance !== null && !passesMinCompliance(server.complianceGrade, minCompliance, server.namespace)) {
     return { kind: "compliance", namespace: server.namespace, grade: server.complianceGrade, min: minCompliance };
   }
   return null;

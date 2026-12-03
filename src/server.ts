@@ -5635,7 +5635,7 @@ export class ConnectServer {
       // graded.
       let complianceLabel = "";
       if (server.complianceGrade) {
-        if (minCompliance !== null && !passesMinCompliance(server.complianceGrade, minCompliance)) {
+        if (minCompliance !== null && !passesMinCompliance(server.complianceGrade, minCompliance, server.namespace)) {
           // Distinguish an unrecognized grade string from a recognized
           // grade that ranks below the floor — both fail the filter, but
           // calling an unrecognized "Pass" grade "below B" is misleading.

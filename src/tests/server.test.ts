@@ -76,6 +76,7 @@ vi.mock("../grades-cache.js", async (importOriginal) => {
   return { ...actual, readGradesCache: vi.fn(actual.readGradesCache) };
 });
 
+import { __resetComplianceWarningLatch } from "../compliance.js";
 import { readGradesCache } from "../grades-cache.js";
 
 import { installNudgeStatePath } from "../install-nudge.js";
@@ -1469,6 +1470,47 @@ describe("ConnectServer", () => {
       // current deploy where nothing is scored yet.
       expect(text).not.toMatch(/raw — Ungraded.*\[[A-F]\]/);
       expect(text).not.toMatch(/raw — Ungraded.*won't auto-activate/);
+    });
+
+    it("discover's unrecognized-grade warn names the server, through the real call site", () => {
+      // Only the UNRECOGNIZED branch consults the namespace (a recognized
+      // below-min grade is a silent false), and the sibling test above uses a
+      // recognized "D" -- so buildDiscoverOutput's call site was unpinned:
+      // swapping server.namespace for a literal there left every server test
+      // green (measured by mutation). The warn goes to stderr's structured
+      // stream, so capture that rather than mocking logger.js (a mock would
+      // detach the path under test).
+      // The warn latch is process-wide, so an earlier test in this file that
+      // already warned for the same {namespace, grade} pair would silence this
+      // one -- reset it so the assertion exercises the emit path, not the
+      // "already warned" one.
+      __resetComplianceWarningLatch();
+      vi.stubEnv("YAW_MCP_MIN_COMPLIANCE", "B");
+      const priv = getPrivate(server);
+      priv.config = makeConfig([
+        makeServerConfig({ namespace: "gh", name: "GitHub", complianceGrade: "Pass" as never }),
+      ]);
+      const lines: string[] = [];
+      const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
+        lines.push(String(chunk));
+        return true;
+      });
+
+      const text = priv.handleDiscover().content[0].text;
+      spy.mockRestore();
+      // The line still reads as unrecognized, not as below-min.
+      expect(text).toContain("unrecognized, won't auto-activate");
+      const warn = lines
+        .map((l) => {
+          try {
+            return JSON.parse(l) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .find((o) => o?.msg === "Unrecognized server compliance grade; failing closed under YAW_MCP_MIN_COMPLIANCE");
+      expect(warn, "no unrecognized-grade warn reached stderr").toBeDefined();
+      expect(warn).toMatchObject({ namespace: "gh", grade: "Pass", min: "B" });
     });
 
     it("shows `[grade]` tags even when the filter env is unset (trust signal is always on)", () => {

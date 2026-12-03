@@ -29,6 +29,10 @@
 //   4  bundles.json exists but could not be loaded (unreadable, malformed, a
 //      schema the loader refuses), so the namespace could not be looked up.
 //      Distinct from 1: the namespace may well be configured.
+//
+// Under --json, exits 1, 2 and 4 also put one {ok:false,error,exitCode}
+// document on stdout (the stderr line is unchanged); exit 3 prints the grade
+// payload with a `cacheError` field instead.
 
 import { homedir } from "node:os";
 import type { ComplianceGrade } from "./compliance.js";
@@ -41,7 +45,7 @@ import { createStreamWriter, log } from "./logger.js";
 import { hasSecretRefs } from "./secrets-vault.js";
 import { policyRefusalForCheck } from "./spawn-gate.js";
 import type { UpstreamServerConfig } from "./types.js";
-import { gitBuildMissing, resolveServerEnv } from "./upstream.js";
+import { gitBuildMissing, resolveServerEnv, vaultShellRemedy } from "./upstream.js";
 
 /** What one compliance run reports: the letter, the score, and the suite
  *  version that produced it. Spelled once for the runner seam, the default
@@ -251,7 +255,9 @@ export const AUDIT_USAGE = `Usage: yaw-mcp audit <namespace> [--json]
 
   <namespace>   The namespace of a stdio server in bundles.json (see
                 \`yaw-mcp list\`).
-  --json        Emit machine-readable JSON instead of text.
+  --json        Emit machine-readable JSON instead of text. When nothing
+                is graded, stdout is one {"ok":false,"error":...,"exitCode":...}
+                document; the message is also on stderr.
 
   To grade an arbitrary target (a URL, or a command not in bundles.json),
   use \`yaw-mcp compliance <target>\` instead.`;
@@ -342,6 +348,17 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
   const writeErr = opts.err ?? createStreamWriter(process.stderr);
   const print = (s = ""): void => write(`${s}\n`);
   const printErr = (s: string): void => writeErr(`${s}\n`);
+  // Every failure in which nothing was graded: the human line on stderr, and
+  // under --json ONE {ok:false,error,exitCode} document on stdout as well --
+  // the shape call's fail() and index.ts's argv-error tail print. The Yaw MCP
+  // panel parses this stdout (see the preamble note below), and zero bytes
+  // left it inferring the cause from the exit code alone. Exit 3 is not a
+  // failure in this sense: the grade was computed and is in the payload.
+  const fail = (exitCode: number, message: string): AuditCommandResult => {
+    if (opts.json) print(JSON.stringify({ ok: false, error: message, exitCode }, null, 2));
+    printErr(message);
+    return { exitCode };
+  };
 
   const namespace = opts.namespace;
   if (!namespace) {
@@ -350,8 +367,7 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
     // a direct test/programmatic caller that omits `namespace` lands here.
     // Exit 2 matches the parse-layer usage-error convention (index.ts), not
     // the exit-1 "namespace not found" case below.
-    printErr("yaw-mcp audit: missing <namespace>.");
-    return { exitCode: 2 };
+    return fail(2, "yaw-mcp audit: missing <namespace>.");
   }
 
   const home = opts.home ?? homedir();
@@ -367,20 +383,20 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
   // warning above says what is wrong with the file. No file at all (`path`
   // null) is still the ordinary not-found case below.
   if (config === null && path !== null) {
-    printErr(
+    return fail(
+      4,
       `yaw-mcp audit: could not load ${path}, so "${namespace}" cannot be looked up. Fix the file (see the warning above), then re-run.`,
     );
-    return { exitCode: 4 };
   }
   const servers = config?.servers ?? [];
   const server = findServer(servers, namespace);
 
   if (!server) {
     const where = path ? ` (${path})` : "";
-    printErr(
+    return fail(
+      1,
       `yaw-mcp audit: no server named "${namespace}" in bundles.json${where}. Run \`yaw-mcp list\` to see configured servers.`,
     );
-    return { exitCode: 1 };
   }
 
   // Only stdio/command servers are auditable here. A remote server carries a
@@ -396,21 +412,19 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
       // not authenticate, so that case gets a placeholder instead.
       const url = scrubForWarning(server.url);
       const rerun = url === server.url ? url : "<url>";
-      printErr(
+      return fail(
+        2,
         `yaw-mcp audit: "${namespace}" is a remote server (${url}). Audit grades stdio servers; run \`yaw-mcp compliance ${rerun}\` to grade a remote target.`,
       );
-    } else {
-      printErr(`yaw-mcp audit: "${namespace}" has no command to spawn -- it can't be audited as a stdio server.`);
     }
-    return { exitCode: 2 };
+    return fail(2, `yaw-mcp audit: "${namespace}" has no command to spawn -- it can't be audited as a stdio server.`);
   }
 
   // An audit starts the server, with its vault secrets, so the allow/deny policy
   // applies as it does to any other spawn. Checked before the vault is touched.
   const refused = await policyRefusalForCheck(server, servers, { cwd: opts.cwd, home });
   if (refused !== null) {
-    printErr(`yaw-mcp audit: ${refused}`);
-    return { exitCode: 2 };
+    return fail(2, `yaw-mcp audit: ${refused}`);
   }
 
   // A git-sourced server with a pinned commit gets a command and a cwd from
@@ -422,9 +436,7 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
   // before the vault resolve so a target we will not spawn never unlocks it.
   const notBuilt = await gitBuildMissing(server, home);
   if (notBuilt !== null) {
-    printErr(`yaw-mcp audit: ${notBuilt}`);
-    printErr("yaw-mcp audit: nothing was graded; re-run the audit once it is built.");
-    return { exitCode: 2 };
+    return fail(2, `yaw-mcp audit: ${notBuilt}\nyaw-mcp audit: nothing was graded; re-run the audit once it is built.`);
   }
 
   // Windows only: the compliance runner spawns the audited server with
@@ -470,10 +482,10 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
             "whitespace or a double quote",
             "joined with plain spaces and no quoting, so that token would not reach the server as one argument",
           ];
-      printErr(
+      return fail(
+        2,
         `yaw-mcp audit: "${namespace}" cannot be audited on Windows -- its spawn config contains ${what} in ${JSON.stringify(shown)}${flag}. The compliance suite spawns stdio targets through cmd.exe here, ${effect}. Rework the server's command/args in bundles.json to drop it, or audit this server on macOS/Linux.`,
       );
-      return { exitCode: 2 };
     }
   }
 
@@ -493,19 +505,25 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
       const refNames = Object.entries(server.env)
         .filter(([, v]) => typeof v === "string" && v.includes("${secret:"))
         .map(([k]) => k);
-      printErr(
-        `yaw-mcp audit: "${namespace}" references vault secrets (${refNames.join(", ")}) that could not be resolved: ${msg}. Set YAW_MCP_VAULT_PASSPHRASE (and store the secrets with \`yaw-mcp secrets set\`) so the audit runs with the server's real environment.`,
+      // The fix depends on WHY it failed (vaultShellRemedy): a missing secret
+      // or no vault at all is not cured by a passphrase, a malformed ref needs
+      // bundles.json edited, and an unreadable or damaged vault has no command
+      // to suggest, so it gets none. A remembered unlock (`yaw-mcp secrets unlock`) is read
+      // inside resolveServerEnv, so a fresh shell needs no env var for it.
+      const remedy = vaultShellRemedy(err);
+      return fail(
+        2,
+        `yaw-mcp audit: "${namespace}" references vault secrets (${refNames.join(", ")}) that could not be resolved: ${msg}.${remedy ? ` ${remedy}, so the audit runs with the server's real environment.` : ""}`,
       );
-      return { exitCode: 2 };
     }
   }
   // The compliance runner spawns the audited server with `{ ...process.env,
   // ...env }`. The broker's real spawn strips yaw-mcp's own secrets from the
   // child env (upstream.ts stripInternalSecretsFromEnv); this path must too,
-  // and it matters MORE here: resolving the refs above requires
-  // YAW_MCP_VAULT_PASSPHRASE to be set, so without the scrub the documented
-  // way to audit a vault-backed server hands the vault passphrase to a
-  // third-party server. One-shot CLI, so mutating process.env is safe.
+  // and it matters MORE here: resolving the refs above often runs with
+  // YAW_MCP_VAULT_PASSPHRASE set (one of its two sources, beside a remembered
+  // unlock), so without the scrub a documented way to audit a vault-backed
+  // server hands the vault passphrase to a third-party server. One-shot CLI, so mutating process.env is safe.
   scrubInternalSecretsFromProcessEnv();
   // `cwd` rides along for the same reason the env is resolved above: a
   // git-sourced server runs in its build directory (upstream.ts passes
@@ -558,8 +576,7 @@ export async function runAudit(opts: AuditCommandOptions = {}): Promise<AuditCom
     // in front of the human version of itself. Same double-report shape
     // local-bundles.ts downgraded for its untrusted-project probe.
     log("debug", "audit: compliance suite failed", { namespace, error: msg });
-    printErr(`yaw-mcp audit: compliance suite failed for "${namespace}": ${msg}`);
-    return { exitCode: 2 };
+    return fail(2, `yaw-mcp audit: compliance suite failed for "${namespace}": ${msg}`);
   }
 
   const gradedAt = new Date().toISOString();

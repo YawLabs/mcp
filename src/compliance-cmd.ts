@@ -25,11 +25,28 @@ interface ComplianceReport {
   [extra: string]: unknown;
 }
 
+/** The two flags a CI gate is written around (completion-cmd.ts advertises
+ *  them) and the exit codes this file keeps distinct, so `--help` names what a
+ *  script branches on. extraArgs reach the suite verbatim; these are the ones
+ *  whose effect is the exit status alone. */
 export const COMPLIANCE_USAGE =
   "\n  Usage: yaw-mcp compliance <target> [extraArgs...]\n\n" +
+  "  Flags (passed through to the suite):\n" +
+  "    --strict            Exit 1 when any required test fails.\n" +
+  "    --min-grade <A-F>   Exit 1 when the grade is below this letter.\n\n" +
+  "  Exit codes:\n" +
+  "    0    the suite ran and printed a report (any --strict / --min-grade gate held)\n" +
+  "    1    a --strict / --min-grade gate failed (the suite's own status, passed\n" +
+  "         through), or no report: the suite could not be launched, timed out,\n" +
+  "         or printed no usable JSON\n" +
+  "    2    usage error (no <target>, or a removed flag)\n" +
+  "    129  the terminal closed (SIGHUP); the suite was stopped\n" +
+  "    130  interrupted with Ctrl-C (SIGINT); the suite was stopped\n" +
+  "    143  terminated (SIGTERM); the suite was stopped\n" +
+  "    Any other status is the suite's own, passed through.\n\n" +
   "  Examples:\n" +
   '    yaw-mcp compliance "npx -y @modelcontextprotocol/server-filesystem /tmp"\n' +
-  "    yaw-mcp compliance https://example.com/mcp\n\n";
+  "    yaw-mcp compliance https://example.com/mcp --min-grade B\n\n";
 
 /** Rejection text for the retired `--publish` flag. Exported so the test can
  *  assert on the exact message rather than a substring that could drift. */
@@ -92,7 +109,8 @@ export async function runComplianceCommand(argv: string[], io: ComplianceIo = {}
 
   // Cancelled by the operator (or a supervisor): there is no report to print
   // and runTest has already said so on stderr. Hand back the 128 + signal
-  // status -- 130 for Ctrl-C, 143 for SIGTERM -- so a scripted caller can tell
+  // status -- 130 for Ctrl-C, 143 for SIGTERM, 129 for a closed terminal
+  // (SIGHUP) -- so a scripted caller can tell
   // a cancellation from a `--min-grade` failure, which also exits non-zero.
   if ("interrupted" in run) return run.code;
 
@@ -530,12 +548,24 @@ export const INTERRUPT_EXIT_CODE = 130;
  *  systemd or a CI runner killed the job. */
 export const TERMINATED_EXIT_CODE = 143;
 
-/** The 128 + signal status for whichever signal ended the run. Everything but
- *  SIGTERM is an interrupt: SIGINT is the only other signal handled here, and
- *  an absent signal (a direct call, not the process listener) means Ctrl-C. */
+/** Exit status for a run whose terminal went away: 128 + SIGHUP(1). On POSIX
+ *  the suite leads its own process group (see runTest), so closing the
+ *  terminal signals yaw-mcp alone; SIGHUP shares the same teardown, and gets
+ *  its own status for the same reason SIGTERM does. */
+export const HANGUP_EXIT_CODE = 129;
+
+/** The 128 + signal status for whichever signal ended the run. SIGINT and an
+ *  absent signal (a direct call, not the process listener) mean Ctrl-C. */
 export function signalExitCode(signal: NodeJS.Signals | undefined): number {
-  return signal === "SIGTERM" ? TERMINATED_EXIT_CODE : INTERRUPT_EXIT_CODE;
+  if (signal === "SIGTERM") return TERMINATED_EXIT_CODE;
+  if (signal === "SIGHUP") return HANGUP_EXIT_CODE;
+  return INTERRUPT_EXIT_CODE;
 }
+
+/** The signals runTest forwards to the suite's process tree, each ending the
+ *  run with signalExitCode's status. One list, so a signal cannot be handled
+ *  without also being released. */
+const HANDLED_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 /**
  * Ctrl-C handling for one spawned child, as a cancellable pair.
@@ -697,11 +727,14 @@ function runTest(launch: SuiteLaunch, err: (s: string) => void): Promise<Complia
       interruptedBy ??= signal;
       interrupt.onInterrupt(signal);
     };
-    process.on("SIGINT", onInterrupt);
-    process.on("SIGTERM", onInterrupt);
+    //
+    // SIGHUP too: closing the terminal sends it to yaw-mcp alone (the child's
+    // group gets nothing), and node's default action -- die -- took the
+    // 5-minute timer with it and left the suite and the MCP server it started
+    // running with nothing left to kill them.
+    for (const sig of HANDLED_SIGNALS) process.on(sig, onInterrupt);
     const releaseSignals = (): void => {
-      process.off("SIGINT", onInterrupt);
-      process.off("SIGTERM", onInterrupt);
+      for (const sig of HANDLED_SIGNALS) process.off(sig, onInterrupt);
       interrupt.cancel();
     };
 

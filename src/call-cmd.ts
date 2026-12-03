@@ -53,8 +53,9 @@
 //
 // Exit codes:
 //   0  the tool ran and returned a result
-//   1  the call did not produce one -- unknown server or tool, the connect
-//      failed, the transport errored -- or the tool answered with isError
+//   1  the call did not produce one -- unknown server or tool, a bundles.json
+//      that could not be loaded, the connect failed, the transport errored --
+//      or the tool answered with isError
 //   2  usage error, or a policy gate refused. Every gate but one answers
 //      before anything is spawned; the exception is a `blockedTools` deny
 //      that only matches once the server's real tool list is known (a tool
@@ -80,7 +81,7 @@ import {
 import { TransientConnectError, withTransientUpstream } from "./transient-upstream.js";
 import { displaySafe } from "./trust-cmd.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "./types.js";
-import { resolveTimeoutEnv, shellActivationMessage } from "./upstream.js";
+import { resolveTimeoutEnv, shellActivationMessage, vaultShellRemedy } from "./upstream.js";
 
 export const CALL_USAGE = `Usage: yaw-mcp call <namespace> <tool> [<json>] [flags]
 
@@ -111,8 +112,9 @@ Flags:
 
 Exit codes:
   0  the tool ran and returned a result
-  1  it could not be called (unknown server or tool, connect or transport
-     failure), or it answered with an error
+  1  it could not be called (unknown server or tool, a bundles.json that
+     could not be loaded, connect or transport failure), or it answered
+     with an error
   2  a usage error, or your config refuses this call
 
   The same policy a proxied call gets applies here: a disabled server, one your
@@ -381,6 +383,19 @@ async function callOnce(
   // would otherwise be reported below as a missing namespace, with nothing
   // saying why. stderr keeps stdout consumable.
   for (const w of loaded.warnings) printErr(`warning: ${w}`);
+  // A bundles.json the loader settled on and could not use (unreadable, not
+  // JSON, a schema it refuses): `path` names the file and `config` is null.
+  // Collapsed into an empty server list, that read as `no server named "X"`
+  // -- a typo, to anyone reading the message -- while the namespace may well
+  // be configured. It is still exit 1 (the tool could not be called; see the
+  // header), but the message names the file. No file at all (`path` null) is
+  // the ordinary unknown-server case below. Same split `audit` makes.
+  if (loaded.config === null && loaded.path !== null) {
+    return fail(
+      1,
+      `yaw-mcp call: could not load ${displaySafe(loaded.path)}, so "${displaySafe(namespace)}" cannot be looked up. Fix the file (see the warning above), then re-run.`,
+    );
+  }
   const servers = loaded.config?.servers ?? [];
   const server = servers.find((s) => s.namespace === namespace);
   if (!server) {
@@ -596,9 +611,15 @@ async function callOnce(
       // for an MCP session. There is nothing to activate from a shell, so the
       // helper swaps in "then run the command again."; any other cause (a
       // locked vault, a pointer-less failure) comes back as its own message.
+      //
+      // A vault failure gets the shell's fix appended (vaultShellRemedy): the
+      // broker answers a locked vault with an in-session prompt, and there is
+      // none here -- a fresh shell unlocks through `yaw-mcp secrets unlock`
+      // (remembered by this device) or the env var.
+      const remedy = vaultShellRemedy(e.cause);
       return fail(
         1,
-        `yaw-mcp call: Could not connect to "${displaySafe(namespace)}": ${displaySafe(shellActivationMessage(e.cause))}`,
+        `yaw-mcp call: Could not connect to "${displaySafe(namespace)}": ${displaySafe(shellActivationMessage(e.cause))}${remedy ? `. ${remedy}.` : ""}`,
       );
     }
     // Anything else escaping the body is a bug here rather than an upstream

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AUDIT_USAGE,
   type AuditTarget,
@@ -15,7 +15,18 @@ import {
 } from "../audit-cmd.js";
 import { readGradesCache } from "../grades-cache.js";
 import { CONFIG_DIRNAME, gitBuildDir } from "../paths.js";
+import { lock, newVault, saveVault, setSecret, unlock, vaultPath } from "../secrets-vault.js";
 import { fakeFinishedBuild } from "./git-fixture.js";
+
+/** A stdio server whose env takes one secret from the vault. */
+const GH_SERVER = {
+  namespace: "gh",
+  name: "gh",
+  type: "local",
+  command: "node",
+  args: ["x.js"],
+  env: { GITHUB_TOKEN: "${secret:gh}" },
+};
 
 function captureIO() {
   const out: string[] = [];
@@ -85,12 +96,13 @@ describe("runAudit", () => {
   afterEach(() => {
     if (home) rmSync(home, { recursive: true, force: true });
     delete process.env.YAW_MCP_VAULT_PASSPHRASE;
+    vi.unstubAllEnvs();
   });
 
   it("scrubs yaw-mcp's own secrets from process.env before the suite spawns the audited server", async () => {
     // The compliance runner spawns the server with `{ ...process.env, ...env }`.
-    // Resolving vault refs REQUIRES YAW_MCP_VAULT_PASSPHRASE to be set, so
-    // without this scrub the documented way to audit a vault-backed server
+    // Resolving vault refs often runs with YAW_MCP_VAULT_PASSPHRASE set, so
+    // without this scrub a documented way to audit a vault-backed server
     // handed the vault passphrase (and YAW_MCP_TOKEN) to a third-party
     // server -- the broker's real spawn strips exactly these keys.
     process.env.YAW_MCP_VAULT_PASSPHRASE = "probe-passphrase";
@@ -130,16 +142,11 @@ describe("runAudit", () => {
     // was cached, and `list` / the MCP panel showed it. Audit now resolves
     // refs the way the real spawn does and fails CLOSED on a locked vault.
     delete process.env.YAW_MCP_VAULT_PASSPHRASE;
-    home = makeHome([
-      {
-        namespace: "gh",
-        name: "gh",
-        type: "local",
-        command: "node",
-        args: ["x.js"],
-        env: { GITHUB_TOKEN: "${secret:gh}" },
-      },
-    ]);
+    home = makeHome([GH_SERVER]);
+    // The vault is read from the user's home, not from `opts.home`: pin it to
+    // the temp home so the developer's real vault cannot decide this case.
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
     const io = captureIO();
     let runnerCalled = false;
     const r = await runAudit({
@@ -156,10 +163,183 @@ describe("runAudit", () => {
     expect(r.exitCode).toBe(2);
     expect(runnerCalled).toBe(false);
     expect(io.err.join("")).toContain("GITHUB_TOKEN");
-    expect(io.err.join("")).toContain("YAW_MCP_VAULT_PASSPHRASE");
     // Nothing graded, nothing cached.
     const cache = await readGradesCache(home);
     expect(cache.gh).toBeUndefined();
+  });
+
+  describe("names the fix the vault failure actually needs", () => {
+    // The remedy used to be "Set YAW_MCP_VAULT_PASSPHRASE" whatever went
+    // wrong -- including no vault at all, or a vault that simply lacks the
+    // name, where no passphrase helps. And a fresh shell has a second source
+    // besides the env var: the unlock `yaw-mcp secrets unlock` leaves behind.
+    const PASS = "audit-remedy-passphrase";
+    beforeEach(() => {
+      home = makeHome([GH_SERVER]);
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("USERPROFILE", home);
+    });
+    afterEach(() => {
+      lock();
+    });
+
+    async function seedVault(names: string[]): Promise<void> {
+      let vault = newVault();
+      const key = await unlock(vault, PASS);
+      for (const n of names) vault = setSecret(vault, key, n, `value-of-${n}`);
+      await saveVault(vaultPath(home), vault);
+      lock();
+    }
+
+    async function auditGh(): Promise<{ exitCode: number; err: string }> {
+      const io = captureIO();
+      const r = await runAudit({
+        namespace: "gh",
+        home,
+        cwd: home,
+        out: io.push,
+        err: io.pushErr,
+        runner: async () => ({ grade: "A", score: 100 }),
+      });
+      return { exitCode: r.exitCode, err: io.err.join("") };
+    }
+
+    it("no vault: store the secret, no passphrase advice", async () => {
+      const r = await auditGh();
+      expect(r.exitCode).toBe(2);
+      expect(r.err).toContain("no vault exists yet");
+      expect(r.err).toContain("`yaw-mcp secrets set <name>`, which creates the vault");
+      expect(r.err).not.toContain("Set YAW_MCP_VAULT_PASSPHRASE");
+      expect(r.err).not.toContain("secrets unlock");
+    });
+
+    it("locked vault: `secrets unlock` or the env var", async () => {
+      await seedVault(["gh"]);
+      const r = await auditGh();
+      expect(r.exitCode).toBe(2);
+      expect(r.err).toContain(
+        "Run `yaw-mcp secrets unlock` to unlock the vault on this device, or set YAW_MCP_VAULT_PASSPHRASE, so the audit runs",
+      );
+    });
+
+    it("wrong env passphrase: correct it, or unset it and unlock", async () => {
+      await seedVault(["gh"]);
+      process.env.YAW_MCP_VAULT_PASSPHRASE = "not-the-passphrase";
+      const r = await auditGh();
+      expect(r.exitCode).toBe(2);
+      expect(r.err).toContain("YAW_MCP_VAULT_PASSPHRASE does not unlock the vault: correct it, or unset it");
+    });
+
+    it("unlocked vault without the name: store it, no passphrase advice", async () => {
+      await seedVault(["other"]);
+      process.env.YAW_MCP_VAULT_PASSPHRASE = PASS;
+      const r = await auditGh();
+      expect(r.exitCode).toBe(2);
+      expect(r.err).toContain("missing or undecryptable secret refs: gh");
+      expect(r.err).toContain("Store each missing secret with `yaw-mcp secrets set <name>`");
+      expect(r.err).not.toContain("secrets unlock");
+    });
+
+    it("malformed ref: edit bundles.json, no passphrase or store advice", async () => {
+      // No passphrase and no stored secret cures a ref that does not parse;
+      // this used to get no remedy at all.
+      writeFileSync(
+        join(home, CONFIG_DIRNAME, "bundles.json"),
+        JSON.stringify({ version: 1, servers: [{ ...GH_SERVER, env: { GITHUB_TOKEN: "${secret:gh" } }] }),
+      );
+      await seedVault(["gh"]);
+      process.env.YAW_MCP_VAULT_PASSPHRASE = PASS;
+      const r = await auditGh();
+      expect(r.exitCode).toBe(2);
+      expect(r.err).toContain("malformed secret refs");
+      expect(r.err).toContain("Fix each malformed reference in the server's env in bundles.json");
+      expect(r.err).not.toContain("secrets set");
+      expect(r.err).not.toContain("secrets unlock");
+    });
+
+    it("missing and malformed refs together: both fixes, in one sentence", async () => {
+      writeFileSync(
+        join(home, CONFIG_DIRNAME, "bundles.json"),
+        JSON.stringify({
+          version: 1,
+          servers: [{ ...GH_SERVER, env: { GITHUB_TOKEN: "${secret:gh}", OTHER: "${secret:oops" } }],
+        }),
+      );
+      await seedVault(["other"]);
+      process.env.YAW_MCP_VAULT_PASSPHRASE = PASS;
+      const r = await auditGh();
+      expect(r.exitCode).toBe(2);
+      expect(r.err).toContain(
+        "Store each missing secret with `yaw-mcp secrets set <name>`, and fix each malformed reference in the server's env in bundles.json",
+      );
+    });
+
+    it("empty vault: the refusal's own fix stands, with no second copy", async () => {
+      await seedVault([]);
+      const r = await auditGh();
+      expect(r.exitCode).toBe(2);
+      expect(r.err).toContain("the vault holds no secrets yet; store each with `yaw-mcp secrets set <name>`");
+      expect(r.err).not.toContain("Store each missing secret");
+      expect(r.err).not.toContain("secrets unlock");
+    });
+  });
+
+  describe("--json failure document", () => {
+    // index.ts prints {ok:false,error,exitCode} for an argv error under --json
+    // and `call` does for every runtime failure; audit's own exits 1/2/4 wrote
+    // only to stderr, so the Yaw MCP panel parsing stdout got zero bytes.
+    async function auditJson(namespace: string): Promise<{ exitCode: number; out: string; err: string }> {
+      const io = captureIO();
+      const r = await runAudit({
+        namespace,
+        home,
+        cwd: home,
+        json: true,
+        out: io.push,
+        err: io.pushErr,
+        runner: async () => {
+          throw new Error("suite exploded");
+        },
+      });
+      return { exitCode: r.exitCode, out: io.out.join(""), err: io.err.join("") };
+    }
+
+    it("exit 1 (unknown namespace)", async () => {
+      home = makeHome([]);
+      const r = await auditJson("nope");
+      expect(r.exitCode).toBe(1);
+      const doc = JSON.parse(r.out);
+      expect(doc).toEqual({ ok: false, error: expect.stringContaining('no server named "nope"'), exitCode: 1 });
+      // The human line is unchanged on stderr, and is the document's `error`.
+      expect(r.err).toBe(`${doc.error}\n`);
+    });
+
+    it("exit 2 (the suite failed)", async () => {
+      home = makeHome([{ namespace: "ctxlint", type: "local", command: "node", args: [] }]);
+      const r = await auditJson("ctxlint");
+      expect(r.exitCode).toBe(2);
+      expect(JSON.parse(r.out)).toEqual({
+        ok: false,
+        error: 'yaw-mcp audit: compliance suite failed for "ctxlint": suite exploded',
+        exitCode: 2,
+      });
+    });
+
+    it("exit 4 (bundles.json could not be loaded)", async () => {
+      home = makeHome([]);
+      writeFileSync(join(home, CONFIG_DIRNAME, "bundles.json"), "{ not json");
+      const r = await auditJson("ctxlint");
+      expect(r.exitCode).toBe(4);
+      expect(JSON.parse(r.out)).toMatchObject({ ok: false, exitCode: 4 });
+    });
+
+    it("prints nothing extra on stdout without --json", async () => {
+      home = makeHome([]);
+      const io = captureIO();
+      const r = await runAudit({ namespace: "nope", home, cwd: home, out: io.push, err: io.pushErr });
+      expect(r.exitCode).toBe(1);
+      expect(io.out).toEqual([]);
+    });
   });
 
   it("audits a stdio server and writes the grade", async () => {
@@ -1241,12 +1421,11 @@ describe("runAudit obeys the allow/deny policy", () => {
     return { code: r.exitCode, started, err: io.err.join("") };
   }
 
+  // A blocked namespace, an identity entry and a broken policy file each have a
+  // standalone test below that asserts the same refusal with stricter text.
   it.each([
-    ["a blocked namespace", '{ "blocked": ["ssh"] }', "ssh", "not allowed by the project profile"],
     ["the same server under another namespace", '{ "blocked": ["ssh"] }', "ssh2", "command:/srv/ssh.js"],
-    ["an identity entry", '{ "blocked": ["command:/srv/ssh.js"] }', "ssh", "not allowed"],
     ["an empty allow-list", '{ "installNudge": true, "servers": [] }', "ssh", "not allowed"],
-    ["a broken policy file", "{", "ssh", "no MCP server may start"],
   ])("does not start the server for %s", async (_name, config, namespace, text) => {
     const r = await audit(config, namespace);
     expect(r.code).toBe(2);
@@ -1261,6 +1440,7 @@ describe("runAudit obeys the allow/deny policy", () => {
     // spawnGateRefusalText is the one it has to agree with).
     const r = await audit('{ "blocked": ["command:/srv/ssh.js"] }');
     expect(r.code).toBe(2);
+    expect(r.started).toBe(false);
     expect(r.err).toContain('the same server as a "blocked" entry');
     expect(r.err).toContain("Remove that blocked entry to allow it");
     expect(r.err).toContain("listing it in `servers` does not");
@@ -1270,6 +1450,8 @@ describe("runAudit obeys the allow/deny policy", () => {
   it("a plain namespace deny keeps the generic allow-list remedy", async () => {
     const r = await audit('{ "blocked": ["ssh"] }');
     expect(r.code).toBe(2);
+    expect(r.started).toBe(false);
+    expect(r.err).toContain("not allowed by the project profile");
     expect(r.err).toContain("Change `servers` or `blocked` there to allow it");
     expect(r.err).not.toContain("Remove that blocked entry");
   });
@@ -1277,6 +1459,7 @@ describe("runAudit obeys the allow/deny policy", () => {
   it("a broken policy file points at the file message, not at the lists", async () => {
     const r = await audit("{");
     expect(r.code).toBe(2);
+    expect(r.started).toBe(false);
     expect(r.err).toContain("no MCP server may start");
     expect(r.err).not.toContain("Change `servers` or `blocked` there");
   });

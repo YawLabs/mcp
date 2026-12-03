@@ -8,7 +8,7 @@ import { parseCallArgs, runCall } from "../call-cmd.js";
 import { CONFIG_DIRNAME } from "../paths.js";
 import { TransientConnectError } from "../transient-upstream.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "../types.js";
-import { ActivationError } from "../upstream.js";
+import { ActivationError, VaultPassphraseRequiredError } from "../upstream.js";
 
 const homes: string[] = [];
 
@@ -546,6 +546,42 @@ describe("runCall -- lookup failures", () => {
     expect(r.exitCode).toBe(1);
     expect(cap.errText()).toContain("Could not connect");
     expect(cap.errText()).toContain("ENOENT npx");
+  });
+
+  it("names an unloadable bundles.json instead of calling the namespace unknown", async () => {
+    // The loader answers `config: null` with the file's `path` when it settled
+    // on a bundles.json it could not use. Collapsed to an empty server list,
+    // that printed `no server named "gh"` -- a typo, to anyone reading it --
+    // while "gh" may well be configured. `audit` already split the two.
+    const home = makeHome([]);
+    const file = join(home, CONFIG_DIRNAME, "bundles.json");
+    writeFileSync(file, "{ not json");
+    const cap = capture();
+    const fake = fakeConnect({});
+    const r = await runCall({ namespace: "gh", tool: "search", home, cwd: home, connect: fake.connect, ...cap });
+    expect(r.exitCode).toBe(1);
+    expect(cap.errText()).toContain(`could not load ${file}, so "gh" cannot be looked up`);
+    expect(cap.errText()).not.toContain("no server named");
+    expect(fake.connected).toEqual([]);
+  });
+
+  it("appends the shell's fix to a vault failure: there is no in-session prompt here", async () => {
+    // The broker answers a locked vault with a prompt; a fresh shell process
+    // cannot, so the message has to say how to unlock from a shell.
+    const home = makeHome([GH]);
+    const fake = fakeConnect({
+      connectError: new VaultPassphraseRequiredError(
+        "vault locked: server env references ${secret:...} but YAW_MCP_VAULT_PASSPHRASE is not set",
+        "gh",
+        ["GITHUB_TOKEN"],
+      ),
+    });
+    const cap = capture();
+    const r = await runCall({ namespace: "gh", tool: "search", home, connect: fake.connect, ...cap });
+    expect(r.exitCode).toBe(1);
+    expect(cap.errText()).toContain(
+      "is not set. Run `yaw-mcp secrets unlock` to unlock the vault on this device, or set YAW_MCP_VAULT_PASSPHRASE.",
+    );
   });
 
   it("surfaces bundles.json loader warnings on stderr", async () => {
