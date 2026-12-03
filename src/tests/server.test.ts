@@ -512,6 +512,35 @@ describe("ConnectServer", () => {
         expect(absent).toContain(`"zzz" is not in ${BUNDLES_IN_EFFECT}.`);
       });
 
+      it("focuses on the trimmed name, so a stray space does not miss an installed server (#233)", async () => {
+        const priv = getPrivate(server);
+        priv.config = makeConfig([
+          makeServerConfig({ namespace: "gh", name: "GitHub" }),
+          makeServerConfig({ namespace: "pg", name: "Postgres" }),
+        ]);
+        priv.toolCache.set("gh", [{ name: "create_issue" }]);
+
+        const result = await priv.handleToolCall("mcp_connect_discover", { server: " gh " });
+        const text = result.content.map((c: { text?: string }) => c.text ?? "").join("\n");
+        expect(text).toContain("create_issue");
+        expect(text).not.toContain("is not in");
+        expect(text).not.toContain("Postgres");
+      });
+
+      it("re-renders after a tool list is learned or a pre-warm failure recorded inside the cache window (#233)", () => {
+        // Neither is in the memo key; both are rendered.
+        const priv = getPrivate(server);
+        priv.config = makeConfig([makeServerConfig({ namespace: "gh", name: "GitHub" })]);
+
+        expect(priv.handleDiscover().content[0].text).not.toContain("fresh_tool");
+        priv.learnToolsFrom("gh", { tools: [{ name: "fresh_tool" }], client: {} });
+        expect(priv.handleDiscover().content[0].text).toContain("fresh_tool");
+
+        expect(priv.discoverCache).not.toBeNull();
+        priv.recordPrewarmFailure("gh", "spawn failed");
+        expect(priv.discoverCache).toBeNull();
+      });
+
       it("re-renders when only the focus changes inside the cache window", () => {
         // The cache key's fourth omission bug, pre-empted: two focused calls
         // inside the 3s TTL differ in nothing else, so without focus in the key
@@ -9300,6 +9329,29 @@ describe("missing-credential elicitation", () => {
     expect(second.ok).toBe(false);
     expect(priv.server.elicitInput).toHaveBeenCalledTimes(1);
     expect(second.message).toBe('Failed to load "gh": spawn failed');
+  });
+
+  it("a decline of a prompt PRE-WARM raised spends its ask but does not latch (#233)", async () => {
+    const priv = getPrivate(server);
+    priv.config = makeConfig([makeServerConfig({ namespace: "gh", name: "GitHub" })]);
+    priv.server.getClientCapabilities = () => ({ elicitation: { form: {}, url: {} } });
+    priv.server.elicitInput = vi
+      .fn()
+      .mockResolvedValueOnce({ action: "decline" })
+      .mockResolvedValue({ action: "accept" });
+    pagesTyping(priv, { GITHUB_TOKEN: "never-typed" }, { GITHUB_TOKEN: "typed-for-the-explicit-call" });
+    vi.mocked(connectToUpstream).mockImplementation(async (cfg: UpstreamServerConfig) => {
+      if (!cfg.env?.GITHUB_TOKEN) throw missingCredential("gh", "GITHUB_TOKEN");
+      return makeConnection("gh", ["t"]);
+    });
+
+    expect((await priv.activateOne("gh", undefined, /* fromPrewarm */ true)).ok).toBe(false);
+    expect(priv.credentialElicited.has("gh")).toBe(false);
+    expect(priv.credentialPrompts.get("gh")).toBe(1);
+
+    // The user's own activate is still asked.
+    expect((await priv.activateOne("gh")).ok).toBe(true);
+    expect(priv.server.elicitInput).toHaveBeenCalledTimes(2);
   });
 
   it("defensive: a page result carrying no value latches with the empty reason, like a decline", async () => {
