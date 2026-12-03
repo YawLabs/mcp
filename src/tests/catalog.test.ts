@@ -607,7 +607,13 @@ describe("defaultFetchCatalog", () => {
     stubFetch(async () => {
       throw "string rejection";
     });
-    await expect(defaultFetchCatalog()).rejects.toThrow("string rejection");
+    // The full wrapped text, and an Error: `toThrow("string rejection")` alone
+    // is satisfied by the raw string rethrown unwrapped.
+    const rejection = defaultFetchCatalog();
+    await expect(rejection).rejects.toBeInstanceOf(Error);
+    await expect(rejection).rejects.toThrow(
+      `could not reach the Yaw MCP catalog at ${DEFAULT_CATALOG_URL} (string rejection). Check your network, then retry.`,
+    );
   });
 
   // generated_at staleness note -- the parser used to read only body.servers

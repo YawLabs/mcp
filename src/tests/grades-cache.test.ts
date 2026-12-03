@@ -152,7 +152,9 @@ describe("validateEntry -- exercised via readGradesCache", () => {
     { label: "missing grade", entry: { score: 90, gradedAt: "2026-01-01T00:00:00.000Z" } },
     { label: "invalid grade letter", entry: { grade: "E", score: 90, gradedAt: "2026-01-01T00:00:00.000Z" } },
     { label: "missing score", entry: { grade: "A", gradedAt: "2026-01-01T00:00:00.000Z" } },
-    { label: "non-finite score (NaN)", entry: { grade: "A", score: NaN, gradedAt: "2026-01-01T00:00:00.000Z" } },
+    // JSON has no NaN (JSON.stringify writes it as null), so this is the
+    // typeof-number check; the non-finite case is the raw-text test below.
+    { label: "null score", entry: { grade: "A", score: null, gradedAt: "2026-01-01T00:00:00.000Z" } },
     { label: "missing gradedAt", entry: { grade: "A", score: 90 } },
     { label: "empty gradedAt string", entry: { grade: "A", score: 90, gradedAt: "" } },
     { label: "null entry", entry: null },
@@ -173,6 +175,18 @@ describe("validateEntry -- exercised via readGradesCache", () => {
       expect(result).toEqual({});
     });
   }
+
+  it("drops a non-finite score written as raw text (1e999 parses to Infinity)", async () => {
+    // The only way a non-finite number reaches validateEntry: JSON.stringify
+    // cannot write one, but JSON.parse reads an overflowing literal as
+    // +/-Infinity. Number.isFinite drops it first; the 0-100 range check
+    // would drop it too, so this pins the outcome, not which check fires.
+    writeGradesFile(
+      synthHome,
+      '{"hi": {"grade": "A", "score": 1e999, "gradedAt": "2026-01-01T00:00:00.000Z"}, "lo": {"grade": "A", "score": -1e999, "gradedAt": "2026-01-01T00:00:00.000Z"}}',
+    );
+    expect(await readGradesCache(synthHome)).toEqual({});
+  });
 
   it("keeps entries at both ends of the 0-100 score range", async () => {
     writeGradesFile(
@@ -317,10 +331,11 @@ describe("writeGrade -- cross-process lock", () => {
     writeFileSync(lockPath(synthHome), "dead-process\n");
     const past = new Date(Date.now() - 60_000);
     utimesSync(lockPath(synthHome), past, past);
-    const started = Date.now();
-    await writeGrade("gh", VALID_ENTRY, synthHome, { lockWaitMs: 5_000 });
-    // Stolen at once -- not after sitting out the wait budget.
-    expect(Date.now() - started).toBeLessThan(2_000);
+    // Stolen, not waited out -- bounded by behaviour, not a wall-clock budget
+    // (this file runs in the contended parallel project): a wait budget four
+    // times the 30 s test timeout means a writer that waited instead of
+    // stealing times the test out, and a writer that gave up would reject.
+    await writeGrade("gh", VALID_ENTRY, synthHome, { lockWaitMs: 120_000 });
     expect(JSON.parse(readFileSync(gradesCachePath(synthHome), "utf8")).gh).toEqual(VALID_ENTRY);
     // Neither the lock nor the renamed stale copy survives the steal.
     expect(existsSync(lockPath(synthHome))).toBe(false);
@@ -384,13 +399,17 @@ describe("writeGrade -- cross-process lock", () => {
     // had closed its handle. Anyone can hold the path by then -- the restored
     // holder released and a third process took it fresh -- and the backdate
     // then aged THAT live lock toward stale, inviting the next writer to steal
-    // it. The mock lands the third process's lock in exactly that window; the
-    // backdate must reach only the file the restore itself created.
+    // it. The backdate is now fh.utimes on the handle the restore itself
+    // opened, so no path-based utimes may run at all: that is what this
+    // pins. The mock is a tripwire -- were a path-based backdate ever
+    // reintroduced, it would land a third process's lock in exactly that
+    // window, and the not.toHaveBeenCalled below fails first.
     mkdirSync(join(synthHome, CONFIG_DIRNAME), { recursive: true });
     const lock = lockPath(synthHome);
     writeFileSync(lock, "live-holder\n");
     const taken = new Date(Date.now() - 8_000);
     utimesSync(lock, taken, taken);
+    vi.mocked(utimesMock).mockClear();
     vi.mocked(utimesMock).mockImplementationOnce(async (p, a, m) => {
       rmSync(String(p), { force: true });
       writeFileSync(String(p), "third-process\n");
@@ -400,16 +419,10 @@ describe("writeGrade -- cross-process lock", () => {
     try {
       const isLive = (ageMs: number): boolean => ageMs > -5_000 && ageMs < 10_000;
       expect(await stealStaleLock(lock, isLive)).toBe(true);
-      const token = readFileSync(lock, "utf8");
-      const ageMs = Date.now() - statSync(lock).mtimeMs;
-      if (token === "third-process\n") {
-        // The third holder's lock must keep its own fresh mtime.
-        expect(ageMs).toBeLessThan(2_000);
-      } else {
-        // Or the window never opened: the restored lock under its original mtime.
-        expect(token).toBe("live-holder\n");
-        expect(Math.abs(statSync(lock).mtimeMs - taken.getTime())).toBeLessThan(1_000);
-      }
+      expect(vi.mocked(utimesMock)).not.toHaveBeenCalled();
+      // So the window never opened: the restored lock, under its original mtime.
+      expect(readFileSync(lock, "utf8")).toBe("live-holder\n");
+      expect(Math.abs(statSync(lock).mtimeMs - taken.getTime())).toBeLessThan(1_000);
     } finally {
       vi.mocked(utimesMock).mockReset();
     }

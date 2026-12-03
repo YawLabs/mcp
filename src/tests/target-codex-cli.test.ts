@@ -60,6 +60,7 @@ import {
 } from "../client-config.js";
 import { readTomlConfig } from "../client-config-toml.js";
 import { runDoctor } from "../doctor-cmd.js";
+import { escapeRegex } from "../escape-regex.js";
 import { type BundlesSummary, runInstall, runUninstall } from "../install-cmd.js";
 import {
   buildLaunchEntry,
@@ -175,11 +176,6 @@ function installThrough(
   const stored = view.normalized();
   const identical = stored !== undefined && canonicalJson(stored) === canonicalJson(entry);
   return { view, entry, identical, next: applyClientConfigEdits(view, edits, site) };
-}
-
-/** `s` as a literal inside a RegExp -- a Windows path's backslashes included. */
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** What install refused with, or "" when it did not refuse. */
@@ -2318,7 +2314,7 @@ describe("install sets Codex's startup grace at the top of config.toml", () => {
     expect(codexListRow(elsewhere, "project")[3]).toBe("installed (setting missing)");
     expect(graceNotes(elsewhere)[0]).toMatch(
       new RegExp(
-        `\`yaw-mcp install codex-cli --scope project --project-dir ${escapeRegExp(quoteArgForDisplay(projectDir) ?? projectDir)}\` adds it\\.$`,
+        `\`yaw-mcp install codex-cli --scope project --project-dir ${escapeRegex(quoteArgForDisplay(projectDir) ?? projectDir)}\` adds it\\.$`,
       ),
     );
   });

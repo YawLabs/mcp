@@ -284,12 +284,18 @@ describe("LearningStore", () => {
       expect(store.get("overcount")).toEqual({ dispatched: 3, succeeded: 3, lastUsedAt: 10 });
     });
 
-    it("round-tripping an empty store produces an empty store", () => {
+    it("round-tripping an empty store produces an empty store, replacing what was there", () => {
       const store = new LearningStore();
       const snapshot = store.exportSnapshot();
+      expect(snapshot).toEqual({});
+      // The target is NOT fresh: a load that skipped the empty snapshot (or
+      // merged rather than replaced) would leave this row standing.
       const store2 = new LearningStore();
+      store2.recordOutcome("stale", 1);
+      expect(store2.get("stale")).toBeDefined();
       store2.loadSnapshot(snapshot);
-      expect(store2.get("anything")).toBeUndefined();
+      expect(store2.get("stale")).toBeUndefined();
+      expect(store2.exportSnapshot()).toEqual({});
     });
   });
 

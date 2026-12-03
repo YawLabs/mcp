@@ -413,10 +413,16 @@ describe("routing on a real 21-server install", () => {
       }
       return { top1, top5 };
     };
-    // Every label is a real upstream name in the bundled lists.
-    const bundledNames = new Set(SERVERS.flatMap((s) => s.tools.map((t) => t.name)));
-    for (const names of Object.values(BUNDLED_TOOL_LABELS)) {
-      expect(names.some((n) => bundledNames.has(n))).toBe(true);
+    // Every label -- each one of a multi-label entry, not just one -- is a
+    // real tool of one of that item's expect_servers. Checked against any
+    // server's list, a typo in a second label (or a name another server
+    // owns) passed and only quietly lowered the reachable top-1/top-5.
+    for (const [id, names] of Object.entries(BUNDLED_TOOL_LABELS)) {
+      const exp = ITEMS.find((i) => i.id === id)?.expect_servers ?? [];
+      const owned = new Set(
+        SERVERS.filter((s) => exp.includes(s.namespace)).flatMap((s) => s.tools.map((t) => t.name)),
+      );
+      for (const n of names) expect(owned.has(n), `${id}: ${n}`).toBe(true);
     }
     expect(count(FIXTURE)).toEqual({ top1: 0, top5: 0 });
     const withBundled = count(SERVERS);

@@ -25,6 +25,7 @@ import {
 import { bundlesFileHint } from "./bundles-hint.js";
 import { isCredentialEnvName } from "./credentials.js";
 import { defaultRuntime } from "./default-runtime.js";
+import { escapeRegex } from "./escape-regex.js";
 import { gitEntryBuilt } from "./git-build-state.js";
 import { stripInternalSecretsFromEnv } from "./internal-secret-env.js";
 import { log } from "./logger.js";
@@ -1369,14 +1370,12 @@ export function redactSecretsInOutput(text: string, env: Record<string, string>)
     if (v.length < SECRET_MATCH_MIN_LENGTH) continue;
     // Skip values that are themselves an unresolved ${secret:...} literal.
     if (isUnresolvedSecretRef(v)) continue;
-    // Escape regex metacharacters in the secret value.
-    const escaped = v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     // A replacer FUNCTION, not a replacement string: String.replace expands
     // $&, $` and $' inside a string replacement, and k is an env key or an
     // HTTP header name from config (`$` and `&` are both legal in a header
     // name), so a key like `X-$&` would paste the matched secret straight
     // back into the marker.
-    out = out.replace(new RegExp(escaped, "g"), () => `***${k}***`);
+    out = out.replace(new RegExp(escapeRegex(v), "g"), () => `***${k}***`);
   }
   // Catch unresolved literals too (defense in depth). The shared SECRET_REF_RE,
   // not a local copy, so a widened name class is masked here as well; passing
