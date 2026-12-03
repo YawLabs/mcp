@@ -90,8 +90,15 @@ function getPrivate(server: ConnectServer) {
 // appends to ~/.yaw-mcp/foundry.jsonl under the real home whenever the opt-in
 // YAW_MCP_FOUNDRY is exported. Pin it off for every test in the file, so a
 // shell that has it set does not get this file's intents in its eval corpus.
+// The routing knobs are pinned to their defaults for the same reason: an
+// exported YAW_MCP_ROUTE_EFFORT=off changes the tiebreak, YAW_MCP_AUTO_ACTIVATE=0
+// turns off every Auto-loaded path, and YAW_MCP_SERVER_CAP (read by the
+// constructor) moves the budget the cap tests are built around.
 beforeEach(() => {
   vi.stubEnv("YAW_MCP_FOUNDRY", "");
+  vi.stubEnv("YAW_MCP_ROUTE_EFFORT", "");
+  vi.stubEnv("YAW_MCP_AUTO_ACTIVATE", "");
+  vi.stubEnv("YAW_MCP_SERVER_CAP", "");
 });
 
 afterEach(() => {
@@ -425,7 +432,8 @@ describe("handleDispatch", () => {
     // the second activation returns capped:true. Since something DID load,
     // isError must be undefined (not true) -- same rule as handleActivate.
     const priv = getPrivate(server);
-    // Pre-load one server to fill the cap (serverCap = 1 for this test).
+    // serverCap = 1: the first winner's load fills the cap, so the second
+    // winner's activation is refused by it.
     priv.serverCap = 1;
     const ghConfig = makeServerConfig({
       id: "gh-id",
@@ -450,6 +458,9 @@ describe("handleDispatch", () => {
     // At least one loaded (gh), one refused (slack) -- isError must be undefined.
     expect(result.isError).toBeUndefined();
     expect(result.content[0].text).toMatch(/Loaded "gh"/);
+    // The refusal half: only gh was spawned, and slack's line carries the cap.
+    expect(connectToUpstream).toHaveBeenCalledTimes(1);
+    expect(result.content[0].text).toMatch(/^slack \(score [0-9.]+\): .*1-server concurrent cap/m);
   });
 
   it("ALL winners are cap-refused and nothing loads -- isError true", async () => {
@@ -626,7 +637,7 @@ describe("handleDiscoverWithAutoWarm", () => {
     expect(result.content[0].text).not.toContain("Auto-loaded");
   });
 
-  it("does not auto-activate on an ambiguous query (top score below threshold)", async () => {
+  it("does not auto-activate when nothing matches", async () => {
     const priv = getPrivate(server);
     priv.config = {
       configVersion: "v1",
@@ -637,6 +648,29 @@ describe("handleDiscoverWithAutoWarm", () => {
     };
     // Query has no tokens that match anything — ranked[] empty → fallback
     const result = await priv.handleDiscoverWithAutoWarm("xyzzy");
+    expect(vi.mocked(connectToUpstream)).not.toHaveBeenCalled();
+    expect(result.content[0].text).not.toContain("Auto-loaded");
+  });
+
+  it("does not auto-activate when two candidates are too close to call", async () => {
+    const priv = getPrivate(server);
+    priv.config = {
+      configVersion: "v1",
+      servers: [
+        makeServerConfig({ id: "gh-id", namespace: "gh", name: "GitHub", description: "Issues" }),
+        makeServerConfig({ id: "gl-id", namespace: "gl", name: "GitLab", description: "Issues" }),
+      ],
+    };
+    vi.mocked(connectToUpstream).mockImplementation(async (cfg: UpstreamServerConfig) =>
+      makeConnection(cfg.namespace, [{ name: "create_issue" }]),
+    );
+    // Both clear AUTO_ACTIVATE_MIN_SCORE_BM25, but 5.0 / 4.5 is under
+    // AUTO_ACTIVATE_MARGIN_BM25, so neither dominates.
+    priv.rankIntentCandidates = async () => [
+      { namespace: "gh", score: 5.0 },
+      { namespace: "gl", score: 4.5 },
+    ];
+    const result = await priv.handleDiscoverWithAutoWarm("issues");
     expect(vi.mocked(connectToUpstream)).not.toHaveBeenCalled();
     expect(result.content[0].text).not.toContain("Auto-loaded");
   });

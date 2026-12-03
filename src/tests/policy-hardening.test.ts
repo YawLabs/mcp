@@ -809,6 +809,8 @@ describe("the broker applies the policy on every path to an upstream", () => {
     const text = priv.handleHealth().content[0].text;
     expect(text).toContain(`POLICY ERROR: ${message}`);
     expect(text).not.toContain(`POLICY WARNING: ${message}`);
+    // Once, under any prefix.
+    expect(text.indexOf(message)).toBe(text.lastIndexOf(message));
     // A genuine warning (never an error) still prints alongside.
     priv.profile = {
       path: "/cfg/config.json",

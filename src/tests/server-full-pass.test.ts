@@ -67,6 +67,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(connectToUpstream).mockReset();
   vi.mocked(disconnectFromUpstream).mockReset();
+  // Pin pre-warm ON. prewarmDormantServers returns at once under the
+  // documented YAW_MCP_PREWARM=0 opt-out, so an ambient shell carrying it
+  // would turn this file's no-spawn cases green with nothing exercised.
+  vi.stubEnv("YAW_MCP_PREWARM", "1");
   server = new ConnectServer();
   priv = server as any;
   // No real 1 s sleep before the single activation retry.
@@ -75,6 +79,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await server.shutdown();
+  vi.unstubAllEnvs();
 });
 
 describe("overlapping teardowns of one connection", () => {

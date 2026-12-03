@@ -87,6 +87,11 @@ beforeEach(() => {
   // read green rather than red. isAutoActivateEnabled() re-reads the env per
   // call, so stubbing here covers every case in the file.
   vi.stubEnv("YAW_MCP_AUTO_ACTIVATE", "1");
+  // Pin pre-warm ON on the same argument: prewarmDormantServers returns at
+  // once under YAW_MCP_PREWARM=0, and the teardown-safety cases' load-bearing
+  // assertions are negatives (`activate` not called) that would then pass
+  // with nothing exercised.
+  vi.stubEnv("YAW_MCP_PREWARM", "1");
   server = new ConnectServer();
   priv = getPrivate(server);
 });

@@ -396,8 +396,9 @@ function namespacesOf(priv: any): string[] {
 /**
  * Run `fn` with stderr captured, and hand back the JSON log lines logger.ts
  * wrote while it ran (one object per line; a non-JSON line comes back as
- * `{ raw }`). LOG_LEVEL is pinned blank for the duration so a developer
- * running with LOG_LEVEL=warn does not silence the info line under test.
+ * `{ raw }`). LOG_LEVEL and YAW_MCP_LOG_LEVEL (which outranks it,
+ * logger.ts resolveLogLevel) are pinned blank for the duration so a developer
+ * running with either set to warn does not silence the info line under test.
  */
 async function captureLogs<T>(fn: () => Promise<T>): Promise<{ result: T; logs: Array<Record<string, unknown>> }> {
   const written: string[] = [];
@@ -406,6 +407,7 @@ async function captureLogs<T>(fn: () => Promise<T>): Promise<{ result: T; logs: 
     return true;
   }) as never);
   vi.stubEnv("LOG_LEVEL", "");
+  vi.stubEnv("YAW_MCP_LOG_LEVEL", "");
   try {
     const result = await fn();
     const logs = written
@@ -604,11 +606,12 @@ describe("ConnectServer.start() — serves before it loads", () => {
       onmessage?: (msg: unknown) => void;
     };
 
-    const sentAt = performance.now();
     transport.onmessage?.({ jsonrpc: "2.0", id: "d1", method: "server/discover", params: { _meta: MODERN_META } });
     transport.onmessage?.({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: MODERN_META } });
-    await vi.waitFor(() => expect(replyTo(transport, "d1")).toBeDefined(), { timeout: 1000, interval: 5 });
-    expect(performance.now() - sentAt).toBeLessThan(1000);
+    // The load is held on loadGate until releaseLoad() below, so any reply
+    // here was sent while start() was still loading -- no wall-clock budget
+    // needed (one measured against a contended parallel worker only flakes).
+    await vi.waitFor(() => expect(replyTo(transport, "d1")).toBeDefined(), { timeout: 5000, interval: 5 });
     const discover = replyTo(transport, "d1")?.result as Record<string, unknown>;
     expect(discover.supportedVersions).toEqual(["2026-07-28"]);
     expect(discover.instructions).toBe(SERVER_INSTRUCTIONS);

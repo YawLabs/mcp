@@ -70,6 +70,10 @@ beforeEach(() => {
   // Reset implementations too: a Once value a failing test never consumed
   // must not leak into the next one.
   vi.mocked(connectToUpstream).mockReset();
+  // Pin pre-warm ON. prewarmDormantServers returns at once under the
+  // documented YAW_MCP_PREWARM=0 opt-out, so an ambient shell carrying it
+  // would turn this file's no-spawn cases green with nothing exercised.
+  vi.stubEnv("YAW_MCP_PREWARM", "1");
   server = new ConnectServer();
   priv = server as any;
   // No real 1 s sleep before the single activation retry.
@@ -78,6 +82,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await server.shutdown();
+  vi.unstubAllEnvs();
 });
 
 describe("toolCacheConfigKey", () => {
@@ -286,7 +291,7 @@ describe("persisted pre-warm failures", () => {
     expect(priv.exportPrewarmFailures().gh?.message).toBe("elicitation transport closed");
   });
 
-  it("a spawn-gate refusal (disabled entry) is not banked as a failure either", async () => {
+  it("activateOne marks a spawn-gate refusal (disabled entry) as refused, without spawning", async () => {
     const cfg = makeServerConfig({ isActive: false });
     priv.config = { servers: [cfg], configVersion: "v1" };
 
@@ -295,5 +300,33 @@ describe("persisted pre-warm failures", () => {
     expect(result.ok).toBe(false);
     expect(result.refused).toBe(true);
     expect(connectToUpstream).not.toHaveBeenCalled();
+  });
+
+  // The sweep's own spawnGatePasses filter normally keeps a refused server out
+  // of the candidates; stubbing it open models the floor tightening between
+  // the snapshot and the activation, so the refusal reaches the sweep's
+  // `!result.ok` branches -- the code that decides what to bank.
+  it.each([
+    ["a cold learn", undefined],
+    ["a background revalidation", 8],
+  ])("a spawn-gate refusal during %s is not banked as a failure", async (_label, ageDays) => {
+    vi.stubEnv("YAW_MCP_MIN_COMPLIANCE", "B");
+    const cfg = makeServerConfig({ complianceGrade: "F" });
+    priv.config = { servers: [cfg], configVersion: "v1" };
+    if (ageDays !== undefined) {
+      priv.hydrateToolCache({
+        gh: {
+          tools: [{ name: "get_me" }],
+          learnedAt: Date.now() - ageDays * 24 * 60 * 60 * 1000,
+          configKey: toolCacheConfigKey(cfg),
+        },
+      });
+    }
+    priv.spawnGatePasses = () => true;
+
+    await priv.prewarmDormantServers();
+
+    expect(connectToUpstream).not.toHaveBeenCalled();
+    expect(priv.exportPrewarmFailures()).toEqual({});
   });
 });
