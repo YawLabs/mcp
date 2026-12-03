@@ -1506,6 +1506,25 @@ describe("secrets rotate and the recovery slot", () => {
     expect(readFileSync(vaultPath(home), "utf8")).toBe(before);
   });
 
+  it("a MALFORMED recovery slot: rotate drops it with the notice and the audit event, not silently", async () => {
+    await seedV3(true);
+    // Damage the slot so loadVault keeps it as-is ("recovery-malformed").
+    const file = JSON.parse(readFileSync(vaultPath(home), "utf8"));
+    file.keyslots.recovery.kdf = "not-hkdf";
+    writeFileSync(vaultPath(home), JSON.stringify(file));
+    expect(recoveryStatus(await onDisk()).state).toBe("malformed");
+    const r = await runSecrets(
+      { action: "rotate", passphrase: PASS, newPassphrase: NEW_PASS, home, io: noTerminal(), env: {}, json: true },
+      io,
+    );
+    expect(r.exitCode).toBe(0);
+    expect(JSON.parse(outText())).toMatchObject({ ok: true, rotated: true, recovery: "none" });
+    expect(errJson().map((l) => l.warning)).toEqual(["recovery-malformed", "vault-rotated", "recovery-dropped"]);
+    expect(errJson()[2]).toMatchObject({ malformed: true });
+    expect(auditKinds()).toEqual(["vault-rekeyed", "recovery-removed"]);
+    expect(recoveryStatus(await onDisk()).state).toBe("none");
+  });
+
   it("a vault without a code rotates off a terminal as before", async () => {
     await seedV3(false);
     const r = await runSecrets(

@@ -7,7 +7,7 @@
 
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { ANSWER_EOF, CANCELLED, NO_ECHO, readAnswerFromTTY, readLineFromTTY } from "../tty-reader.js";
+import { ANSWER_EOF, CANCELLED, MULTI_LINE, NO_ECHO, readAnswerFromTTY, readLineFromTTY } from "../tty-reader.js";
 
 /** Minimal controllable fake of a TTY ReadStream. Each `resume()` (one per
  *  prompt) flushes the next queued chunk to the registered "data" listener on
@@ -145,11 +145,35 @@ describe("readLineFromTTY -- control bytes and echo", () => {
     expect(text()).toBe("Vault passphrase: \n");
   });
 
-  it("drops other control bytes, keeping a Tab only when keepTab is set", async () => {
+  it("drops other control bytes, keeping a Tab only at the secret-value prompt", async () => {
     const dropped = new FakeTTYStdin(["a\tb\x01c\n"]);
     expect(await readLineFromTTY(asStream(dropped), fakeStdout().stream)).toBe("abc");
     const kept = new FakeTTYStdin(["a\tb\x01c\n"]);
     expect(await readLineFromTTY(asStream(kept), fakeStdout().stream, "v: ", false, true)).toBe("a\tbc");
+  });
+
+  it("the secret-value prompt refuses a multi-line paste and drops the rest of it", async () => {
+    const stdin = new FakeTTYStdin(["-----BEGIN KEY-----\nMIIB\n-----END KEY-----\n", "next\n"]);
+    expect(await readLineFromTTY(asStream(stdin), fakeStdout().stream, "v: ", false, true)).toBe(MULTI_LINE);
+    // Nothing of the paste was handed back for the next prompt to answer with.
+    expect(stdin.queued).toEqual(["next\n"]);
+  });
+
+  it("the secret-value prompt refuses a paste of CR-separated lines too", async () => {
+    const stdin = new FakeTTYStdin(["line1\r\nline2\r\n"]);
+    expect(await readLineFromTTY(asStream(stdin), fakeStdout().stream, "v: ", false, true)).toBe(MULTI_LINE);
+  });
+
+  it("the secret-value prompt takes a value followed only by blank lines, and drops them", async () => {
+    const stdin = new FakeTTYStdin(["ghp_abc\r\n\r\n"]);
+    expect(await readLineFromTTY(asStream(stdin), fakeStdout().stream, "v: ", false, true)).toBe("ghp_abc");
+    expect(stdin.pending).toBe(0);
+  });
+
+  it("other prompts still re-buffer what follows the Enter", async () => {
+    const stdin = new FakeTTYStdin(["pass\nvalue\n"]);
+    expect(await readLineFromTTY(asStream(stdin), fakeStdout().stream)).toBe("pass");
+    expect(stdin.queued).toEqual(["value\n"]);
   });
 
   it("an echo read drops C1 and bidi controls too, so none is written back to the terminal", async () => {

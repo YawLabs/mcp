@@ -45,11 +45,23 @@ export type NoEcho = typeof NO_ECHO;
 export const ANSWER_EOF: unique symbol = Symbol("yaw-mcp:answer-eof");
 export type AnswerEof = typeof ANSWER_EOF;
 
+/** Returned by the secret-VALUE read (readLineFromTTY with `secretValue`)
+ *  when the Enter that ended the line was followed by more input in the same
+ *  read -- a multi-line paste (a PEM key, a wrapped token). The prompt takes
+ *  one line, so storing what came before the first line break would keep a
+ *  truncated secret behind a success message. secrets-cmd refuses instead and
+ *  points at --stdin. The rest of the paste is dropped, never re-buffered: it
+ *  is part of the secret, and the next prompt must not take it as an answer.
+ *  Detected per read only: a paste the terminal delivers across two reads
+ *  arrives after the line has settled, and is not seen here. */
+export const MULTI_LINE: unique symbol = Symbol("yaw-mcp:value-multi-line");
+export type MultiLine = typeof MULTI_LINE;
+
 /** Control bytes the raw-mode reader reacts to. Spelled as escapes: the
  *  literal bytes are invisible in an editor and get mangled by tooling. */
 const CTRL_C = "\x03"; // ETX -- cancel the whole command
 const CTRL_D = "\x04"; // EOT -- cancel this entry (resolves as an empty one)
-const TAB = "\x09"; // HT -- kept only at the secret-value prompt (keepTab)
+const TAB = "\x09"; // HT -- kept only at the secret-value prompt (secretValue)
 const DEL = "\x7f"; // what most terminals send for Backspace
 const ESC = "\x1b"; // opens a key sequence (arrow, Alt chord) -- never input
 
@@ -79,9 +91,10 @@ const DISPLAY_CONTROL_RE = new RegExp(DISPLAY_CONTROL_SOURCE);
  *  line-buffered: its answer was going to be shown anyway, and the terminal
  *  echoes it there, so the reader writes nothing back but the prompt.
  *
- *  `keepTab` (no-echo reads only) buffers a Tab instead of dropping it with
- *  the other control bytes; only the secret-value prompt sets it -- see the
- *  drop below. */
+ *  `secretValue` (no-echo reads only) marks the secret-value prompt, the one
+ *  read that buffers a Tab instead of dropping it with the other control
+ *  bytes (see the drop below) and that resolves MULTI_LINE rather than the
+ *  first line of a multi-line paste. */
 export function readLineFromTTY(
   stdin: NodeJS.ReadStream,
   stdout: NodeJS.WritableStream,
@@ -93,16 +106,22 @@ export function readLineFromTTY(
   stdout: NodeJS.WritableStream,
   prompt?: string,
   echo?: false,
-  keepTab?: boolean,
 ): Promise<string | Cancelled | NoEcho>;
+export function readLineFromTTY(
+  stdin: NodeJS.ReadStream,
+  stdout: NodeJS.WritableStream,
+  prompt: string,
+  echo: false,
+  secretValue: boolean,
+): Promise<string | Cancelled | NoEcho | MultiLine>;
 export function readLineFromTTY(
   stdin: NodeJS.ReadStream,
   stdout: NodeJS.WritableStream,
   prompt = "Vault passphrase: ",
   echo = false,
-  keepTab = false,
-): Promise<string | Cancelled | NoEcho> {
-  return readLine(stdin, stdout, prompt, echo, keepTab).then((value) => (value === ANSWER_EOF ? "" : value));
+  secretValue = false,
+): Promise<string | Cancelled | NoEcho | MultiLine> {
+  return readLine(stdin, stdout, prompt, echo, secretValue).then((value) => (value === ANSWER_EOF ? "" : value));
 }
 
 /** Streams whose last read submitted on a \r that was the FINAL byte of its
@@ -154,9 +173,9 @@ function readLine(
   stdout: NodeJS.WritableStream,
   prompt: string,
   echo: boolean,
-  keepTab: boolean,
-): Promise<string | Cancelled | NoEcho | AnswerEof> {
-  return new Promise<string | Cancelled | NoEcho | AnswerEof>((resolve, reject) => {
+  secretValue: boolean,
+): Promise<string | Cancelled | NoEcho | AnswerEof | MultiLine> {
+  return new Promise<string | Cancelled | NoEcho | AnswerEof | MultiLine>((resolve, reject) => {
     // The entry is collected as JS strings, one per character, and joined at
     // the end. JS strings are immutable and garbage-collected: none of these
     // (nor the joined passphrase handed to the caller) can be zeroed, so a
@@ -234,7 +253,7 @@ function readLine(
     // (onEnd). `endedOnCr` marks a submit on a \r that was the last byte of
     // its chunk (see crAwaitingLf).
     let settled = false;
-    const finish = (value: string | Cancelled | AnswerEof, endedOnCr = false): void => {
+    const finish = (value: string | Cancelled | AnswerEof | MultiLine, endedOnCr = false): void => {
       if (settled) return;
       settled = true;
       try {
@@ -354,6 +373,15 @@ function readLine(
             if (text[consumed] === "\n") consumed += 1;
             else endedOnCr = consumed === text.length && held.length === 0;
           }
+          // The secret-value prompt: more input after this Enter, in the same
+          // read, is a multi-line paste (see MULTI_LINE). Blank lines alone
+          // are not: a copied token often carries a trailing newline or two,
+          // and those are dropped with nothing lost. Either way the rest is
+          // not re-buffered for the next prompt.
+          if (secretValue && (consumed < text.length || held.length > 0)) {
+            finish(/^[\r\n]*$/.test(text.slice(consumed)) && held.length === 0 ? chunks.join("") : MULTI_LINE);
+            return;
+          }
           finishAndRebuffer(chunks.join(""), endedOnCr);
           return;
         }
@@ -387,14 +415,17 @@ function readLine(
         // Everything else meaningful (\n \r ^C ^D \b ESC) is handled above.
         // The echo reads go further, just below: C0 is not the whole set a
         // terminal acts on.
-        // The one byte kept is a Tab at the secret-VALUE prompt (keepTab): a
+        // The one byte kept is a Tab at the secret-VALUE prompt (secretValue): a
         // pasted token can carry one, and dropping it stored a different
         // secret behind a green "Stored secret", with nothing on the no-echo
         // line to show it (a piped value always kept it). The passphrase
         // prompts still drop it, deliberately: a vault created by typing a
         // Tab there is keyed under the Tab-less string, and keeping the byte
-        // now would stop the same keystrokes opening that vault.
-        if (ch < " " && !(keepTab && ch === TAB)) continue;
+        // now would stop the same keystrokes opening that vault. The env var
+        // and the in-session page take a passphrase verbatim, so the CLI
+        // refuses a NEW one holding a control character instead (see
+        // normalizePassphrase in secrets-crypto.ts for the whole rule).
+        if (ch < " " && !(secretValue && ch === TAB)) continue;
         // An ECHO read also drops the rest of the display-control class: the
         // C1 block (U+009B is an 8-bit CSI, so a pasted one opens a sequence
         // the terminal runs when it is written back) and the zero-width and

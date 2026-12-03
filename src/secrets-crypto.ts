@@ -210,9 +210,35 @@ export function copyKey(key: Buffer): Buffer {
  *  second one reports "wrong passphrase for this vault" with nothing to point
  *  at. NFC is the interchange default, so that is the form the key is derived
  *  from. Exported so unlock() can retry the UN-normalized bytes for a vault
- *  created before this existed under a decomposed passphrase. */
+ *  created before this existed under a decomposed passphrase.
+ *
+ *  NFC is the ONLY change made here, on every surface: the env var, the
+ *  in-session page and the terminal prompt all hand their string to this
+ *  function as they got it. What differs is what each surface can CARRY. The
+ *  terminal prompt (tty-reader.ts) drops C0 control characters, Tab included,
+ *  and takes DEL as Backspace, so a passphrase holding one can be supplied
+ *  through the env or the page but never typed -- and stripping them here
+ *  instead would re-key every vault already created under one from the env.
+ *  So the rule sits at creation: a NEW passphrase containing one is refused
+ *  (hasUntypeableChar, checked by secrets-cmd wherever a passphrase is
+ *  chosen), and every vault this build creates opens from every surface. Two
+ *  older cases stay as they were: a vault created from such an env value
+ *  opens from the env and the page only, and one created by PASTING such a
+ *  string at the prompt is keyed without those characters, so the env and the
+ *  page need it without them too. */
 export function normalizePassphrase(passphrase: string): string {
   return passphrase.normalize("NFC");
+}
+
+/** True iff `passphrase` holds a character the terminal prompt cannot deliver
+ *  (see normalizePassphrase) -- C0 (U+0000-U+001F, Tab included) or DEL --
+ *  so a vault keyed under it could never be unlocked by typing it. */
+export function hasUntypeableChar(passphrase: string): boolean {
+  for (let i = 0; i < passphrase.length; i++) {
+    const code = passphrase.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
 }
 
 /** Derive a 32-byte key from a passphrase + salt via scrypt.
