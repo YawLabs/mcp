@@ -1337,8 +1337,8 @@ export function buildLaunchEntry(opts: BuildLaunchEntryOptions): LaunchEntry {
  * Pure string work on both separators. Case is folded ONLY where the
  * filesystem folds it -- `platform` is win32 (drive-letter case differs
  * between `process.cwd()` and a resolved module path, so an exact compare
- * missed the common case there). The same policy as heal's `norm` and
- * uninstall's `samePathKey`, and for the same reason: Linux and a
+ * missed the common case there). The same policy as heal's `norm`, and for
+ * the same reason: Linux and a
  * case-sensitive APFS volume keep `/opt/Yaw` and `/opt/yaw` apart, so folding
  * there would call two trees one. `platform` is the path SEMANTICS of the
  * machine answering, never the `--os` preview knob; it defaults to this

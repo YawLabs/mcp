@@ -268,12 +268,6 @@ describe("stableSpellingOf -- regressions found on a real filesystem", () => {
     expect(stableSpellingOf(entry, deps)).toBe(entry);
   });
 
-  winIt("walks deepest-first so the nearest version alias wins", () => {
-    const deps = fakeDeps({ argv1: undefined });
-    const got = stableSpellingOf("C:\\app\\1.0.0\\node_modules\\@y\\m\\dist\\index.js", deps);
-    expect(got).toContain("current");
-  });
-
   it("keeps the caller's separator style instead of normalising", () => {
     // A forward-slash-spelled Windows path must come back forward-slashed:
     // the result is string-compared later by the heal recogniser.

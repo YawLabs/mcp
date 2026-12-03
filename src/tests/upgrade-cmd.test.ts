@@ -498,6 +498,22 @@ describe("refineInstallMethod", () => {
     ).toBe("local-node-modules");
   });
 
+  it("leaves a copy nested under ANOTHER global package local, in both layouts", async () => {
+    // A dependency of some other global package sits under npm's prefix too,
+    // but it is not this package's own global entry. Read as global-npm,
+    // detectRunningInstallPrefix takes the last node_modules segment and
+    // `upgrade --run` installs `-g --prefix <prefix>/lib/node_modules/foo` --
+    // a stray lib/ + bin/ tree inside foo's package directory.
+    for (const nested of [
+      "/custom/prefix/lib/node_modules/foo/node_modules/@yawlabs/mcp/dist/index.js",
+      "/custom/prefix/node_modules/foo/node_modules/@yawlabs/mcp/dist/index.js",
+    ]) {
+      expect(await refineInstallMethod("local-node-modules", nested, async () => "/custom/prefix"), nested).toBe(
+        "local-node-modules",
+      );
+    }
+  });
+
   it("skips refinement for unambiguous methods and when npm doesn't answer", async () => {
     let probed = false;
     const probe = async () => {
@@ -920,7 +936,7 @@ describe("UPGRADE_COMMANDS -- the one whitelist every spawn surface derives from
       currentVersion: "0.40.0",
       argvPath: `${prefix}/lib/node_modules/@yawlabs/mcp/dist/index.js`,
       fetchLatest: async () => "0.45.0",
-      oamProbe: oamProbe(false, "0.13.1"),
+      oamProbe: oamProbe(false, bumpPatch(MIN_OAM_VERSION)),
       platform: "linux",
       runningPrefix: () => prefix,
       json: true,
@@ -945,6 +961,14 @@ describe("UPGRADE_COMMANDS -- the one whitelist every spawn surface derives from
 });
 
 describe("runUpgrade", () => {
+  // The VITEST-guard test below stubs fetch; vitest.config.ts sets no
+  // unstubGlobals, so without this the 9.9.9 registry stand-in stayed installed
+  // for every later test in the file, and one that reached the default fetch
+  // would get that answer instead of failing.
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   it("prints Current/Latest and flags already-up-to-date", async () => {
     const io = captureIO();
     const r = await runUpgrade({
@@ -961,6 +985,27 @@ describe("runUpgrade", () => {
     expect(out).toContain("Install: global-npm");
     expect(out).toContain("latest version");
     expect(out).toContain("OK:");
+  });
+
+  it("never tells an unbuilt 'dev' copy it is on the latest version -- its staleness is unknown", async () => {
+    // buildUpgradePlan calls "dev" not-stale because it cannot be compared;
+    // the prose used to turn that into "You're on the latest version".
+    const io = captureIO();
+    const r = await runUpgrade({
+      currentVersion: "dev",
+      argvPath: "/home/jeff/yaw/yaw-mcp/dist/index.js",
+      fetchLatest: async () => "0.45.0",
+      oamProbe: oamProbe(false, bumpPatch(MIN_OAM_VERSION)),
+      out: io.push,
+      err: io.pushErr,
+    });
+    expect(r.exitCode).toBe(0);
+    const out = io.out.join("\n");
+    expect(out).toContain("Current: dev");
+    expect(out).toContain("cannot be compared with a release");
+    expect(out).toContain("  git pull && npm run build");
+    expect(out).not.toContain("latest version");
+    expect(out).not.toContain("OK:");
   });
 
   it("under VITEST, the DEFAULT registry probe never touches the network (help says VITEST disables it)", async () => {
@@ -2330,9 +2375,15 @@ describe("runUpgrade", () => {
         argvPath: "/usr/lib/node_modules/@yawlabs/mcp/dist/index.js",
         fetchLatest: async () => "0.45.0",
         // VITEST="" lifts every isTestSandbox gate, not just the probe's:
-        // inject the prefix and SEA checks so they do not read this machine.
+        // inject the prefix, SEA and bundled-pin checks so they do not read
+        // this machine. The pin matters here -- a global method reads it
+        // before the registry probe, and a real bundled-pin.json (a machine
+        // running Yaw Terminal) would make the copy match the pin, so the
+        // version line reads "matches ... bundles" and the exit code is 0
+        // instead of the stale 1 this test pins.
         runningPrefix: async () => null,
         isSea: () => false,
+        bundledPin: async () => null,
         out: io.push,
         err: io.pushErr,
       });

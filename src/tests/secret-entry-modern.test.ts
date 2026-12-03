@@ -643,16 +643,28 @@ describe("the requestState round trip, on the wire", () => {
     needsGithubToken();
     const raw = await connectRaw([serverConfig("gh")]);
     const first = await raw.request("tools/call", CALL);
-    const [v, , mac] = (first.result.requestState as string).split(".");
-    const forged = `${v}.${Buffer.from(JSON.stringify({ p: { pageId: "x", argsDigest: "y" }, exp: 9e9 })).toString("base64url")}.${mac}`;
+    // The genuine payload -- the real pageId and the digest of THIS call --
+    // with only the expiry pushed out, under the old MAC. Everything the
+    // handler itself checks still matches, so the signature is the only thing
+    // left that can refuse it.
+    const [v, body, mac] = (first.result.requestState as string).split(".");
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    payload.exp += 3600;
+    const forged = `${v}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.${mac}`;
+    const launches = vi.mocked(connectToUpstream).mock.calls.length;
 
     const res = await raw.request("tools/call", {
       ...CALL,
-      inputResponses: { [SECRET_KEY]: { action: "accept" } },
+      inputResponses: { [SECRET_KEY]: { action: "decline" } },
       requestState: forged,
     });
 
     expect(res.error?.code).toBe(-32602);
+    expect(res.error?.message).not.toContain("different tool call");
+    // Refused before the handler ran: the ask is still open and nothing
+    // was launched on the strength of the forged answer.
+    expect(raw.priv.secretAsks.size).toBe(1);
+    expect(vi.mocked(connectToUpstream).mock.calls.length).toBe(launches);
   });
 
   it("answers a replay of a redeemed requestState with a refusal, not a second answer", async () => {
@@ -672,5 +684,140 @@ describe("the requestState round trip, on the wire", () => {
     const replay = await raw.request("tools/call", declined);
     expect(replay.result.isError).toBe(true);
     expect(text(replay.result)).toContain("no longer open");
+  });
+});
+
+// --- #233 follow-ups ------------------------------------------------------------
+
+describe("an explicit activate that joins pre-warm's attempt (#233)", () => {
+  it("is asked on its own request when pre-warm's attempt stopped at a prompt it could not carry", async () => {
+    // Pre-warm's first spawn is held open until the explicit call has joined
+    // it, the window a first activate of a 2026-07-28 session commonly lands in.
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let spawns = 0;
+    vi.mocked(connectToUpstream).mockImplementation((async (config: UpstreamServerConfig) => {
+      if (spawns++ === 0) await gate;
+      if (!config.env?.GITHUB_TOKEN) throw new Error("GITHUB_TOKEN is required");
+      return fakeConnection(config);
+    }) as unknown as typeof connectToUpstream);
+    const h = await connectClient({
+      servers: [serverConfig("gh")],
+      onElicit: async (params) => {
+        await submitPage(params.url as string, { GITHUB_TOKEN: "tok-joined" });
+        return { action: "accept" };
+      },
+    });
+    await h.client.listTools();
+
+    const prewarm = h.priv.activateOne("gh", undefined, /* fromPrewarm */ true);
+    const explicit = activate(h, "gh");
+    // Joined: the explicit claim drops pre-warm's.
+    await vi.waitFor(() => expect(h.priv.prewarmNamespaces.has("gh")).toBe(false));
+    release();
+
+    expect((await prewarm).ok).toBe(false);
+    const result = await explicit;
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain('Loaded "gh"');
+    expect(h.asked).toHaveLength(1);
+  });
+
+  it("a second explicit joiner is pointed at that prompt, not handed pre-warm's prompt-less failure", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let spawns = 0;
+    vi.mocked(connectToUpstream).mockImplementation((async (config: UpstreamServerConfig) => {
+      if (spawns++ === 0) await gate;
+      if (!config.env?.GITHUB_TOKEN) throw new Error("GITHUB_TOKEN is required");
+      return fakeConnection(config);
+    }) as unknown as typeof connectToUpstream);
+    const h = await connectClient({
+      servers: [serverConfig("gh")],
+      onElicit: async (params) => {
+        await submitPage(params.url as string, { GITHUB_TOKEN: "tok-joined" });
+        return { action: "accept" };
+      },
+    });
+    await h.client.listTools();
+
+    const prewarm = h.priv.activateOne("gh", undefined, /* fromPrewarm */ true);
+    const first = activate(h, "gh");
+    await vi.waitFor(() => expect(h.priv.prewarmNamespaces.has("gh")).toBe(false));
+    const second = activate(h, "gh");
+    // Let the second call reach the server and join pre-warm's attempt.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+
+    expect((await prewarm).ok).toBe(false);
+    expect(text(await first)).toContain('Loaded "gh"');
+    expect(text(await second)).toContain("waiting on a secret-entry prompt");
+    expect(h.asked).toHaveLength(1);
+  });
+});
+
+describe("a dismissed credential prompt on 2026-07-28 (#233)", () => {
+  it("does not latch: the next activate asks again", async () => {
+    needsGithubToken();
+    let n = 0;
+    const h = await connectClient({
+      servers: [serverConfig("gh")],
+      onElicit: async (params) => {
+        if (n++ === 0) return { action: "cancel" };
+        await submitPage(params.url as string, { GITHUB_TOKEN: "tok-second" });
+        return { action: "accept" };
+      },
+    });
+
+    expect((await activate(h, "gh")).isError).toBe(true);
+    expect(h.priv.credentialElicited.has("gh")).toBe(false);
+
+    const second = await activate(h, "gh");
+    expect(text(second)).toContain('Loaded "gh"');
+    expect(h.asked).toHaveLength(2);
+  });
+});
+
+describe("a round that posts a prompt books nothing the retry books again (#233)", () => {
+  it("delivers the once-per-session guide nudge on the reply the client reads", async () => {
+    needsGithubToken();
+    const h = await connectClient({
+      servers: [serverConfig("gh")],
+      onElicit: async (params) => {
+        await submitPage(params.url as string, { GITHUB_TOKEN: "tok" });
+        return { action: "accept" };
+      },
+    });
+    h.priv.guides = { user: { scope: "user", path: "/h/.yaw-mcp/YAW-MCP.md", content: "u" }, project: null };
+
+    const result = await activate(h, "gh");
+
+    expect(text(result)).toContain('Loaded "gh"');
+    expect(text(result)).toContain("yaw-mcp://guide");
+  });
+
+  it("records dispatch's re-dispatch entry once, for the round that completes", async () => {
+    needsGithubToken();
+    const h = await connectClient({
+      servers: [{ ...serverConfig("gh"), description: "github issues and pull requests" }],
+      onElicit: async (params) => {
+        await submitPage(params.url as string, { GITHUB_TOKEN: "tok" });
+        return { action: "accept" };
+      },
+    });
+    const push = vi.spyOn(h.priv.redispatch, "push");
+
+    const result = await h.client.callTool({
+      name: "mcp_connect_dispatch",
+      arguments: { intent: "github issues" },
+    });
+
+    expect(text(result)).toContain('Loaded "gh"');
+    expect(inputRequiredReplies(h)).toHaveLength(1);
+    expect(push).toHaveBeenCalledTimes(1);
   });
 });

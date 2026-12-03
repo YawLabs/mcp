@@ -8,11 +8,13 @@ import {
   stripTrailingCommas,
 } from "../jsonc.js";
 
-describe("debom", () => {
-  // Built from the code point: a typed escape is one backslash level away
-  // from being a real control byte in this file.
-  const BOM = String.fromCharCode(0xfeff);
+// Built from the code point, and used by every fixture below: a typed escape
+// is one backslash level away from being a real control byte in this file, and
+// a literal U+FEFF is invisible -- an editor that strips it leaves the BOM
+// tests passing with no BOM in their input.
+const BOM = String.fromCharCode(0xfeff);
 
+describe("debom", () => {
   it("strips exactly one leading U+FEFF and nothing else", () => {
     expect(debom(`${BOM}{"a":1}`)).toBe('{"a":1}');
     // A second BOM survives: the TOML adapter refuses a doubled BOM by
@@ -100,12 +102,12 @@ describe("stripJsoncComments", () => {
   });
 
   it("parseJsonc strips a leading UTF-8 BOM (Notepad-saved configs)", () => {
-    const src = `﻿${JSON.stringify({ a: 1 })}`;
+    const src = `${BOM}${JSON.stringify({ a: 1 })}`;
     expect(parseJsonc(src)).toEqual({ a: 1 });
   });
 
   it("parseJsonc strips BOM before processing comments", () => {
-    const src = `﻿// header\n{"a": 1}`;
+    const src = `${BOM}// header\n{"a": 1}`;
     expect(parseJsonc(src)).toEqual({ a: 1 });
   });
 });
@@ -158,8 +160,7 @@ describe("editJsoncEntry", () => {
 
   it("handles BOM-prefixed input without throwing", () => {
     // Notepad on Windows writes a UTF-8 BOM before the first char.
-    const bom = "﻿";
-    const src = `${bom}{"x": 1}`;
+    const src = `${BOM}{"x": 1}`;
     const result = editJsoncEntry(src, [], "x", 42);
     const parsed = parseJsonc(result);
     expect((parsed as Record<string, unknown>).x).toBe(42);
@@ -173,8 +174,7 @@ describe("removeJsoncEntry", () => {
     // no-op look like a change on any Notepad-saved config: the caller wrote
     // the file back and printed "Removed <entry>" having removed nothing,
     // silently stripping the BOM.
-    const bom = "﻿";
-    const src = `${bom}{\n  "mcpServers": { "keep": 1 }\n}`;
+    const src = `${BOM}{\n  "mcpServers": { "keep": 1 }\n}`;
     const result = removeJsoncEntry(src, ["mcpServers"], "absent");
     expect(result).toBe(src);
     expect(result.charCodeAt(0)).toBe(0xfeff);
@@ -197,8 +197,7 @@ describe("removeJsoncEntry", () => {
     // caller asked for this change and is writing the file back regardless --
     // but it is silent, so a caller that must keep a Notepad-saved BOM has to
     // re-prepend it. This test is what makes that visible.
-    const bom = "﻿";
-    const src = `${bom}{\n  "keep": "yes",\n  "remove": "gone"\n}`;
+    const src = `${BOM}{\n  "keep": "yes",\n  "remove": "gone"\n}`;
     const result = removeJsoncEntry(src, [], "remove");
     expect(result).not.toBe(src);
     expect(result.charCodeAt(0)).not.toBe(0xfeff);

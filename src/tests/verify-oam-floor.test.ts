@@ -50,6 +50,7 @@ import {
   renderFloorBlock,
   resolveOamBin,
   TAG,
+  today,
   type VerifyDeps,
   verifyOamFloor,
 } from "../../scripts/verify-oam-floor.mjs";
@@ -115,6 +116,38 @@ describe("verify-oam-floor version helpers", () => {
     const bad = parseArgs(["--raise", "--bogus"]);
     expect(bad.ok).toBe(false);
     if (!bad.ok) expect(bad.error).toContain("unknown option --bogus");
+  });
+
+  it("lets --help win when --raise rides along, so asking for usage never raises the floor", () => {
+    // The CLI prints usage and exits before verifyOamFloor is reached, so the
+    // help answer must report help. Both orders, since a raise typo
+    // (`--raise --hlep`, then a --help) is when a user wants the usage text.
+    // Exact, not toMatchObject: `raise` must come back false, so nothing
+    // downstream can act on a raise the user never asked for.
+    expect(parseArgs(["--raise", "--help"])).toEqual({ ok: true, raise: false, help: true });
+    expect(parseArgs(["--help", "--raise"])).toEqual({ ok: true, raise: false, help: true });
+  });
+
+  it("dates the changelog block in LOCAL time, so a run near midnight is not filed a day off", () => {
+    // The day stamp is the operator's day, and node's dynamic TZ support makes
+    // that checkable rather than a coincidence of the hour the suite runs at.
+    // The instant below is 2026-03-02 in UTC but 2026-03-01 21:30 in
+    // America/Los_Angeles (UTC-8), so the two answers differ by a day and a
+    // UTC-based stamp cannot pass. A test that only compared today() to a
+    // local-time literal computed at the same instant would agree with a UTC
+    // implementation for all but the few hours around local midnight.
+    vi.useFakeTimers();
+    const savedTz = process.env.TZ;
+    try {
+      process.env.TZ = "America/Los_Angeles";
+      vi.setSystemTime(new Date("2026-03-02T05:30:00Z"));
+      expect(new Date().toISOString().slice(0, 10), "the fixture's UTC day").toBe("2026-03-02");
+      expect(today()).toBe("2026-03-01");
+    } finally {
+      vi.useRealTimers();
+      if (savedTz === undefined) delete process.env.TZ;
+      else process.env.TZ = savedTz;
+    }
   });
 
   it("resolves the binary the way the broker's probe does", () => {
@@ -257,6 +290,15 @@ describe("verify-oam-floor raiseFloorText", () => {
     };
     expect(() => raiseFloorText({ ...doubled, next: "0.17.0", day: "d" })).toThrow(
       "already holds a block for a floor of 0.17.0",
+    );
+    // A changelog whose heading scan finds nothing at all: the `(none)` arm of
+    // the same refusal. A file with no `## ` line is a broken changelog, and the
+    // raise has to name it as such rather than append a block to a file that
+    // has no Unreleased section. Reachable from real input -- an operator who
+    // deleted every heading, or pointed FLOOR_CHANGELOG at the wrong file.
+    const headingless = { ...f, changelog: "# Changelog\n\nNo sections here.\n" };
+    expect(() => raiseFloorText({ ...headingless, next: "0.17.0", day: "d" })).toThrow(
+      'its first ## section is "(none)", not ## Unreleased',
     );
   });
 
@@ -634,6 +676,18 @@ describe("verify-oam-floor verifyOamFloor", () => {
       `${TAG} FAIL -- OAM_BIN=/opt/oam/oam does not exist, so the oam floor 0.16.3 cannot be verified on this machine. Fix or unset OAM_BIN. This script installs nothing.`,
     );
     expect(d.lines.join("\n")).not.toContain("oamjs.org");
+  });
+
+  it("reads an empty OAM_BIN as unset, so a blank variable fails as 'not installed', not as a wrong path", async () => {
+    // `OAM_BIN=""` is a set-but-blank env var: `env.OAM_BIN || "oam"` resolves
+    // the name to oam while Boolean("") makes `explicit` false, so an ENOENT
+    // here takes the PATH branch, not the "Fix or unset OAM_BIN" one. Pinned
+    // because the two branches print different fixes, and a blank OAM_BIN is
+    // what a shell wrapper forwarding an unset variable produces.
+    const d = drive({ installed: enoent(), env: { OAM_BIN: "" } });
+    expect(await d.run()).toBe(1);
+    expect(d.lines.at(-1)).toContain("oam is not installed on this machine (nothing named oam on PATH");
+    expect(d.lines.at(-1)).not.toContain("OAM_BIN=");
   });
 
   it("fails on a version probe that errors for any other reason", async () => {

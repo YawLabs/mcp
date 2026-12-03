@@ -208,7 +208,7 @@ describe("the --list legend enumerates every status statusFor can print", () => 
       shapes.filter((s) => s.length === 0),
       "statusFor returns an empty status string",
     ).toEqual([]);
-    // Not vacuous: statusFor returns ten shapes today, and the scan has to
+    // Not vacuous: statusFor returns eleven shapes today, and the scan has to
     // see all of them before the check below means anything.
     expect(shapes.length).toBeGreaterThanOrEqual(10);
 
@@ -246,6 +246,7 @@ describe("the --list legend enumerates every status statusFor can print", () => 
     // something the column can no longer print, which is the same class of
     // false claim.
     expect(returnedShapes(STATUS_FOR).shapes.sort()).toEqual([
+      "check failed: ",
       "installed",
       "legacy: ",
       "malformed",

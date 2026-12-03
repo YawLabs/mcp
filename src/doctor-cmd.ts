@@ -97,6 +97,7 @@ import {
   type EntryTransform,
   effectiveConfigFormat,
   findLegacyKey,
+  isRootScalar,
   normalizeEntry,
   planRootDefaults,
   type RootDefaultValue,
@@ -154,8 +155,8 @@ import {
 import { parseJsonc } from "./jsonc.js";
 import {
   isRemoteEntry,
+  isUserGlobalBundlesPath,
   loadLocalBundles,
-  localBundlesPath,
   type ProjectTrustProbe,
   probeProjectTrust,
   projectFileIsHonoured,
@@ -457,7 +458,10 @@ export interface DoctorJsonSnapshot {
     /** Null when the persisted stamp is outside the range a Date can hold. */
     lastUsedAt: string | null;
   }>;
-  clients: ClientProbeResult[];
+  /** The probe rows, minus the renderer-only `checkFailedFileLevel`: that
+   *  field only picks the CLIENTS wording (see ClientProbeResult), so it is
+   *  not part of the JSON contract and is stripped at the boundary. */
+  clients: Array<Omit<ClientProbeResult, "checkFailedFileLevel">>;
   shellShadows: ShadowHit[];
   // Trial state. `cleared` is the count of expired trials swept this run
   // (the GC write side effect — runs on the --json path too, matching the
@@ -787,6 +791,25 @@ export interface ClientProbeResult {
    *  see clientCannotLaunch) from a real one WITHOUT parsing the message,
    *  whose wording node reshapes across versions. */
   unreadableCode: string | null;
+  /** The file WAS read and parsed, but doctor's own checks on it threw --
+   *  the launch checks on the entry ("launch check failed: ..."), or the walk
+   *  to this row's container ("could not classify the parsed file: ..."): the
+   *  message, or null. A doctor-internal fault, not a fact about the file, so
+   *  it is kept apart from `unreadable`, whose line sends the user to the
+   *  file's permissions. Like `unreadable` it counts as a cannot-launch state
+   *  for the warning fold -- doctor cannot vouch for the entry -- but it is
+   *  keyed on the row's container there, not folded file-wide (see
+   *  clientLaunchWarnings). Additive JSON field.
+   *
+   *  `checkFailedFileLevel` distinguishes the two: true only for the outer
+   *  catch in classifyProbeContent, whose throw is in the walk BEFORE any
+   *  entry, so the message describes the whole file ("could not classify the
+   *  parsed file") and the row must not say "this entry". False for a throw
+   *  from the entry's own launch checks. The row has no containerPath to key
+   *  on in the file-level case, so the fold keys it on the state instead --
+   *  exactly as it does for `unreadable`. Not serialised. */
+  checkFailed: string | null;
+  checkFailedFileLevel: boolean;
   /** The container key install cannot splice its entry into, worded for a
    *  message (`"mcpServers" is an array of 2`), or null -- the shape install
    *  REFUSES with exit 1. On a JSON-family row it is set only for a key
@@ -1142,11 +1165,14 @@ export function probeUsable(c: ClientProbeResult): boolean {
   // Without this clause try-cmd's auto-detect picked such a file as the
   // trial target and the write aborted on the refusal doctor had just
   // reported, with a usable config one slot along.
+  // `checkFailed` too, as it was while it rode in `unreadable`: doctor could
+  // not finish reading the row, so it does not know the contents either.
   return (
     !c.unavailable &&
     c.exists &&
     !c.malformed &&
     c.unreadable === null &&
+    c.checkFailed === null &&
     c.unloadable === null &&
     c.entryUnspliceable === null &&
     c.containerUnspliceable === null &&
@@ -1167,6 +1193,8 @@ export function probeUsable(c: ClientProbeResult): boolean {
 function clientCannotLaunch(c: ClientProbeResult): boolean {
   return (
     (c.unreadable !== null && !isTransientRead(c)) ||
+    // A check that threw: doctor cannot vouch for the entry either way.
+    c.checkFailed !== null ||
     c.malformed ||
     // Only WITH our entry in it. The file's client loads no server from it
     // either way, but a strict file yaw-mcp was never installed to is the
@@ -1230,16 +1258,18 @@ function clientCannotLaunch(c: ClientProbeResult): boolean {
  * startup grace) is a next step for DIAGNOSIS, not a fault. None of them
  * may drag a working machine to exit 2.
  *
- * One warning per (file, client, status), NOT one per probe. Claude Code's
- * user and local scopes read the SAME ~/.claude.json (different containers
- * inside it), so a FILE-level state -- malformed, unreadable -- is true of
- * both scopes at once, and a per-probe fold said the same thing about the
- * same file twice with only the scope label changed. The scopes are listed
- * on the one line instead ("Claude Code (user, local)"). Entry-level states
- * still come out one per scope on their own: each scope has its own entry,
- * and its status names that scope's install command, so the key differs.
- * Insertion order is kept, so the list reads in probe order like the CLIENTS
- * section above it.
+ * NOT one warning per probe. The fold key is (file, client) plus one of two
+ * things. A FILE-level state -- malformed, unreadable -- is keyed on the
+ * state's NAME: Claude Code's user and local scopes read the SAME
+ * ~/.claude.json (different containers inside it), so such a state is true
+ * of both scopes at once, and a per-probe fold said the same thing about the
+ * same file twice with only the scope label changed. Every other state is
+ * ENTRY-level and keyed on the row's container path: two scopes with their
+ * own containers come out one line each, while two scopes that resolve to
+ * the very same container (Codex CLI user and project, with cwd at home) fold
+ * to one. Folded scopes are listed on the one line ("Claude Code (user,
+ * local)") under the first grouped row's wording. Insertion order is kept,
+ * so the list reads in probe order like the CLIENTS section above it.
  */
 function clientLaunchWarnings(clients: readonly ClientProbeResult[]): string[] {
   const grouped = new Map<string, { path: string; client: string; scopes: string[]; status: string }>();
@@ -1262,7 +1292,13 @@ function clientLaunchWarnings(clients: readonly ClientProbeResult[]): string[] {
     // the container split a single unreadable ~/.claude.json into a (user) and
     // a (local) line, byte-identical apart from the scope label. `unloadable`
     // is deliberately NOT here: it names the install command too, so it has
-    // always come out one line per scope.
+    // always come out one line per scope. Nor is `checkFailed`: it is a throw
+    // from one row's own entry or container walk, not a fact about the file,
+    // and folding it file-wide put one scope's failure under every scope
+    // reading that file. The ONE exception is the outer catch in
+    // classifyProbeContent (checkFailedFileLevel): that throw is in the walk
+    // before any entry, so it describes the whole file and has no container to
+    // key on -- it is keyed on the state, like `unreadable`.
     //
     // ENTRY-level states key on the CONTAINER rather than on the rendered
     // status. Status embeds the scope's own install command, so two probes
@@ -1273,7 +1309,13 @@ function clientLaunchWarnings(clients: readonly ClientProbeResult[]): string[] {
     // printed one identical fault twice, each line naming a remedy that was
     // wrong for the other. Container identity is what actually decides
     // whether two probes describe one entry or two.
-    const fileLevel = c.malformed ? "malformed" : c.unreadable !== null ? "unreadable" : null;
+    const fileLevel = c.malformed
+      ? "malformed"
+      : c.unreadable !== null
+        ? "unreadable"
+        : c.checkFailedFileLevel
+          ? "checkFailed"
+          : null;
     const key =
       fileLevel !== null ? `${c.path}\0${client}\0${fileLevel}` : `${c.path}\0${client}\0${c.containerPath.join(".")}`;
     const seen = grouped.get(key);
@@ -1761,13 +1803,15 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
         prewarmFailures: null,
       };
     }
-    const fresh = persisted.savedAt === 0;
+    // On the rows, not savedAt alone: see stateNeverSaved. savedAt itself is
+    // null whenever it is 0, rows or not, as `yaw-mcp status` reports it.
+    const fresh = stateNeverSaved(persisted);
     return {
       disabled: false,
       status: statePeek.kind,
       detail: null,
       path: stateFilePath,
-      savedAt: fresh ? null : isoOrNull(persisted.savedAt),
+      savedAt: persisted.savedAt === 0 ? null : isoOrNull(persisted.savedAt),
       learningEntries: fresh ? 0 : Object.keys(persisted.learning).length,
       packHistoryEntries: fresh ? 0 : persisted.packHistory.length,
       toolCacheEntries: fresh ? 0 : Object.keys(persisted.toolCache).length,
@@ -1778,21 +1822,21 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
   // Reliability rollup — same selectFlakyNamespaces path as renderReliabilitySection
   // and mcp_connect_health, so all three surfaces agree on "flaky."
   const reliability: DoctorJsonSnapshot["reliability"] = [];
+  // No savedAt gate: a file whose timestamp did not parse still loads its
+  // learning rows (see stateNeverSaved), and an empty map selects nothing.
   if (!persistDisabled && persisted) {
-    if (persisted.savedAt !== 0) {
-      const entries = Object.entries(persisted.learning).map(([namespace, usage]) => ({ namespace, usage }));
-      for (const { namespace, usage } of selectFlakyNamespaces(entries, 5)) {
-        reliability.push({
-          namespace,
-          dispatched: usage.dispatched,
-          // `succeeded` is a graded-reward SUM (learning.ts), so adding [0,1]
-          // rewards can leave IEEE-754 noise (e.g. 48.00000000000001). Round for
-          // a clean diagnostic; successRate stays computed from the raw value.
-          succeeded: Math.round(usage.succeeded * 1000) / 1000,
-          successRate: usage.succeeded / usage.dispatched,
-          lastUsedAt: isoOrNull(usage.lastUsedAt),
-        });
-      }
+    const entries = Object.entries(persisted.learning).map(([namespace, usage]) => ({ namespace, usage }));
+    for (const { namespace, usage } of selectFlakyNamespaces(entries, 5)) {
+      reliability.push({
+        namespace,
+        dispatched: usage.dispatched,
+        // `succeeded` is a graded-reward SUM (learning.ts), so adding [0,1]
+        // rewards can leave IEEE-754 noise (e.g. 48.00000000000001). Round for
+        // a clean diagnostic; successRate stays computed from the raw value.
+        succeeded: Math.round(usage.succeeded * 1000) / 1000,
+        successRate: usage.succeeded / usage.dispatched,
+        lastUsedAt: isoOrNull(usage.lastUsedAt),
+      });
     }
   }
 
@@ -1955,7 +1999,7 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
     vault,
     state,
     reliability,
-    clients,
+    clients: clients.map(({ checkFailedFileLevel: _rendererOnly, ...row }) => row),
     shellShadows,
     trials,
     backgroundPosters,
@@ -2113,6 +2157,13 @@ export interface VaultStatus {
    *  see vaultCheckCorruptHint. Only ever true beside `passphraseUnlocks:
    *  false`. Additive JSON field. */
   checkMarkerCorrupt: boolean;
+  /** True when a v1/v2 vault's check marker is malformed and loadVault
+   *  dropped it on load (its "check-malformed" warning): the vault still
+   *  opens, through the legacy any-entry-decrypts check, and the next
+   *  `yaw-mcp secrets set` re-stamps the marker. No passphrase needed to see
+   *  it. A v3 vault refuses such a marker outright, so there it is
+   *  `unreadable` instead. Additive JSON field. */
+  checkMarkerIgnored: boolean;
   /** True when the passphrase could not be checked at all because the v3
    *  vault's passphrase slot is damaged (its digest does not match, or it
    *  unwraps a key the vault's contents disagree with) -- checkVaultPassphrase's
@@ -2262,9 +2313,22 @@ async function collectVaultStatus(opts: {
   let recovery: RecoveryState | null = null;
   let recoveryCreated: string | null = null;
   let vault: VaultFile | null = null;
+  let checkMarkerIgnored = false;
   if (exists) {
     try {
-      vault = await loadVault(path);
+      // onWarning, as the CLI's safeLoadVault passes it: without it loadVault
+      // writes its own server-worded `yaw-mcp: warning:` lines straight to
+      // process.stderr, past doctor's `err` sink, for faults this section
+      // reports itself -- twice per `doctor --json` poll. A read or parse
+      // failure still throws and lands in `unreadable` below (the `file:` line
+      // names the path its errno message may not); a malformed recovery slot
+      // is the `recovery:` line's "malformed"; a v1/v2 check marker loadVault
+      // drops is the one fact nothing else carries, so it gets a field.
+      vault = await loadVault(path, {
+        onWarning: (w) => {
+          if (w.kind === "check-malformed") checkMarkerIgnored = true;
+        },
+      });
       // loadVault returns null only for ENOENT, which existsSync just ruled
       // out -- but a race between the two is possible, and "no entries" is
       // the honest reading of a vault file that vanished mid-run.
@@ -2430,6 +2494,7 @@ async function collectVaultStatus(opts: {
     unlockSource,
     passphraseUnlocks,
     checkMarkerCorrupt,
+    checkMarkerIgnored,
     passphraseSlotDamaged,
     recovery,
     recoveryCreated,
@@ -2438,12 +2503,9 @@ async function collectVaultStatus(opts: {
     missing,
     plaintext,
     bundlesPath: opts.bundlesPath,
-    // Same path `yaw-mcp set` builds (local-set-cmd.ts), compared the way
-    // paths.ts folds case on case-insensitive filesystems.
-    bundlesUserGlobal:
-      opts.bundlesPath === null ||
-      normalizeForCompare(resolve(opts.bundlesPath)) ===
-        normalizeForCompare(resolve(localBundlesPath(userConfigDir(opts.home)))),
+    // The path `yaw-mcp set` builds (local-set-cmd.ts), asked through the one
+    // predicate `status` also uses for its config scope.
+    bundlesUserGlobal: opts.bundlesPath === null || isUserGlobalBundlesPath(opts.bundlesPath, opts.home),
   };
 }
 
@@ -2573,6 +2635,10 @@ function renderVaultSection(opts: {
   // Recovery line beside the schema line, from the same read: whether a
   // forgotten passphrase is survivable. Never the code -- doctor never sees it.
   if (status.recovery !== null) print(`  recovery:   ${vaultRecoveryText(status.recovery, status.recoveryCreated)}`);
+  if (status.checkMarkerIgnored) {
+    print("  check:      verification marker malformed and ignored -- the vault still opens; the");
+    print("              next `yaw-mcp secrets set` re-stamps it");
+  }
   // Five set-states, not two: set-and-opens, set-but-marker-corrupt and
   // set-but-slot-damaged (both checked before the generic does-NOT branch),
   // set-but-does-not, and set-but-unverifiable (no readable vault, nothing in
@@ -3268,10 +3334,7 @@ async function collectOamRuntimeStatus(opts: {
     servers: bundles?.config?.servers ?? [],
     home: opts.home,
     platform: hostPlatform,
-    project:
-      bundles?.path != null &&
-      normalizeForCompare(resolve(bundles.path)) !==
-        normalizeForCompare(resolve(localBundlesPath(userConfigDir(opts.home)))),
+    project: bundles?.path != null && !isUserGlobalBundlesPath(bundles.path, opts.home),
   });
   return {
     probe,
@@ -3793,7 +3856,7 @@ function renderStateSection(opts: {
     return;
   }
   if (peek.kind === "stale-version") {
-    print(`  status: schema mismatch (file is v${peek.version ?? "?"}, this yaw-mcp reads v${peek.expected})`);
+    print(`  status: schema mismatch (${statePeekDetail(peek)})`);
     // A version ABOVE this build's is not an old file to drop: persistence.ts
     // flags it loadFailed so this process never saves over it, and the remedy
     // is upgrading this install. Advising reset-learning there would delete
@@ -3816,16 +3879,37 @@ function renderStateSection(opts: {
   // for an "ok" peek, so a MISSING file arrives as null. That is the same thing to
   // a reader as a file that exists but has never been saved, and both take
   // the "no persisted state yet" line below.
-  if (!persisted || persisted.savedAt === 0) {
+  if (!persisted || stateNeverSaved(persisted)) {
     print("  (no persisted state yet -- will be created on the first tool call)");
   } else {
-    print(`  last saved:           ${formatRelativeAge((opts.now ?? Date.now)() - persisted.savedAt)} ago`);
+    // savedAt 0 with rows is a hand-edited or damaged timestamp (see
+    // stateNeverSaved): the rows still load, so they are counted below.
+    const age =
+      persisted.savedAt === 0 ? "unknown" : `${formatRelativeAge((opts.now ?? Date.now)() - persisted.savedAt)} ago`;
+    print(`  last saved:           ${age}`);
     print(`  learning entries:     ${Object.keys(persisted.learning).length}`);
     print(`  pack history entries: ${persisted.packHistory.length}`);
     print(`  tool caches:          ${Object.keys(persisted.toolCache).length}`);
     print(`  pre-warm failures:    ${Object.keys(persisted.prewarmFailures ?? {}).length}`);
   }
   print("");
+}
+
+/** True when a loaded state.json holds nothing the server would use: no save
+ *  timestamp AND no row in any map. Not savedAt === 0 alone, which is what
+ *  both renderers and the --json block used to gate on: persistence.ts maps
+ *  any non-numeric savedAt (a hand-written ISO string, the key deleted) to 0
+ *  while still loading learning, pack history, the tool cache and pre-warm
+ *  failures -- so doctor reported "no persisted state yet", zero counts and no
+ *  RELIABILITY over rows `yaw-mcp status` and the broker were using. */
+function stateNeverSaved(persisted: PersistedState): boolean {
+  return (
+    persisted.savedAt === 0 &&
+    Object.keys(persisted.learning).length === 0 &&
+    persisted.packHistory.length === 0 &&
+    Object.keys(persisted.toolCache).length === 0 &&
+    Object.keys(persisted.prewarmFailures ?? {}).length === 0
+  );
 }
 
 type StatePeek =
@@ -3860,9 +3944,21 @@ function statePeekOf(classified: ClassifiedState): StatePeek {
 function statePeekDetail(peek: StatePeek): string | null {
   if (peek.kind === "malformed" || peek.kind === "unreadable") return peek.message;
   if (peek.kind === "stale-version") {
-    return `file is v${String(peek.version ?? "?")}, this yaw-mcp reads v${peek.expected}`;
+    return `file is ${stateFileVersion(peek.version)}, this yaw-mcp reads v${peek.expected}`;
   }
   return null;
+}
+
+/** A stale-version file's own `version`, as the status line names it. A
+ *  number prints bare; anything else prints quoted with its type. Printed raw,
+ *  the string "2" against a v2 build read "file is v2, this yaw-mcp reads v2"
+ *  -- a mismatch line naming two equal versions. */
+function stateFileVersion(version: unknown): string {
+  if (typeof version === "number") return `v${version}`;
+  if (version === undefined || version === null) return "v?";
+  const type = Array.isArray(version) ? "an array" : typeof version === "object" ? "an object" : `a ${typeof version}`;
+  const shown = JSON.stringify(version);
+  return `v${shown.length > 40 ? `${shown.slice(0, 37)}...` : shown} (${type})`;
 }
 
 // Roll up the flaky-dormant list from persisted state.json. Mirrors the
@@ -3884,7 +3980,6 @@ function renderReliabilitySection(opts: {
 }): void {
   const { disabled, persisted, print } = opts;
   if (disabled || !persisted) return;
-  if (persisted.savedAt === 0) return;
 
   const entries = Object.entries(persisted.learning).map(([namespace, usage]) => ({ namespace, usage }));
   const flaky = selectFlakyNamespaces(entries, 5);
@@ -4095,6 +4190,16 @@ function renderClientStatus(c: ClientProbeResult, installCmd: string, client: st
       return `exists but could not be read just now (${c.unreadable}) -- another process holds it; rerun doctor`;
     }
     return `exists but could not be read (${c.unreadable}) -- check the file and its permissions, then rerun doctor`;
+  }
+  // The file was read and parsed; doctor's own check on it threw. Nothing the
+  // user can fix in the file, so the line says whose fault it is. Two shapes,
+  // named apart: a throw from the walk BEFORE any entry (checkFailedFileLevel)
+  // describes the whole file, and saying "this entry" over it would name a row
+  // the check never reached.
+  if (c.checkFailed !== null) {
+    return c.checkFailedFileLevel
+      ? `read, but doctor could not check this file (${c.checkFailed}) -- please report this as a yaw-mcp bug`
+      : `read, but doctor could not check this entry (${c.checkFailed}) -- please report this as a yaw-mcp bug`;
   }
   // install REFUSES this file (exit 1, --force included -- see
   // unparseableConfigFix), so the old "fix or rerun `yaw-mcp install`" offered
@@ -4459,6 +4564,8 @@ const EMPTY_PROBE: Readonly<ProbeClassification> = {
   unloadable: null,
   unreadable: null,
   unreadableCode: null,
+  checkFailed: null,
+  checkFailedFileLevel: false,
   containerBlocked: null,
   launchCommandMissing: null,
   launchRuntime: null,
@@ -4813,8 +4920,8 @@ function classifyProbe(
  *  top-level defaults on an adapter that cannot read a top-level key, for the
  *  same reason (install throws it over the same row). The only catch is
  *  around the launch checks, so an unexpected throw there degrades one row to
- *  unreadable instead of crashing doctor, the panel's `doctor --json` or
- *  `install --list` -- and is never reported as malformed. */
+ *  `checkFailed` instead of crashing doctor, the panel's `doctor --json` or
+ *  `install --list` -- and is never reported as malformed or unreadable. */
 function classifyProbeViaAdapter(
   raw: string,
   site: ConfigSite,
@@ -4900,7 +5007,7 @@ function classifyAdapterView(
         // exactly as the JSON walk does.
         return { ...base, ...launchChecks(normalizeEntry(entry.value, transform), exists, platform) };
       } catch (e) {
-        return { ...base, unreadable: `launch check failed: ${(e as Error).message}`, unreadableCode: null };
+        return { ...base, checkFailed: `launch check failed: ${(e as Error).message}` };
       }
     }
     default: {
@@ -4968,13 +5075,8 @@ function probeRootDefaults(
       continue;
     }
     // spellRootValue's own scalar test, so every value it names by its shape
-    // gets the shape step (install's loop makes the same split).
-    const scalar =
-      typeof value === "string" ||
-      typeof value === "number" ||
-      typeof value === "bigint" ||
-      typeof value === "boolean" ||
-      value instanceof Date;
+    // gets the shape step (install's keptRootStep makes the same split).
+    const scalar = isRootScalar(value);
     out.push({
       ...base,
       state: "refused",
@@ -5218,8 +5320,9 @@ function classifyProbeContent(
   // share the parse's catch, so a throw from the walk or the launch checks was
   // reported as "JSON is malformed" over a file that parses (launchChecks'
   // args filter records one that did). A throw here now degrades the row to
-  // `unreadable`, worded as what failed -- the adapter path's rule for its
-  // launch checks (classifyAdapterView) -- and never to malformed.
+  // `checkFailed`, worded as what failed -- the adapter path's rule for its
+  // launch checks (classifyAdapterView) -- and never to malformed, nor to
+  // `unreadable`, whose line blames the file's permissions.
   try {
     // EVERY projects[] read resolves its path through the one helper -- see
     // claudeCodeContainerPaths. The canonical key comes first and wins when it
@@ -5308,14 +5411,14 @@ function classifyProbeContent(
     try {
       return { ...base, ...launchChecks(normalizeEntry(container[ENTRY_NAME], transform), exists, platform) };
     } catch (e) {
-      return { ...base, unreadable: `launch check failed: ${(e as Error).message}`, unreadableCode: null };
+      return { ...base, checkFailed: `launch check failed: ${(e as Error).message}` };
     }
   } catch (e) {
     return {
       ...EMPTY_PROBE,
       unloadable,
-      unreadable: `could not classify the parsed file: ${e instanceof Error ? e.message : String(e)}`,
-      unreadableCode: null,
+      checkFailed: `could not classify the parsed file: ${e instanceof Error ? e.message : String(e)}`,
+      checkFailedFileLevel: true,
     };
   }
 }

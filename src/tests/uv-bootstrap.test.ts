@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ═══════════════════════════════════════════════════════════════════════
 // uv bootstrap — covers the spawn-rewrite path that runs on every
@@ -17,7 +17,40 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../logger.js", () => ({ log: vi.fn() }));
 
+// The live-probe test below runs the real resolver, whose own PATH probes can
+// still time out after the test's precondition saw uv. resolveUv then falls
+// through to cacheDir() and the download: point the cache at an empty temp
+// dir and make every request reject, so that fall-through fails fast and
+// offline instead of fetching ~20MB from github.com into the user's real
+// cache. Partial mocks: oam-spawn (imported below) reads other exports of
+// both modules. require() because hoisted code runs above the imports.
+const TEMP_CACHE = vi.hoisted(() => {
+  const nodeFs = require("node:fs");
+  const nodeOs = require("node:os");
+  const nodePath = require("node:path");
+  return nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "yaw-mcp-uvb-test-cache-")) as string;
+});
+vi.mock("../paths.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../paths.js")>()),
+  cacheDir: () => TEMP_CACHE,
+}));
+vi.mock("undici", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("undici")>()),
+  request: vi.fn(async () => {
+    throw new Error("network mocked out (uv-bootstrap.test.ts)");
+  }),
+}));
+// Wrapped, not replaced: runCommand's deadline must still really kill its
+// child, and the runCommand suite asserts it handed that child over.
+vi.mock("../bounded-child.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../bounded-child.js")>();
+  return { ...actual, killAndDetach: vi.fn(actual.killAndDetach) };
+});
+
+import type { ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
+import { killAndDetach } from "../bounded-child.js";
 import { compareVersions } from "../oam-spawn.js";
 import {
   __probePathPresent,
@@ -30,6 +63,10 @@ import {
   uvLaunchKind,
   uvTarget,
 } from "../uv-bootstrap.js";
+
+afterAll(() => {
+  fs.rmSync(TEMP_CACHE, { recursive: true, force: true });
+});
 
 // Only ONE test below needs to know whether uv is reachable, and it asks
 // through the resolver's own probePath at the moment it decides -- so the test
@@ -126,24 +163,28 @@ describe("uvTarget", () => {
     expect(uvTarget()).toMatch(/^(x86_64|aarch64|i686)-/);
   });
 
-  it("does not derive a musl target from a NON-linux host's report", () => {
+  it("does not derive a musl target from a NON-linux host's report", async () => {
     // The libc probe reads process.report, which omits glibcVersionRuntime on
     // win32/darwin exactly as it does on musl. So asking for a linux triple
     // from a Windows or Mac host used to answer -musl from a libc reading that
-    // machine never had. Both halves are forced here so the assertion means
-    // the same thing on every runner: a non-linux host, and a report that
-    // would read as musl if it were consulted.
+    // machine never had. Both halves are forced here: a non-linux host, and a
+    // report that would read as musl if it were consulted. And a FRESH module
+    // instance, so the libc memo starts empty: on a linux glibc host the test
+    // above has already memoized "gnu", which would answer gnu here with the
+    // gate deleted too.
     const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
     const report = process.report;
     if (!report) throw new Error("process.report is unavailable; this test cannot force the musl reading");
     Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
     const spy = vi.spyOn(report, "getReport").mockReturnValue({ header: {} });
     try {
-      expect(uvTarget("linux", "x64")).toBe("x86_64-unknown-linux-gnu");
-      expect(uvTarget("linux", "arm64")).toBe("aarch64-unknown-linux-gnu");
+      vi.resetModules();
+      const fresh = await import("../uv-bootstrap.js");
+      expect(fresh.uvTarget("linux", "x64")).toBe("x86_64-unknown-linux-gnu");
+      expect(fresh.uvTarget("linux", "arm64")).toBe("aarch64-unknown-linux-gnu");
       // An explicit `musl` still wins: a caller who knows the target's libc
       // is not overridden by the host gate.
-      expect(uvTarget("linux", "x64", true)).toBe("x86_64-unknown-linux-musl");
+      expect(fresh.uvTarget("linux", "x64", true)).toBe("x86_64-unknown-linux-musl");
     } finally {
       spy.mockRestore();
       if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
@@ -229,23 +270,8 @@ describe("UV_VERSION freshness floor", () => {
   });
 });
 
-// The PATH-hit path and the uvx→uv tool run rewrite depend on
-// whether uv is installed on the machine running the tests. Rather
-// than mocking child_process (which would test the mock, not the
-// code) we run these conditionally (it.skipIf) on what's actually there.
-describe("resolveUvSpawn with uv present", () => {
-  beforeEach(() => {
-    __resetUvBootstrap();
-  });
-
-  // resolveUv checks probePath("uv") FIRST, so with uv reachable the resolve
-  // target is always the literal "uv" -- the managed cache copy is never
-  // consulted on that branch, and __resetUvBootstrap in beforeEach clears the
-  // memo between tests. The exact command is what pins the PATH-hit branch: a
-  // widened "bare or bootstrapped path" matcher used here would have stayed
-  // green through a regression that downloaded despite uv being on PATH.
-
-  // The REWRITE cases below drive buildUvSpawn directly, with uvBin pinned to
+describe("buildUvSpawn rewrite", () => {
+  // These cases drive buildUvSpawn directly, with uvBin pinned to
   // the literal "uv". Going through resolveUvSpawn dragged in ensureUv and its
   // live 3s PATH probe, which made these depend on the machine twice over:
   // they skipped entirely on a host with no uv -- protecting nothing on
@@ -289,7 +315,7 @@ describe("resolveUvSpawn with uv present", () => {
     expect(buildUvSpawn("uv", cached, ["x"])).toEqual({ command: cached, args: ["x"] });
   });
 
-  it("recognises bare names with a Windows executable extension, any casing", async () => {
+  it("recognises bare names with a Windows executable extension, any casing", () => {
     // `"command": "uvx.exe"` is an ordinary config shape on Windows; exact
     // string equality used to pass it through untouched -- no bootstrap when
     // uv was missing, and no `uv tool run` rewrite. This is uvLaunchKind's
@@ -303,12 +329,34 @@ describe("resolveUvSpawn with uv present", () => {
       args: ["tool", "run", "mcp-server-fetch"],
     });
   });
+});
+
+// The PATH-hit branch depends on whether uv is installed on the machine
+// running the tests, so its one case asks the live probe rather than mocking
+// child_process (which would test the mock, not the code).
+describe("resolveUvSpawn with uv present", () => {
+  beforeEach(() => {
+    __resetUvBootstrap();
+  });
+
+  afterEach(() => {
+    __resetUvBootstrap();
+  });
 
   it("resolves to the bare `uv` when uv really is on PATH", async (ctx) => {
-    // The one case that genuinely needs the live probe. Its precondition is
-    // asked through the SAME function the resolver decides on, at the same
-    // moment, so the test and the code can no longer disagree: under load this
-    // skips with a visible reason instead of failing with a confusing one.
+    // resolveUv checks probePath("uv") FIRST, so with uv reachable the resolve
+    // target is the literal "uv" -- the managed cache copy is never consulted
+    // on that branch. The exact command is what pins it: a widened "bare or
+    // bootstrapped path" matcher would have stayed green through a regression
+    // that downloaded despite uv being on PATH.
+    //
+    // The precondition is asked through the same probe function the resolver
+    // decides on, but it is a separate spawn: the resolver's own two probes can
+    // still time out under load. Then resolveUv falls through to the cache and
+    // the download, which this file points at an empty temp dir and a
+    // rejecting request (see the mocks at the top) -- so that disagreement
+    // fails here, fast and offline, rather than touching the network or the
+    // real user cache.
     if (!(await __probePathPresent("uv"))) {
       // ctx.skip(), not a bare return: a return reports GREEN while asserting
       // nothing, which is the exact shape this file's header already warns
@@ -346,11 +394,30 @@ describe("runCommand", () => {
     // wedged tar never became an ActivationError and never expired. ensureUv
     // memoizes, so that one never-settling promise was then handed to every
     // later uv/uvx activation for the life of the process.
+    const kill = vi.mocked(killAndDetach);
+    kill.mockClear();
     const started = Date.now();
     const err = await runCommand(process.execPath, ["-e", "setInterval(() => {}, 1000)"], 300).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toContain("did not finish within 300ms");
     expect(Date.now() - started, "settled on the deadline, not on the child").toBeLessThan(10_000);
+    // The "kills" half: the rejection alone would pass with the kill removed,
+    // orphaning a real `node -e setInterval` on every run. The timeout arm
+    // must hand its child to killAndDetach, and that child must be gone.
+    expect(kill).toHaveBeenCalledTimes(1);
+    const pid = (kill.mock.calls[0]?.[0] as ChildProcess).pid as number;
+    expect(pid).toBeGreaterThan(0);
+    const alive = (): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (e) {
+        return (e as NodeJS.ErrnoException).code !== "ESRCH";
+      }
+    };
+    const deadline = Date.now() + 10_000;
+    while (alive() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    expect(alive(), `child ${pid} still running after the deadline`).toBe(false);
   });
 
   it("does not deadlock on a child that writes more stdout than a pipe buffer holds", async () => {

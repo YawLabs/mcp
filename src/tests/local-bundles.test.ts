@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IMPORT_USAGE } from "../import-cmd.js";
@@ -20,6 +20,7 @@ import {
   BUNDLES_LOCK_NAME,
   BUNDLES_LOCK_WAIT_MS,
   bundlesSignature,
+  isUserGlobalBundlesPath,
   jsonErrorLocation,
   loadLocalBundles,
   localBundlesPath,
@@ -130,6 +131,40 @@ async function writeTrustedProjectBundles(dir: string, content: unknown): Promis
 describe("localBundlesPath", () => {
   it("joins dir with the canonical filename", () => {
     expect(localBundlesPath("/some/dir")).toBe(join("/some/dir", BUNDLES_FILENAME));
+  });
+});
+
+describe("isUserGlobalBundlesPath", () => {
+  // The one answer status (config scope) and doctor (vault, git sections)
+  // share. status compared byte-exact and doctor resolved and case-folded, so
+  // a loader that returned the path in another spelling would have flipped
+  // status to "project" while doctor still said user-global.
+  const home = join(tmpdir(), "yaw-mcp-global-home");
+  const globalPath = localBundlesPath(join(home, CONFIG_DIRNAME));
+
+  it("is true for the user-global file, in any spelling that resolves to it", () => {
+    expect(isUserGlobalBundlesPath(globalPath, home)).toBe(true);
+    // Built by CONCATENATION, not join: path.join collapses `.` and `..`
+    // segments itself, so a join-built "other spelling" is byte-identical to
+    // globalPath and only re-tests `p === p`. These are distinct strings that
+    // only resolve() can fold, which is what the predicate promises.
+    const dot = `${home}${sep}${CONFIG_DIRNAME}${sep}.${sep}${BUNDLES_FILENAME}`;
+    const dotdot = `${home}${sep}sub${sep}..${sep}${CONFIG_DIRNAME}${sep}${BUNDLES_FILENAME}`;
+    expect(dot).not.toBe(globalPath);
+    expect(dotdot).not.toBe(globalPath);
+    expect(isUserGlobalBundlesPath(dot, home)).toBe(true);
+    expect(isUserGlobalBundlesPath(dotdot, home)).toBe(true);
+  });
+
+  it.runIf(process.platform === "win32" || process.platform === "darwin")(
+    "folds case where the filesystem does",
+    () => {
+      expect(isUserGlobalBundlesPath(globalPath.toUpperCase(), home)).toBe(true);
+    },
+  );
+
+  it("is false for a project file", () => {
+    expect(isUserGlobalBundlesPath(localBundlesPath(join(home, "repo", CONFIG_DIRNAME)), home)).toBe(false);
   });
 });
 

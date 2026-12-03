@@ -123,6 +123,24 @@ describe("readGradesCache -- corrupt JSON", () => {
     const result = await readGradesCache(synthHome);
     expect(result).toEqual({});
   });
+
+  it("logs both malformed shapes by default, and neither under quiet", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const grades = (): string[] =>
+        stderr.mock.calls.map((c) => String(c[0])).filter((s) => s.includes("grades.json"));
+      for (const content of ["{ not json", "[1, 2]"]) {
+        writeGradesFile(synthHome, content);
+        stderr.mockClear();
+        expect(await readGradesCache(synthHome, { quiet: true })).toEqual({});
+        expect(grades(), content).toEqual([]);
+        expect(await readGradesCache(synthHome)).toEqual({});
+        expect(grades(), content).toHaveLength(1);
+      }
+    } finally {
+      stderr.mockRestore();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

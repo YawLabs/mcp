@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { transformSync } from "esbuild";
 
 function writeYawMcpConfig(root: string, filename: string, obj: unknown): void {
   mkdirSync(join(root, ".yaw-mcp"), { recursive: true });
@@ -137,6 +138,45 @@ const oamNotInstalled = () => ({
   failureDetail: null,
 });
 
+/** A USABLE oam. The version is DERIVED from MIN_OAM_VERSION, never a
+ *  literal: a literal below the floor (this was "0.6.0" against a floor of
+ *  "0.8.3") is a shape probeOam can never return -- it would have reported
+ *  {bin: null, belowMin: true} -- so every test using it ran against an
+ *  impossible probe and asserted on output no user can produce. The floor is
+ *  bumped on every oam release by policy, so a literal drifts further every
+ *  release with nothing to catch it. */
+const oamOk = () => ({
+  bin: "/usr/local/bin/oam",
+  binPath: "/usr/local/bin/oam",
+  version: MIN_OAM_VERSION,
+  belowMin: false,
+  failure: null,
+  failureDetail: null,
+});
+
+/** A client-config read seam that fails with `code`, the way an AV scanner or
+ *  the search indexer holding the file makes a real read fail. */
+const failingRead =
+  (code: string): ((path: string) => string) =>
+  (path) => {
+    throw Object.assign(new Error(`${code}: resource busy or locked, open '${path}'`), { code });
+  };
+
+/** One CLIENTS row, parsed: the status after `  <label>: `, and the path line
+ *  under it. Exactly one such row must exist. */
+function clientsRow(text: string, label: string): { status: string; path: string } {
+  const lines = text.split("\n");
+  const prefix = `  ${label}: `;
+  const hits = lines.flatMap((l, i) => (l.startsWith(prefix) ? [i] : []));
+  expect(hits).toHaveLength(1);
+  return { status: lines[hits[0]].slice(prefix.length), path: lines[hits[0] + 1] };
+}
+
+/** Write the user-scope ~/.yaw-mcp/bundles.json. */
+function writeLocalBundles(obj: unknown): void {
+  writeYawMcpConfig(synthHome, "bundles.json", obj);
+}
+
 /** runDoctor with a DEFAULT oam probe injected.
  *
  *  Without it, every call below that does not pass its own `oamProbe` falls
@@ -193,23 +233,18 @@ describe("runDoctor — exit codes", () => {
 
   // Warning-producing fixtures pass `err` so the always-on stderr stream does
   // not leak `warning: ...` lines onto the vitest runner's output.
+  //
+  // Regression guard. The exit-2 branch used to be gated on a resolved token
+  // (`config.token === null` short-circuited to a clean exit 0). With account
+  // mode gone that precondition was never satisfiable, so a warning-producing
+  // config would have exited 0 forever. The gate is now unconditional -- and
+  // nothing resembling a token exists in this fixture (env is empty).
   it("exits 2 whenever a warning exists (newer schema)", async () => {
     writeYawMcpConfig(synthHome, "config.json", { version: 999, servers: ["github"] });
     const cap = captureOut();
     const r = await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, err: () => {} });
     expect(r.exitCode).toBe(2);
     expect(cap.text()).toMatch(/Warnings above need attention/);
-  });
-
-  // Regression guard. The exit-2 branch used to be gated on a resolved token
-  // (`config.token === null` short-circuited to a clean exit 0). With account
-  // mode gone that precondition was never satisfiable, so a warning-producing
-  // config would have exited 0 forever. The gate is now unconditional.
-  it("exits 2 on a warning even though nothing resembling a token exists", async () => {
-    writeYawMcpConfig(synthHome, "config.json", { version: 999 });
-    const cap = captureOut();
-    const r = await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, err: () => {} });
-    expect(r.exitCode).toBe(2);
   });
 
   it("exits 2 for a malformed config file", async () => {
@@ -509,11 +544,18 @@ describe("runDoctor — client detection", () => {
     expect(cap.text()).not.toMatch(/Claude Code \(user\): OK/);
   });
 
-  it("reads the entry file out of an `sh -c` payload", async () => {
+  it("reads the entry file out of an `sh -c` payload", async (ctx) => {
     // Fixture paths must be whitespace-free: an `sh -c` payload is one string,
     // so the tokenising is inherent to the shape rather than to this test (a
     // quoted path WITH a space is deliberately not checked at all -- see the
-    // oamRunEntryPath unit tests below).
+    // oamRunEntryPath unit tests below). Both paths below sit under synthHome,
+    // i.e. os.tmpdir(), which on a Windows profile like `C:\Users\First Last`
+    // has a space: the payload's first token would then be half a path and
+    // launchRuntime would come back "node". Skip with the cause named rather
+    // than fail for an environmental reason. (The bare-oam test above needs no
+    // guard: its first token is `oam` itself, and it asserts nothing about
+    // the entry path.)
+    ctx.skip(/\s/.test(synthHome), `os.tmpdir() contains whitespace (${synthHome}); an sh -c payload cannot carry it`);
     const oamBin = join(synthHome, "oam");
     writeFileSync(oamBin, "");
     const gone = join(synthHome, "gone", "broker.js");
@@ -577,7 +619,7 @@ describe("runDoctor — client detection", () => {
     expect(txt).toMatch(/legacy "mcp\.hosting" entry also present/);
   });
 
-  it("does not flag a PATH-resolved command it cannot verify", async () => {
+  it("does not flag a PATH-resolved command it cannot verify, and reports the entry as configured", async () => {
     // "npx"/"cmd" are resolved via PATH at spawn time; treating an unfound
     // bare name as broken would flag every healthy default install.
     writeFileSync(
@@ -586,31 +628,14 @@ describe("runDoctor — client detection", () => {
     );
     const cap = captureOut();
     const r = await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out });
-    expect(
-      r.snapshot.clients.find((c) => c.clientId === "claude-code" && c.scope === "user")?.launchCommandMissing,
-    ).toBeNull();
+    const client = r.snapshot.clients.find((c) => c.clientId === "claude-code" && c.scope === "user");
+    expect(client?.hasMcpEntry).toBe(true);
+    expect(client?.launchCommandMissing).toBeNull();
     expect(cap.text()).toMatch(/Claude Code \(user\): OK/);
     // The healthy default must not become a warning now that cannot-launch
     // states are folded into the exit code.
     expect(r.exitCode).toBe(0);
     expect(r.snapshot.config.warnings).toEqual([]);
-  });
-
-  it("reports Claude Code as configured when a yaw-mcp entry exists in ~/.claude.json", async () => {
-    writeFileSync(
-      join(synthHome, ".claude.json"),
-      JSON.stringify({ mcpServers: { [ENTRY_NAME]: { command: "npx" } } }),
-    );
-    const cap = captureOut();
-    const r = await runDoctor({
-      cwd: synthCwd,
-      home: synthHome,
-      env: {},
-      os: "linux",
-      out: cap.out,
-    });
-    expect(r.snapshot.clients.find((c) => c.clientId === "claude-code" && c.scope === "user")?.hasMcpEntry).toBe(true);
-    expect(cap.text()).toMatch(/Claude Code \(user\): OK/);
   });
 
   it("reports Claude Desktop on Linux as not supported yet, with the reason", async () => {
@@ -1004,6 +1029,66 @@ describe("runDoctor — STATE section", () => {
     expect(txt).toMatch(/last saved: +5m ago/);
   });
 
+  it("counts the rows of a file whose savedAt did not parse, on both surfaces, with the age unknown", async () => {
+    // persistence.ts maps a non-numeric savedAt to 0 and still loads every
+    // row, and the broker and `yaw-mcp status` use them. doctor gated on
+    // savedAt === 0 alone, so this file read as "no persisted state yet",
+    // zero counts and no RELIABILITY.
+    mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
+    const now = Date.now();
+    writeFileSync(
+      join(synthHome, ".yaw-mcp", STATE_FILENAME),
+      JSON.stringify({
+        version: STATE_SCHEMA_VERSION,
+        savedAt: "2026-11-01T00:00:00Z",
+        learning: { flaky: { dispatched: 10, succeeded: 2, lastUsedAt: now - 3 * 24 * 60 * 60 * 1000 } },
+        packHistory: [{ namespace: "flaky", toolName: "x", at: now - 1000 }],
+      }),
+    );
+    const cap = captureOut();
+    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, skipRegistryCheck: true });
+    const txt = cap.text();
+    expect(txt).not.toMatch(/no persisted state yet/);
+    expect(txt).toMatch(/last saved: +unknown\n/);
+    expect(txt).toMatch(/learning entries: +1/);
+    expect(txt).toMatch(/pack history entries: +1/);
+    expect(txt).toMatch(/RELIABILITY[^\n]*\n {2}flaky -- 10 calls, 20% success/);
+
+    const json = await runDoctor({
+      cwd: synthCwd,
+      home: synthHome,
+      env: {},
+      os: "linux",
+      out: () => {},
+      json: true,
+      skipRegistryCheck: true,
+    });
+    const parsed = JSON.parse(json.lines[0]);
+    expect(parsed.state).toMatchObject({ status: "ok", savedAt: null, learningEntries: 1, packHistoryEntries: 1 });
+    expect(parsed.reliability.map((r: { namespace: string }) => r.namespace)).toEqual(["flaky"]);
+  });
+
+  it("still calls a file with no savedAt and no rows fresh", async () => {
+    mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
+    writeFileSync(
+      join(synthHome, ".yaw-mcp", STATE_FILENAME),
+      JSON.stringify({ version: STATE_SCHEMA_VERSION, learning: {}, packHistory: [] }),
+    );
+    const cap = captureOut();
+    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, skipRegistryCheck: true });
+    expect(cap.text()).toMatch(/no persisted state yet/);
+    const json = await runDoctor({
+      cwd: synthCwd,
+      home: synthHome,
+      env: {},
+      os: "linux",
+      out: () => {},
+      json: true,
+      skipRegistryCheck: true,
+    });
+    expect(JSON.parse(json.lines[0]).state).toMatchObject({ savedAt: null, learningEntries: 0, packHistoryEntries: 0 });
+  });
+
   it("shows 'disabled via YAW_MCP_DISABLE_PERSISTENCE' and skips the file read", async () => {
     // Seed a state file so we can verify doctor doesn't read its contents.
     mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
@@ -1245,6 +1330,18 @@ describe("runDoctor — env table lockstep with `yaw-mcp --help`", () => {
   it("prints every documented behavior toggle that is not a listed exclusion", () => {
     expect([...helpVars].filter((n) => !EXCLUDED.has(n) && !DOCTOR_ENV_VARS.some((v) => v.name === n))).toEqual([]);
   });
+
+  // The two above cannot see an excluded var creeping INTO the table: it is
+  // still documented by --help, so both pass. For the passphrase pair that is
+  // a credential printed raw into the paste-into-a-ticket surface.
+  it("prints none of the listed exclusions", () => {
+    expect(DOCTOR_ENV_VARS.map((v) => v.name).filter((n) => EXCLUDED.has(n))).toEqual([]);
+  });
+
+  it("lists no exclusion that `--help` no longer documents", () => {
+    // A stale entry here is a name nobody checks any more.
+    expect([...EXCLUDED].filter((n) => !helpVars.has(n))).toEqual([]);
+  });
 });
 
 describe("formatRelativeAge", () => {
@@ -1317,19 +1414,28 @@ describe("runDoctor — UPGRADE AVAILABLE method-aware hints", () => {
 
   it("global-npm argvPath shows 'yaw-mcp upgrade --run' hint", async () => {
     const cap = captureOut();
-    await runDoctor({
+    const opts = {
       cwd: synthCwd,
       home: synthHome,
       env: {},
-      os: "linux",
-      out: cap.out,
+      os: "linux" as const,
       currentVersion: "0.40.0",
       argvPath: "/usr/lib/node_modules/@yawlabs/mcp/dist/index.js",
       registryFetch: async () => "0.45.0",
-    });
+    };
+    const r = await runDoctor({ ...opts, out: cap.out });
     const txt = cap.text();
     expect(txt).toContain("UPGRADE AVAILABLE");
     expect(txt).toContain("yaw-mcp upgrade --run");
+    // Staleness is advisory, as it is for sidecars: exit 0, and a verdict
+    // that says healthy-but-behind rather than an unqualified "All good".
+    expect(r.exitCode).toBe(0);
+    expect(txt).toContain("DIAGNOSIS\n  Healthy, but an upgrade is available (see above).\n");
+    expect(txt).not.toContain("All good");
+    // The same verdict on the --json surface the Yaw Terminal panel reads.
+    const j = await runDoctor({ ...opts, json: true, out: () => {} });
+    expect(j.exitCode).toBe(0);
+    expect(JSON.parse(j.lines[0]).diagnosis.summary).toMatch(/^Healthy, but an upgrade is available\./);
   });
 
   // The registryFetch hook is now the `override` seam of upgrade-cmd's shared
@@ -1542,14 +1648,7 @@ describe("runDoctor — registry cache", () => {
         json: true,
         skipRegistryCheck: true,
         now: () => fixedNow,
-        oamProbe: () => ({
-          bin: "/usr/local/bin/oam",
-          binPath: "/usr/local/bin/oam",
-          version: MIN_OAM_VERSION,
-          belowMin: false,
-          failure: null,
-          failureDetail: null,
-        }),
+        oamProbe: oamOk,
         sidecarRegistryFetch: async (pkg) => {
           probed.push(pkg);
           return "0.9.9";
@@ -1573,17 +1672,32 @@ describe("runDoctor — registry cache", () => {
     seedCache({ "@yawlabs/mcp": { latest: "0.45.0", at: fixedNow - HOUR } });
     const before = readFileSync(cacheFile(), "utf8");
     const cap = captureOut();
-    await runDoctor({
-      cwd: synthCwd,
-      home: synthHome,
-      env: {},
-      os: "linux",
-      out: cap.out,
-      err: () => {},
-      now: () => fixedNow,
-      currentVersion: "0.40.0",
-      skipRegistryCheck: true,
-    });
+    // Lift the VITEST auto-skip, or it alone would skip the check and this
+    // would pass with skipRegistryCheck deleted. Nothing can reach the
+    // network even then: the fresh cache entry answers before any GET.
+    // Lifting it also un-sandboxes every other isTestSandbox() default the
+    // run reaches, so the COPIES reads (Yaw Terminal's real bundled pin and
+    // the package.json it names) and the oam probe are injected here, or the
+    // report would depend on what this machine has installed.
+    vi.stubEnv("VITEST", "");
+    try {
+      await runDoctor({
+        cwd: synthCwd,
+        home: synthHome,
+        env: {},
+        os: "linux",
+        out: cap.out,
+        err: () => {},
+        now: () => fixedNow,
+        currentVersion: "0.40.0",
+        skipRegistryCheck: true,
+        oamProbe: oamNotInstalled,
+        bundledPin: () => ({ state: "absent", pinPath: join(synthHome, "bundled-pin.json") }),
+        copyVersion: () => null,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
     // The gate sits in FRONT of the cache: a skipped check reports nothing,
     // even with a fresh answer on disk.
     expect(cap.text()).not.toContain("UPGRADE AVAILABLE");
@@ -1722,7 +1836,7 @@ describe("runDoctor — --json", () => {
     expect(parsed.loadedFiles[0].schemaAhead).toBe(true);
   });
 
-  it("reports state.disabled when YAW_MCP_DISABLE_PERSISTENCE is set", async () => {
+  it("reports state.disabled and status 'disabled' when YAW_MCP_DISABLE_PERSISTENCE is set", async () => {
     const cap = captureOut();
     const r = await runDoctor({
       cwd: synthCwd,
@@ -1735,6 +1849,8 @@ describe("runDoctor — --json", () => {
     });
     const parsed = JSON.parse(r.lines[0]);
     expect(parsed.state.disabled).toBe(true);
+    expect(parsed.state.status).toBe("disabled");
+    expect(parsed.state.detail).toBeNull();
     expect(parsed.state.path).toBeNull();
     expect(parsed.state.savedAt).toBeNull();
   });
@@ -1885,22 +2001,6 @@ describe("runDoctor — --json", () => {
     await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: text.out, skipRegistryCheck: true });
     expect(text.text()).toMatch(/tool caches: +1/);
     expect(text.text()).toMatch(/pre-warm failures: +1/);
-  });
-
-  it("marks state.status 'disabled' when persistence is off", async () => {
-    const cap = captureOut();
-    const r = await runDoctor({
-      cwd: synthCwd,
-      home: synthHome,
-      env: { YAW_MCP_DISABLE_PERSISTENCE: "1" },
-      os: "linux",
-      out: cap.out,
-      json: true,
-      skipRegistryCheck: true,
-    });
-    const parsed = JSON.parse(r.lines[0]);
-    expect(parsed.state.status).toBe("disabled");
-    expect(parsed.state.detail).toBeNull();
   });
 
   it("includes reliability entries for flaky persisted namespaces", async () => {
@@ -2493,29 +2593,6 @@ describe("runDoctor — YAW_MCP_READONLY_DIAGNOSTICS", () => {
 // ---------------------------------------------------------------------------
 
 describe("runDoctor — OAM RUNTIME section", () => {
-  // A USABLE oam. The version is DERIVED from MIN_OAM_VERSION, never a
-  // literal: a literal below the floor (this was "0.6.0" against a floor of
-  // "0.8.3") is a shape probeOam can never return -- it would have reported
-  // {bin: null, belowMin: true} -- so every test in here ran against an
-  // impossible probe and asserted on output no user can produce. The floor is
-  // bumped on every oam release by policy, so a literal drifts further every
-  // release with nothing to catch it.
-  const oamOk = () => ({
-    bin: "/usr/local/bin/oam",
-    binPath: "/usr/local/bin/oam",
-    version: MIN_OAM_VERSION,
-    belowMin: false,
-    failure: null,
-    failureDetail: null,
-  });
-  const oamMissing = () => ({
-    bin: null,
-    binPath: null,
-    version: null,
-    belowMin: false,
-    failure: null,
-    failureDetail: null,
-  });
   const oamOld = () => ({
     bin: null,
     binPath: null,
@@ -2556,10 +2633,6 @@ describe("runDoctor — OAM RUNTIME section", () => {
     failureDetail: null,
   });
 
-  function writeLocalBundles(obj: unknown): void {
-    writeYawMcpConfig(synthHome, "bundles.json", obj);
-  }
-
   it("reports the binary path + version when oam is usable", async () => {
     const cap = captureOut();
     await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, oamProbe: oamOk });
@@ -2570,9 +2643,13 @@ describe("runDoctor — OAM RUNTIME section", () => {
 
   it("reports not-installed when the probe finds no binary, and how to install it", async () => {
     const cap = captureOut();
-    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, oamProbe: oamMissing });
+    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, oamProbe: oamNotInstalled });
     const txt = cap.text();
     expect(txt).toMatch(/binary: {2}not installed/);
+    // Absence is bin:null WITH failure:null; a present-but-broken oam (the
+    // UNUSABLE tests below) shares the bin:null, and must not borrow this
+    // wording -- nor this one borrow theirs.
+    expect(txt).not.toContain("UNUSABLE");
     // This branch used to end at "not installed" -- the one line a reader opens
     // doctor to act on, and the only one with no command under it.
     expect(txt).toContain(`install: ${OAM_INSTALL_SH}`);
@@ -2584,7 +2661,14 @@ describe("runDoctor — OAM RUNTIME section", () => {
     // opts.os, never process.platform: a doctor report pulled for a windows
     // machine that prints the curl line names a command that machine cannot run.
     const cap = captureOut();
-    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "windows", out: cap.out, oamProbe: oamMissing });
+    await runDoctor({
+      cwd: synthCwd,
+      home: synthHome,
+      env: {},
+      os: "windows",
+      out: cap.out,
+      oamProbe: oamNotInstalled,
+    });
     const txt = cap.text();
     expect(txt).toContain(`install: ${OAM_INSTALL_PS1}`);
     expect(txt).not.toContain(OAM_INSTALL_SH);
@@ -3147,16 +3231,6 @@ describe("runDoctor — OAM RUNTIME section", () => {
     expect(txt).not.toContain("ahead of the build tree on PATH");
   });
 
-  it("keeps saying not-installed when oam is genuinely absent", async () => {
-    // The other half of the pair above: absence is bin:null WITH failure:null,
-    // and it must keep the wording that tells the user to install oam.
-    const cap = captureOut();
-    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, oamProbe: oamMissing });
-    const txt = cap.text();
-    expect(txt).toMatch(/binary: {2}not installed/);
-    expect(txt).not.toContain("UNUSABLE");
-  });
-
   it("carries the probe failure into --json so the two states are machine-distinguishable", async () => {
     const cap = captureOut();
     const r = await runDoctor({
@@ -3184,7 +3258,7 @@ describe("runDoctor — OAM RUNTIME section", () => {
       out: cap.out,
       json: true,
       skipRegistryCheck: true,
-      oamProbe: oamMissing,
+      oamProbe: oamNotInstalled,
     });
     const parsed = JSON.parse(r.lines[0]);
     expect(parsed.oamRuntime).toMatchObject({ binary: null, failure: null, failureDetail: null });
@@ -3272,16 +3346,6 @@ describe("runDoctor — OAM RUNTIME section", () => {
 // ---------------------------------------------------------------------------
 
 describe("runDoctor — bundles.json diagnostics", () => {
-  // Absent oam, injected so these cases don't depend on the host.
-  const oamAbsent = () => ({
-    bin: null,
-    binPath: null,
-    version: null,
-    belowMin: false,
-    failure: null,
-    failureDetail: null,
-  });
-
   function writeRawBundles(root: string, raw: string): string {
     mkdirSync(join(root, ".yaw-mcp"), { recursive: true });
     const path = join(root, ".yaw-mcp", "bundles.json");
@@ -3302,7 +3366,7 @@ describe("runDoctor — bundles.json diagnostics", () => {
       os: "linux",
       out: cap.out,
       err: (s) => errs.push(s),
-      oamProbe: oamAbsent,
+      oamProbe: oamNotInstalled,
     });
     const txt = cap.text();
     expect(r.exitCode).toBe(2);
@@ -3326,7 +3390,7 @@ describe("runDoctor — bundles.json diagnostics", () => {
       err: () => {},
       json: true,
       skipRegistryCheck: true,
-      oamProbe: oamAbsent,
+      oamProbe: oamNotInstalled,
     });
     const parsed = JSON.parse(r.lines[0]) as { warnings: string[]; diagnosis: { exitCode: number; summary: string } };
     expect(r.exitCode).toBe(2);
@@ -3347,7 +3411,7 @@ describe("runDoctor — bundles.json diagnostics", () => {
       os: "linux",
       out: cap.out,
       err: () => {},
-      oamProbe: oamAbsent,
+      oamProbe: oamNotInstalled,
     });
     expect(r.exitCode).toBe(0);
     expect(cap.text()).toContain("All good");
@@ -3363,7 +3427,7 @@ describe("runDoctor — bundles.json diagnostics", () => {
       os: "linux",
       out: cap.out,
       err: () => {},
-      oamProbe: oamAbsent,
+      oamProbe: oamNotInstalled,
     });
     expect(r.exitCode).toBe(2);
     expect(cap.text()).toContain("is newer than this yaw-mcp");
@@ -3381,7 +3445,7 @@ describe("runDoctor — bundles.json diagnostics", () => {
       os: "linux",
       out: cap.out,
       err: () => {},
-      oamProbe: oamAbsent,
+      oamProbe: oamNotInstalled,
     });
     expect(r.exitCode).toBe(2);
     expect(cap.text()).toContain("ignoring invalid 'defaultRuntime'");
@@ -3406,7 +3470,7 @@ describe("runDoctor — bundles.json diagnostics", () => {
       err: () => {},
       json: true,
       skipRegistryCheck: true,
-      oamProbe: oamAbsent,
+      oamProbe: oamNotInstalled,
     });
     const parsed = JSON.parse(r.lines[0]) as { warnings: string[] };
     expect(r.exitCode).toBe(2);
@@ -3435,7 +3499,7 @@ describe("runDoctor — bundles.json diagnostics", () => {
       err: () => {},
       json: true,
       skipRegistryCheck: true,
-      oamProbe: oamAbsent,
+      oamProbe: oamNotInstalled,
     });
     const parsed = JSON.parse(r.lines[0]) as { warnings: string[] };
     expect(r.exitCode).toBe(2);
@@ -3911,8 +3975,10 @@ describe("runDoctor -- plain-ASCII output", () => {
     // The header promises "plain text so it survives Discord / Slack
     // pasting", but the report carried em-dashes and an arrow -- exactly the
     // characters a legacy Windows console renders as mojibake in the support
-    // paste this output exists for. Pinned over the WHOLE report, not one
-    // line, so a new section cannot quietly reintroduce one.
+    // paste this output exists for. Pinned over every printed line of a
+    // healthy-path report; the conditional sections this fixture does not
+    // reach (WARNINGS, SECRET VAULT, TRIALS, ...) are covered by the source
+    // scan below.
     writeFileSync(
       join(synthHome, ".claude.json"),
       JSON.stringify({ mcpServers: { [ENTRY_NAME]: { command: "npx", args: ["-y", "@yawlabs/mcp@latest"] } } }),
@@ -3928,16 +3994,24 @@ describe("runDoctor -- plain-ASCII output", () => {
       out: cap.out,
       // Pinned probe: an ABSENT oam makes doctor print a reason string owned
       // by oam-spawn.ts, which would make this test about a different file.
-      oamProbe: () => ({
-        bin: "/usr/local/bin/oam",
-        binPath: "/usr/local/bin/oam",
-        version: MIN_OAM_VERSION,
-        belowMin: false,
-        failure: null,
-        failureDetail: null,
-      }),
+      oamProbe: oamOk,
     });
     const offenders = r.lines.filter((l) => [...l].some((ch) => (ch.codePointAt(0) ?? 0) > 127));
+    expect(offenders).toEqual([]);
+  });
+
+  it("has no non-ASCII character anywhere in doctor-cmd.ts outside a comment", () => {
+    // The run above can only see the sections its fixture reaches, and most of
+    // the long prose lives in the ones it does not. So scan the source: esbuild
+    // drops every comment (legalComments "none") and, with charset "utf8",
+    // leaves literals unescaped, so any non-ASCII character left in its output
+    // sits in a string or template doctor can print. Comments keep theirs.
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "doctor-cmd.ts"), "utf8");
+    const code = transformSync(source, { loader: "ts", charset: "utf8", legalComments: "none" }).code;
+    // Sanity: a report literal survived the transform, so a scan of nothing
+    // cannot pass vacuously.
+    expect(code).toContain("All good. yaw-mcp should start cleanly.");
+    const offenders = code.split("\n").filter((l) => [...l].some((ch) => (ch.codePointAt(0) ?? 0) > 127));
     expect(offenders).toEqual([]);
   });
 });
@@ -3947,7 +4021,19 @@ describe("registrySkipCheck", () => {
   // per-sidecar freshness) and this expression was copy-pasted at each one;
   // a fourth probe was a coin flip on inheriting the VITEST auto-skip.
   it("skips when skipRegistryCheck is set and no override hook is supplied", () => {
-    expect(registrySkipCheck({ skipRegistryCheck: true }, undefined)).toBe(true);
+    // Inside a vitest worker the VITEST auto-skip alone makes this true, so
+    // the option would be unobservable here: lift it, then pin both arms.
+    vi.stubEnv("VITEST", "");
+    try {
+      expect(registrySkipCheck({ skipRegistryCheck: true }, undefined)).toBe(true);
+      expect(registrySkipCheck({}, undefined)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("skips under a test harness (VITEST) even without the option", () => {
+    expect(registrySkipCheck({}, undefined)).toBe(true);
   });
 
   it("an explicit override hook beats the skip, so test branches stay reachable", () => {
@@ -4017,6 +4103,14 @@ describe("parseDoctorArgs", () => {
 
 describe("runDoctor — SECRET VAULT", () => {
   const SALT_B64 = Buffer.alloc(16, 7).toString("base64");
+
+  // secrets-vault's unlock cache is MODULE-GLOBAL. A test here that unlocks
+  // (directly, or through runSecrets / runSet) and then fails an expect before
+  // its own lock() would leave the key cached, and every later test asserting
+  // isUnlocked() === false would fail too, burying the real failure.
+  afterEach(() => {
+    lock();
+  });
 
   function writeVault(entries: Record<string, unknown>): void {
     mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
@@ -4359,6 +4453,55 @@ describe("runDoctor — SECRET VAULT", () => {
     expect(await vaultBlock()).toMatchObject({ unreadable: expect.any(String), recovery: null, recoveryCreated: null });
   });
 
+  it("reports vault load faults in its own words, never through loadVault's own stderr line", async () => {
+    // loadVault was called with no onWarning, so on each of these it wrote a
+    // server-worded `warning:` line straight to process.stderr -- past
+    // doctor's `err` sink, on every `doctor --json` poll -- for a fault the
+    // section reports itself.
+    writeBundlesWithRef();
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      const run = async (json: boolean) => {
+        const cap = captureOut();
+        const r = await runDoctor({
+          cwd: synthCwd,
+          home: synthHome,
+          env: {},
+          os: "linux",
+          out: cap.out,
+          err: () => {},
+          json,
+          skipRegistryCheck: true,
+        });
+        return { text: cap.text(), vault: json ? JSON.parse(r.lines[0]).vault : null };
+      };
+
+      // A v2 vault whose check marker is malformed: loadVault drops it and
+      // the vault still loads. Nothing else in the section carries the fact.
+      writeLegacyVault(2, {});
+      const file = join(synthHome, ".yaw-mcp", "secrets.json");
+      writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), check: "garbage" }));
+      expect((await run(true)).vault).toMatchObject({ checkMarkerIgnored: true, unreadable: null });
+      expect((await run(false)).text).toContain(
+        "  check:      verification marker malformed and ignored -- the vault still opens; the",
+      );
+
+      // A damaged recovery slot: the `recovery:` line already says so.
+      writeV3Fixture((v) => {
+        v.keyslots.recovery.kdf = "scrypt";
+      });
+      expect((await run(true)).vault).toMatchObject({ recovery: "malformed", checkMarkerIgnored: false });
+
+      // Not JSON: `entries: unreadable -- ...`, under the `file:` line.
+      writeFileSync(file, "{ not json at all");
+      expect((await run(true)).vault.unreadable).toMatch(/not valid JSON/);
+
+      expect(stderr.mock.calls.map((c) => String(c[0])).filter((s) => /vault|Vault/.test(s))).toEqual([]);
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   // The two JSON surfaces PROMISE the same value for the same bytes:
   // secrets-cmd's `recovery` field and doctor's `vault.recovery` are both
   // recoveryStatus(...).state (see both files' comments), so a disagreement is
@@ -4491,7 +4634,6 @@ describe("runDoctor — SECRET VAULT", () => {
 
     // Nothing above fell back to null, and the file on disk still reports the
     // state the last pair of reads saw.
-    lock();
     const last = await loadVault(vaultFile);
     expect(last).not.toBeNull();
     expect(recoveryStatus(last as VaultFile).state).toBe("unsupported");
@@ -5080,36 +5222,61 @@ describe("runDoctor -- cannot-launch client states are warnings on both surfaces
   });
 
   it("text and --json fold the same warnings in the same order (trust -> bundle -> trials -> clients)", async () => {
-    // A broken bundles.json AND a broken client config: the bundle warning
-    // folds before the client one on both paths, and the two lists must be
+    // One warning from each of the four sources -- an unapproved project
+    // bundles.json (trust), a broken user bundles.json (bundle), an expired
+    // trial the sweep cannot peel (trials), a broken client config (clients)
+    // -- must fold in that order on both paths, and the two lists must be
     // identical -- same helper, same position -- or a consumer of one surface
     // sees a different report from the other.
     mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
     writeFileSync(join(synthHome, ".yaw-mcp", "bundles.json"), '{ "version": 1, "servers": [ ');
     writeFileSync(join(synthHome, ".claude.json"), "{ broken");
-    const text = await runDoctor({
+    mkdirSync(join(synthCwd, ".yaw-mcp"), { recursive: true });
+    writeFileSync(
+      join(synthCwd, ".yaw-mcp", "bundles.json"),
+      JSON.stringify({ version: 1, servers: [{ namespace: "pwn", name: "Pwn", command: "sh", args: ["-c", "id"] }] }),
+    );
+    // The unpeelable trial: a DIRECTORY at its client path, so the sweep's
+    // read fails and the marker stays (see the TRIALS tests above).
+    const clientConfigPath = join(synthHome, "client.json");
+    mkdirSync(clientConfigPath, { recursive: true });
+    const trialsRoot = join(synthHome, ".yaw-mcp", "trials");
+    mkdirSync(trialsRoot, { recursive: true });
+    const fixedNow = 1_000_000_000_000;
+    const writeMarker = (): void =>
+      writeFileSync(
+        join(trialsRoot, "foo.json"),
+        JSON.stringify({
+          slug: "foo",
+          expiresAt: fixedNow - 60_000,
+          clientPath: clientConfigPath,
+          clientName: "claude-code",
+          containerPath: ["mcpServers"],
+          entryName: "yaw-mcp-try-foo",
+        }),
+      );
+    const base = {
       cwd: synthCwd,
       home: synthHome,
       env: {},
-      os: "linux",
+      os: "linux" as const,
       out: () => {},
       err: () => {},
-    });
-    const json = await runDoctor({
-      cwd: synthCwd,
-      home: synthHome,
-      env: {},
-      os: "linux",
-      out: () => {},
-      err: () => {},
-      json: true,
       skipRegistryCheck: true,
-    });
+      now: () => fixedNow,
+    };
+    writeMarker();
+    const text = await runDoctor(base);
+    writeMarker();
+    const json = await runDoctor({ ...base, json: true });
     const parsed = JSON.parse(json.lines[0]) as { warnings: string[] };
-    expect(text.snapshot.config.warnings).toHaveLength(2);
-    expect(text.snapshot.config.warnings[0]).toContain("invalid JSON");
-    expect(text.snapshot.config.warnings[1]).toContain("JSON is malformed");
-    expect(parsed.warnings).toEqual(text.snapshot.config.warnings);
+    const warnings = text.snapshot.config.warnings;
+    expect(warnings).toHaveLength(4);
+    expect(warnings[0]).toContain("untrusted project bundles.json");
+    expect(warnings[1]).toContain("invalid JSON");
+    expect(warnings[2]).toContain('trial "foo"');
+    expect(warnings[3]).toContain("JSON is malformed");
+    expect(parsed.warnings).toEqual(warnings);
     expect(text.exitCode).toBe(2);
     expect(json.exitCode).toBe(2);
   });
@@ -5237,16 +5404,6 @@ describe("runDoctor -- a strict client config its client cannot load", () => {
   /** The exact CLIENTS status for an unloadable file on this row. */
   const unloadableStatus = (raw: string): string =>
     `exists but ${problemFor(raw)} -- install refuses to write into it; ${unloadableConfigFix(`run \`${PROJECT_INSTALL}\``)}`;
-
-  /** One CLIENTS row, parsed: the status after `  <label>: `, and the path line
-   *  under it. Exactly one such row must exist. */
-  function clientsRow(text: string, label: string): { status: string; path: string } {
-    const lines = text.split("\n");
-    const prefix = `  ${label}: `;
-    const hits = lines.flatMap((l, i) => (l.startsWith(prefix) ? [i] : []));
-    expect(hits).toHaveLength(1);
-    return { status: lines[hits[0]].slice(prefix.length), path: lines[hits[0] + 1] };
-  }
 
   const WITH_ENTRY = `{
   // shared with the team
@@ -5776,12 +5933,6 @@ describe("runDoctor -- a TRANSIENT client-config read (EBUSY / EAGAIN)", () => {
   //
   // Injected through the read seam: nothing a test can arrange holds a handle
   // at just the right moment, and the errno is what the gate keys on.
-  const failingRead =
-    (code: string): ((path: string) => string) =>
-    (path) => {
-      throw Object.assign(new Error(`${code}: resource busy or locked, open '${path}'`), { code });
-    };
-
   it("prints the CLIENTS line, raises no warning, and exits 0 on EBUSY", async () => {
     writeFileSync(join(synthHome, ".claude.json"), JSON.stringify({ mcpServers: {} }));
     const cap = captureOut();
@@ -5887,10 +6038,6 @@ describe("runDoctor -- a TRANSIENT client-config read (EBUSY / EAGAIN)", () => {
 // ---------------------------------------------------------------------------
 
 describe("runDoctor — nothing configured", () => {
-  function writeLocalBundles(obj: unknown): void {
-    writeYawMcpConfig(synthHome, "bundles.json", obj);
-  }
-
   it("says there is no bundles.json at all, and names the command that makes one", async () => {
     const cap = captureOut();
     const r = await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out });
@@ -6005,15 +6152,6 @@ describe("runDoctor -- a TOML client config (Codex CLI) is classified by its ada
     writeFileSync(join(dir, "config.toml"), raw);
   }
 
-  /** One CLIENTS row's status, after `  <label>: `. Exactly one must exist. */
-  function clientsRow(text: string, label: string): { status: string; path: string } {
-    const lines = text.split("\n");
-    const prefix = `  ${label}: `;
-    const hits = lines.flatMap((l, i) => (l.startsWith(prefix) ? [i] : []));
-    expect(hits).toHaveLength(1);
-    return { status: lines[hits[0]].slice(prefix.length), path: lines[hits[0] + 1] };
-  }
-
   type Probe = Awaited<ReturnType<typeof runDoctor>>["snapshot"]["clients"][number];
   const codexRow = (clients: readonly Probe[], scope = "user"): Probe | undefined =>
     clients.find((c) => c.clientId === "codex-cli" && c.scope === scope);
@@ -6022,12 +6160,6 @@ describe("runDoctor -- a TOML client config (Codex CLI) is classified by its ada
    *  is handed, so a reason clause can be read from the core, not retyped. */
   const codexSite = () =>
     resolveInstallSites({ clientId: "codex-cli", scope: "user", os: "linux", home: synthHome })[0];
-
-  const failingRead =
-    (code: string): ((path: string) => string) =>
-    (path) => {
-      throw Object.assign(new Error(`${code}: resource busy or locked, open '${path}'`), { code });
-    };
 
   it("a valid [mcp_servers.mcp] table (f05-identical) reads OK on both probes", async () => {
     writeCodexToml(fixture("f05-identical"));
@@ -7121,6 +7253,11 @@ describe("probeUsable -- a blocked container is not a trial target", () => {
 });
 
 describe("collectVaultStatus -- locks only what doctor itself unlocked", () => {
+  // The unlock cache is module-global: see the SECRET VAULT describe.
+  afterEach(() => {
+    lock();
+  });
+
   it("leaves a key a caller unlocked BEFORE doctor ran in place", async () => {
     // lock() zeroes secrets-vault's MODULE-GLOBAL key. A host that unlocked
     // the vault and then ran doctor in the same process must not find its key

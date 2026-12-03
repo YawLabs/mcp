@@ -143,7 +143,7 @@ function archiveExt(): "zip" | "tar.gz" {
 }
 
 /** How long a single `<cmd> --version` probe gets before it is inconclusive. */
-export const PATH_PROBE_TIMEOUT_MS = 3_000;
+const PATH_PROBE_TIMEOUT_MS = 3_000;
 
 /** What one probe actually observed.
  *
@@ -561,18 +561,23 @@ async function resolveUv(): Promise<string> {
   // linux libc, so a glibc cache entry can't shadow a musl one.
   const installDir = path.join(cacheDir(), "uv", UV_VERSION, target);
   const finalBin = path.join(installDir, binName());
+  const archiveName = `uv-${target}.${archiveExt()}`;
   // Same predicate the race fallback below uses -- isFile() AND non-empty, not
   // a bare existence check. Nothing on this path ever invalidates the cache, so
   // a truncated (interrupted rename/copy) or non-regular finalBin accepted here
   // is trusted for the life of the install dir; requiring a real, non-empty
   // file lets a poisoned entry fall through to a re-download instead.
   const cached = await fs.stat(finalBin).catch(() => null);
-  if (cached?.isFile() && cached.size > 0) return finalBin;
+  if (cached?.isFile() && cached.size > 0) {
+    // The cache hit is the path every later run takes, so it is the one that
+    // can reclaim what a killed bootstrap left behind (see sweepUvLeftovers).
+    await sweepUvLeftovers(installDir, archiveName);
+    return finalBin;
+  }
 
   await fs.mkdir(installDir, { recursive: true });
   log("info", "Bootstrapping uv", { version: UV_VERSION, target, cache: installDir });
 
-  const archiveName = `uv-${target}.${archiveExt()}`;
   const archiveUrl = `${RELEASE_BASE}/${archiveName}`;
   const shaUrl = `${archiveUrl}.sha256`;
 
@@ -651,8 +656,46 @@ async function resolveUv(): Promise<string> {
     await fs.rm(archivePath, { force: true }).catch(() => {});
   }
 
+  await sweepUvLeftovers(installDir, archiveName);
   log("info", "uv bootstrap complete", { bin: finalBin });
   return finalBin;
+}
+
+/** How old another process's per-pid archive or extract dir must be before
+ *  sweepUvLeftovers treats it as abandoned. Both live only from the archive
+ *  write to the rename -- one extraction, bounded by UV_EXTRACT_TIMEOUT_MS --
+ *  so ten minutes is far past any live bootstrap. */
+const UV_LEFTOVER_STALE_MS = 10 * 60_000;
+
+/** Remove the per-pid archives (`uv-<target>.<pid>.<ext>`) and
+ *  `extract-<pid>-<ts>` dirs a bootstrap killed mid-install left in
+ *  `installDir`. The `finally` above removes only the running process's own,
+ *  so a broker torn down between the archive write and the rename (MCP clients
+ *  kill process trees routinely) left ~20MB there for good: once any run
+ *  installs finalBin, every later one takes the cache hit and never looks at
+ *  the directory again. Only entries older than UV_LEFTOVER_STALE_MS go, so a
+ *  concurrent bootstrap's live files are left alone. Best-effort: any failure
+ *  just leaves the entry for the next run. */
+async function sweepUvLeftovers(installDir: string, archiveName: string): Promise<void> {
+  const ext = archiveName.endsWith(".tar.gz") ? ".tar.gz" : path.extname(archiveName);
+  const stem = archiveName.slice(0, archiveName.length - ext.length);
+  const isLeftover = (name: string): boolean =>
+    /^extract-\d+-\d+$/.test(name) ||
+    (name.startsWith(`${stem}.`) && name.endsWith(ext) && /^\d+$/.test(name.slice(stem.length + 1, -ext.length)));
+  let names: string[];
+  try {
+    names = await fs.readdir(installDir);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    if (!isLeftover(name)) continue;
+    const full = path.join(installDir, name);
+    const st = await fs.stat(full).catch(() => null);
+    if (!st || now - st.mtimeMs < UV_LEFTOVER_STALE_MS) continue;
+    await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /**

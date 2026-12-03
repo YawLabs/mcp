@@ -106,7 +106,7 @@ import { PackDetector } from "./pack-detect.js";
 import { userConfigDir } from "./paths.js";
 import {
   isPersistenceDisabled,
-  loadState,
+  loadStateClassified,
   type PersistedPrewarmFailure,
   type PersistedToolCacheEntry,
   PREWARM_FAILURE_BACKOFF_MS,
@@ -132,10 +132,12 @@ import {
   isRoutingFaultResult,
   type PromptRoute,
   type ResourceRoute,
+  resolveToolInput,
   routePromptGet,
   routeResourceRead,
   routeToolCall,
   type ToolExposure,
+  type ToolInputResolution,
   type ToolRoute,
 } from "./proxy.js";
 import { type Content, pruneContent } from "./prune.js";
@@ -1243,10 +1245,15 @@ type SecretPageFailure = "no-page" | "no-browser" | "expired";
  *  prompt never got an answer from the user: the client declares no
  *  elicitation mode, the request errored or timed out, or the page closed
  *  under it (shutdown, or its listener failing after listen) -- as opposed to
- *  "declined", which IS the user's answer. */
+ *  "declined", which IS the user's answer. "cancelled" is the dialog
+ *  dismissed with no choice made (Esc, closing it: the elicitation's
+ *  "cancel" action), which the spec keeps apart from an explicit "decline"
+ *  -- a reflex, not a decision, so it must not end the asking for the
+ *  session the way a decline does. */
 type LoopbackEntryResult =
   | { kind: "submitted"; values: Record<string, string> }
   | { kind: "declined" }
+  | { kind: "cancelled" }
   | { kind: "unreachable"; reason: SecretPageFailure }
   | { kind: "failed" };
 
@@ -1535,13 +1542,27 @@ export class ConnectServer {
   // Stop-asking latch for the VAULT PASSPHRASE elicitation. Not keyed by
   // namespace like elicitedEnv, because the passphrase is not per-server --
   // one vault, one passphrase, and every server with `${secret:...}` refs
-  // needs the same one. Set by a VERIFIED passphrase, an explicit decline, or
-  // exhausting MAX_VAULT_PASSPHRASE_PROMPTS. A rejected typo deliberately
-  // does NOT set it: the value is verified before it is stored, so a slip
-  // costs one retry instead of every vault-backed server for the session.
+  // needs the same one. Set by a VERIFIED passphrase, an explicit decline of
+  // a prompt an explicit activation raised, or a page that could not be
+  // started or shown. A rejected typo deliberately does NOT set it: the value
+  // is verified before it is stored, so a slip costs one retry instead of
+  // every vault-backed server for the session. Nor does a dismissed dialog
+  // (cancel), or any answer to a prompt pre-warm raised and still owns (see
+  // vaultPrewarmDismissed). Spending MAX_VAULT_PASSPHRASE_PROMPTS ends the
+  // asking too, but through the count, not this flag -- see vaultAskingEnded
+  // -- so an attempt can be refunded once its outcome is known.
   private vaultPassphraseElicited = false;
+  // Pre-warm's own stop-asking latch for the vault prompt. Set when a prompt
+  // pre-warm raised (on the 2025 protocol, seconds after startup, for a
+  // server the user has not asked for) is declined or dismissed while
+  // pre-warm still owns the namespace (prewarmOwns): later pre-warm batches
+  // stop asking, while an explicit activate still can -- including one that
+  // joins a pre-warm attempt, which claims it.
+  // Latching the session on that answer locked every vault-backed server
+  // until restart over one reflexive Esc.
+  private vaultPrewarmDismissed = false;
   // Set alongside the latch when the latch was set by a VERIFIED passphrase
-  // (as opposed to a decline, an unreachable page, or the spent budget). Lets
+  // (as opposed to a decline or an unreachable page). Lets
   // a later "invalid" refusal be read for what it is -- the vault was
   // re-keyed (rotated or reset by another process) after this session
   // unlocked it -- instead of as a generic activation failure.
@@ -1605,7 +1626,9 @@ export class ConnectServer {
   // submitted branch of maybeElicitAndRetry), and "no-page" / "no-browser"
   // are wall-shaped failures a follow-up activate would hit identically,
   // so the user gets the bundles.json hint on every attempt. An expired page
-  // never latches: the user may simply have been away.
+  // never latches: the user may simply have been away. Nor does a dismissed
+  // page (cancel), or a decline of a prompt pre-warm raised and still owns
+  // (see credentialEntryRefusal).
   //
   // There is no reset for either prompt's latch short of a new ConnectServer.
   // This one is cleared only by shutdown(); the vault's
@@ -1623,6 +1646,19 @@ export class ConnectServer {
   // same promise as the first; the entry is cleared when the promise
   // settles (success or failure).
   private activationInflight = new Map<string, Promise<ActivationResult>>();
+  // Namespaces whose latest activation stopped at a vault or credential
+  // prompt it had no client request to carry (2026-07-28, no InputLeg:
+  // noRequestToAskOn). Read by an explicit activate that joined that
+  // activation in flight -- see activateOne -- and cleared whenever a new
+  // activation of the namespace starts.
+  private askDeferred = new Set<string>();
+  // The activation promises prewarmDormantServers started. Every explicit
+  // caller that joins one is checked for a deferred ask once it settles (see
+  // activateOne), not only the first: claiming the namespace from
+  // prewarmNamespaces happens once, but each joiner after it would otherwise
+  // get the same prompt-less failure. Weak, so a settled promise needs no
+  // cleanup.
+  private prewarmActivations = new WeakSet<Promise<ActivationResult>>();
   // Tracks namespaces whose current activationInflight was initiated by
   // prewarmDormantServers. An explicit mcp_connect_activate clears the
   // namespace from this set, which prevents prewarm from disconnecting a
@@ -1726,6 +1762,10 @@ export class ConnectServer {
   // single write; flushed synchronously on shutdown.
   private persistenceReady = false;
   private stateSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  // Retry delay while state.json keeps failing its re-read (see
+  // flushStateSave); 0 when the last save did not hit that, so the plain
+  // debounce applies.
+  private stateSaveBackoffMs = 0;
   // Merging saver: every flush takes the cross-process state.json lock,
   // re-reads the file and lands only this process's delta, so concurrent
   // yaw-mcp panes stop overwriting each other (see persistence.ts StateSync).
@@ -1740,11 +1780,12 @@ export class ConnectServer {
     applyMerged: (merged) => this.applyMergedState(merged),
   });
   private static readonly STATE_SAVE_DEBOUNCE_MS = 1000;
+  private static readonly STATE_SAVE_BACKOFF_MAX_MS = 60_000;
 
   // How long shutdown() will wait for in-flight activations before it
-  // stops caring and tears down anyway. Sized against index.ts's 10s
-  // force-exit timer — see the drain comment in shutdown() for the
-  // arithmetic.
+  // stops caring and tears down anyway. Sized against runShutdown's 10s
+  // SHUTDOWN_FORCE_EXIT_MS timer (shutdown-triggers.ts) — see the drain
+  // comment in shutdown() for the arithmetic.
   private static readonly SHUTDOWN_DRAIN_MS = 2000;
 
   constructor() {
@@ -1878,6 +1919,14 @@ export class ConnectServer {
     return leg ? leg.capabilities?.elicitation : this.pushCapabilities()?.elicitation;
   }
 
+  /** True when pre-warm started this activation and still owns it: no
+   *  explicit activate has claimed the namespace since (activateOne drops a
+   *  claimed one from prewarmNamespaces). `fromPrewarm` alone says how the
+   *  attempt started, not who is waiting on it now. */
+  private prewarmOwns(namespace: string, fromPrewarm: boolean): boolean {
+    return fromPrewarm && this.prewarmNamespaces.has(namespace);
+  }
+
   /** True when this activation cannot ask because the session is on
    *  2026-07-28 and nothing carries a prompt for it -- prewarm, auto-load, an
    *  exec step. Logged as a credential the next explicit activate will ask
@@ -1936,7 +1985,10 @@ export class ConnectServer {
    *  pushed opens its page, posts the prompt on this round and returns early;
    *  the call then answers with the prompt and a signed requestState naming it
    *  (SecretAskState). Spawn attempts made before the prompt run again on the
-   *  retry; nothing else in an activation has a side effect worth guarding.
+   *  retry. What the handlers book about the call itself -- the guide nudge
+   *  and observation tick (handleToolCall), dispatch's foundry trace,
+   *  re-dispatch record and runner-up fallback (handleDispatch) -- is skipped
+   *  on a round that posted a prompt and booked by the round that completes.
    *
    *  Retry: the codec has verified the state before this runs; the digest
    *  binds it to this call's name and arguments. The client's answer goes to
@@ -2209,10 +2261,14 @@ export class ConnectServer {
     });
   }
 
-  /** The outputSchema tools/list advertised for `wireName`, which
+  /** The outputSchema tools/list advertised for `name`, which
    *  projectCallToolResult needs to decide the 2025-era wrap. Read after the
    *  call, so a deferred server the call just activated is found too. */
-  private advertisedOutputSchema(wireName: string): Record<string, unknown> | undefined {
+  private advertisedOutputSchema(name: string): Record<string, unknown> | undefined {
+    // The caller's name may be an input alias handleToolCall resolved (#232).
+    const resolved = this.resolveToolName(name);
+    if (resolved.kind !== "route") return undefined;
+    const wireName = resolved.wire;
     const route = this.toolRoutes.get(wireName);
     if (!route) return undefined;
     return this.connections.get(route.namespace)?.tools.find((t) => t.namespacedName === wireName)?.outputSchema;
@@ -2312,6 +2368,10 @@ export class ConnectServer {
     this.toolCacheLearnedAt.set(namespace, Date.now());
     this.stampLearnedMeta(namespace, conn);
     this.scheduleStateSave();
+    // discover renders the learned list (`known tools:`, the cost label) and
+    // the pre-warm failure stampLearnedMeta just cleared; neither is in its
+    // memo key.
+    this.invalidateDiscoverCache();
   }
 
   /** Record the fingerprint + upstream version of a list just learned from
@@ -2335,6 +2395,9 @@ export class ConnectServer {
     if (configKey === undefined) return;
     this.prewarmFailures.set(namespace, { failedAt: Date.now(), configKey, message: scrubForWarning(message) });
     this.scheduleStateSave();
+    // discover renders this as its "startup pre-warm failed" warning, and the
+    // memo key does not see it.
+    this.invalidateDiscoverCache();
   }
 
   /** Could the running pre-warm still produce a route for any of these
@@ -2443,6 +2506,31 @@ export class ConnectServer {
       return render(example);
     }
     return null;
+  }
+
+  /** Resolve a tool name from exec or tools/call to the wire name it routes
+   *  under: a route unchanged, else a bare upstream name only one live or
+   *  cached server has (resolveToolInput). The inventory is the two sets the
+   *  routes are built from -- the connections and getDeferredServers. The
+   *  installed set (every configured namespace -- disabled or profile-blocked
+   *  ones too, since a name meant for them is still theirs -- plus anything
+   *  connected) keeps a name prefixed by another server's namespace from
+   *  resolving to a server that merely has an upstream tool spelled that way. */
+  private resolveToolName(name: string): ToolInputResolution {
+    if (this.toolRoutes.has(name)) return { kind: "route", wire: name };
+    const inventory: Array<[string, readonly string[]]> = [];
+    for (const [ns, conn] of this.connections) inventory.push([ns, conn.tools.map((t) => t.name)]);
+    for (const server of this.getDeferredServers()) {
+      inventory.push([server.namespace, (server.toolCache ?? []).map((t) => t.name)]);
+    }
+    const installed = new Set(this.connections.keys());
+    for (const server of this.config?.servers ?? []) installed.add(server.namespace);
+    return resolveToolInput(name, this.toolRoutes, inventory, installed);
+  }
+
+  /** The refusal for a bare tool name more than one server has. */
+  private static ambiguousToolText(name: string, candidates: readonly string[]): string {
+    return `Tool "${name}" is ambiguous: more than one server has a tool by that name. Call it by its full name: ${candidates.join(", ")}.`;
   }
 
   private rebuildRoutes(): void {
@@ -3232,8 +3320,8 @@ export class ConnectServer {
   private async loadStartupState(opts: { config?: ResolvedConfig }): Promise<void> {
     // Hydrate learning + pack-history state from ~/.yaw-mcp/state.json
     // before anything else so subsequent record* writes land on top of
-    // the restored signal rather than replacing it. loadState() never
-    // throws — missing/corrupt files yield an empty snapshot.
+    // the restored signal rather than replacing it. loadStateClassified()
+    // never throws — missing/corrupt files yield an empty snapshot.
     //
     // YAW_MCP_DISABLE_PERSISTENCE=1 keeps `persistenceReady` false, which
     // silently no-ops both the debounced scheduleStateSave() and the
@@ -3241,7 +3329,8 @@ export class ConnectServer {
     if (isPersistenceDisabled()) {
       log("info", "Cross-session persistence disabled via YAW_MCP_DISABLE_PERSISTENCE");
     } else {
-      const persisted = await loadState();
+      const loaded = await loadStateClassified();
+      const persisted = loaded.state;
       if (Object.keys(persisted.learning).length > 0 || persisted.packHistory.length > 0) {
         this.learning.loadSnapshot(persisted.learning);
         this.packDetector.loadSnapshot(persisted.packHistory);
@@ -3261,15 +3350,25 @@ export class ConnectServer {
         toolCache: this.exportToolCache(),
         prewarmFailures: this.exportPrewarmFailures(),
       });
-      // loadFailed means the state file exists but could not be READ (a
-      // transient handle error, not a missing or corrupt file), or was
-      // written by a newer yaw-mcp (persistence.ts: a stale-version file
-      // whose version is above STATE_SCHEMA_VERSION). The empty
-      // snapshot we just hydrated is a stand-in, not the truth -- leaving
-      // persistenceReady false keeps scheduleStateSave and the shutdown
-      // flush from overwriting the real file with it. Session-local
-      // learning is lost for this run; that is the safe direction.
-      if (!persisted.loadFailed) this.persistenceReady = true;
+      // loadFailed means the state file exists and the empty snapshot we
+      // just hydrated is a stand-in, not the truth. Its two causes differ in
+      // how long they last, so they are gated differently.
+      //
+      // Written by a NEWER yaw-mcp (a stale-version failure; persistence.ts
+      // flags only the above-STATE_SCHEMA_VERSION case): permanent while that
+      // file stays, so persistenceReady stays false for the session and the
+      // debounced save and shutdown flush never run. Session-local learning
+      // is lost for this run; that is the safe direction.
+      //
+      // Could not be READ (EBUSY/EACCES from an AV or indexer handle on
+      // win32): usually transient, and disabling saves for it dropped a whole
+      // session's learning over one locked read. Saving stays on, because
+      // StateSync already makes it safe: every save re-reads under the lock,
+      // defers while the file is still unreadable, and once it reads again
+      // merges only this session's delta (measured from the empty baseline
+      // set above) onto what is on disk -- it never writes the stand-in.
+      const newerFile = persisted.loadFailed === true && loaded.failure?.kind === "stale-version";
+      if (!newerFile) this.persistenceReady = true;
     }
 
     // Load the effective config (allow/deny lists + the install-nudge flag)
@@ -3473,7 +3572,9 @@ export class ConnectServer {
             // the state hydration at the top of start()), so name the one that
             // applies. Once per session: beginSession is latched.
             log("info", "YAW_MCP_AUTO_LOAD is set but persisted history is unavailable; skipping auto-load", {
-              reason: isPersistenceDisabled() ? "YAW_MCP_DISABLE_PERSISTENCE is set" : "state.json could not be read",
+              reason: isPersistenceDisabled()
+                ? "YAW_MCP_DISABLE_PERSISTENCE is set"
+                : "state.json was written by a newer yaw-mcp",
             });
           }
         }
@@ -3935,6 +4036,19 @@ export class ConnectServer {
     stepContent?: Array<{ type: string; text?: string }>;
   }> {
     const progress = opts?.inputLeg?.progress ?? createProgressReporter(ctx);
+    // A 2026-07-28 round that posts a secret-entry prompt is answered
+    // input_required, its reply is never read, and the client's retry runs
+    // this call again from the top (callToolCarryingInput). The once-per-
+    // session guide nudge and the observation tick are therefore left to the
+    // round that completes: spent here, the nudge latched on a reply nobody
+    // saw and was never delivered, and the tick aged every loaded server
+    // twice for one call. Each is decided after its handler has run, which is
+    // when the round's prompt (if any) has been posted.
+    const awaitingInput = (): boolean => Boolean(opts?.inputLeg?.ask);
+    const nudge = <T extends { content: Array<{ type: string; text: string }> }>(result: T): T =>
+      awaitingInput() ? result : this.attachGuideNudge(result);
+    const observe = <T>(result: T, credited?: string[]): Promise<T> =>
+      awaitingInput() ? Promise.resolve(result) : this.observed(result, credited);
     // THE meta-tool boundary. Everything about why it is here and not
     // anywhere else is on maybeReloadBundles; the two load-bearing facts at
     // this call site are that it runs BEFORE any branch below reads
@@ -3960,8 +4074,11 @@ export class ConnectServer {
       // that fills every optional string arg with "" must get the listing, and
       // handleDiscover tests the focus by `!== undefined` (unlike `context`,
       // which it tests by truthiness), so the coercion has to happen here.
-      // Trimmed for the same reason -- no namespace is whitespace.
-      const focus = typeof args.server === "string" && args.server.trim().length > 0 ? args.server : undefined;
+      // Trimmed for the same reason -- no namespace is whitespace -- and the
+      // trimmed value is the focus, so "gh " focuses on the installed gh
+      // rather than missing it.
+      const focusArg = typeof args.server === "string" ? args.server.trim() : "";
+      const focus = focusArg.length > 0 ? focusArg : undefined;
       if (args.listOnly === true) {
         return this.handleDiscover(
           typeof args.context === "string" ? args.context : undefined,
@@ -3986,7 +4103,7 @@ export class ConnectServer {
       // its own discover one tick idle, and the already-connected shortcut
       // (no activation, nothing reset) aged it like any bystander.
       const warmed: string[] = [];
-      const discovered = this.attachGuideNudge(
+      const discovered = nudge(
         await this.handleDiscoverWithAutoWarm(
           typeof args.context === "string" ? args.context : undefined,
           progress,
@@ -4008,7 +4125,7 @@ export class ConnectServer {
       // in the map -- crediting an unloaded one would start an idle count for
       // a connection that does not exist.
       if (focus !== undefined && this.connections.has(focus) && !warmed.includes(focus)) warmed.push(focus);
-      return this.observed(discovered, warmed);
+      return observe(discovered, warmed);
     }
     if (name === META_TOOLS.dispatch.name) {
       const intent = typeof args.intent === "string" ? args.intent : "";
@@ -4017,7 +4134,7 @@ export class ConnectServer {
       // Per-call override of the routing effort dial (off|auto|aggressive);
       // falls back to YAW_MCP_ROUTE_EFFORT when absent. See sampling-rank.ts.
       const routeEffort = typeof args.routeEffort === "string" ? args.routeEffort : undefined;
-      return this.attachGuideNudge(await this.handleDispatch(intent, budget, progress, routeEffort));
+      return nudge(await this.handleDispatch(intent, budget, progress, routeEffort));
     }
     if (name === META_TOOLS.activate.name) {
       const namespaces = resolveNamespaces(args);
@@ -4039,15 +4156,15 @@ export class ConnectServer {
         toolsFilter = names.length > 0 ? names : undefined;
       }
       const result = await this.handleActivate(namespaces, progress, toolsFilter);
-      return this.attachGuideNudge(result);
+      return nudge(result);
     }
     if (name === META_TOOLS.deactivate.name) {
       const namespaces = resolveNamespaces(args);
       const result = await this.handleDeactivate(namespaces);
-      return this.attachGuideNudge(result);
+      return nudge(result);
     }
     if (name === META_TOOLS.health.name) {
-      return this.observed(this.attachGuideNudge(this.handleHealth()));
+      return observe(nudge(this.handleHealth()));
     }
     if (name === META_TOOLS.readTool.name) {
       const serverArg = typeof args.server === "string" ? args.server : "";
@@ -4057,10 +4174,10 @@ export class ConnectServer {
       // reason a focused discover does (above): reading a loaded server's
       // schemas must not age it. A transient read of an unloaded server
       // registers nothing in this.connections, so there is nothing to credit.
-      return this.observed(this.attachGuideNudge(result), this.connections.has(serverArg) ? [serverArg] : []);
+      return observe(nudge(result), this.connections.has(serverArg) ? [serverArg] : []);
     }
     if (name === META_TOOLS.suggest.name) {
-      return this.observed(this.attachGuideNudge(this.handleSuggest()));
+      return observe(nudge(this.handleSuggest()));
     }
     if (name === META_TOOLS.findTool.name) {
       // typeof guard like every sibling arg: the low-level Server does not
@@ -4069,20 +4186,35 @@ export class ConnectServer {
       // raw TypeError out as a JSON-RPC internal error.
       const q = typeof args.query === "string" ? args.query : "";
       const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
-      return this.observed(this.attachGuideNudge(await this.handleFindTool(q, limit)));
+      return observe(nudge(await this.handleFindTool(q, limit)));
     }
     if (name === META_TOOLS.exec.name) {
       const result = await this.handleExec(args, ctx?.mcpReq?.signal);
-      return this.attachGuideNudge(result);
+      return nudge(result);
     }
     if (name === META_TOOLS.bundles.name) {
       const action = args.action === "match" ? "match" : "list";
-      return this.observed(this.attachGuideNudge(this.handleBundles(action)));
+      return observe(nudge(this.handleBundles(action)));
     }
     if (name === META_TOOLS.secrets.name) {
       const serverArg = typeof args.server === "string" ? args.server : undefined;
-      return this.observed(this.attachGuideNudge(await this.handleSecretsReport(serverArg)));
+      return observe(nudge(await this.handleSecretsReport(serverArg)));
     }
+
+    // Resolve an input alias (a bare upstream name only one server has, #232)
+    // to its wire name BEFORE the deny gate, so every check below -- deny,
+    // server refusal, route lookup, dispatch -- runs on the name that will
+    // actually be called, and an alias can never step around blockedTools.
+    // A known route resolves to itself; an unknown name stays as typed and
+    // reaches routeToolCall's "Unknown tool" exactly as before.
+    const resolved = this.resolveToolName(name);
+    if (resolved.kind === "ambiguous") {
+      return brandRoutingFault({
+        content: [{ type: "text", text: ConnectServer.ambiguousToolText(name, resolved.candidates) }],
+        isError: true,
+      });
+    }
+    if (resolved.kind === "route") name = resolved.wire;
 
     // Per-tool deny gate. Runs here, and the position is the property:
     // AFTER every meta-tool branch, so the control surface the user manages
@@ -4630,6 +4762,20 @@ export class ConnectServer {
     return tools.slice(0, 3).map((t) => t.name);
   }
 
+  // The footer example for discover's naming line (#232): the first of
+  // `names` (a server's bare upstream names, as rendered) whose wire name is
+  // not denied and routes to THIS server. A bundled fallback name has no
+  // route, and a shadowed name routes to another namespace, so neither is
+  // offered as something to call.
+  private callableExample(namespace: string, names: readonly string[]): string | undefined {
+    for (const name of names) {
+      const wire = `${namespace}_${name}`;
+      if (this.isToolDenied(wire)) continue;
+      if (this.toolRoutes.get(wire)?.namespace === namespace) return wire;
+    }
+    return undefined;
+  }
+
   // The BM25 view of one server. A LIVE tool list wins outright; a cold
   // server's list comes from mergeToolCache, the ONE place the learned list
   // (this.toolCache) is resolved, so it matches what discover's `known
@@ -4943,6 +5089,11 @@ export class ConnectServer {
 
     progress?.(`Auto-warming top candidate "${top.namespace}"`);
     const result = await this.activateOne(top.namespace, progress);
+    // The activation posted a secret-entry prompt on this 2026-07-28 round:
+    // the call answers input_required and its retry renders the listing.
+    // Rendering it here as well would spend the install-candidates block's
+    // per-CLI cooldown (recordNudges) on a reply nobody reads.
+    if (this.inputLegFor(progress)?.ask) return { content: [{ type: "text", text: result.message }] };
     if (result.ok) {
       onWarmed?.(top.namespace);
       // Auto-warm exists so a one-shot discover(context) is enough to
@@ -4993,10 +5144,12 @@ export class ConnectServer {
   // Drop the memoized discover body. The cache key covers only the components
   // discoverCacheKey (below) lists and explains, so state that discover
   // RENDERS but the key does not see -- activation failures
-  // (formatHealthWarning) and learning counters (usage:/reliability: lines)
-  // -- has to invalidate explicitly. Without this the exact case the cache
-  // was built for ("discover, failed activate, discover again") replays the
-  // pre-failure text and the model retries the dead server.
+  // (formatHealthWarning), learning counters (usage:/reliability: lines),
+  // learned tool lists (learnToolsFrom) and pre-warm failures
+  // (recordPrewarmFailure) -- has to invalidate explicitly. Without this the
+  // exact case the cache was built for ("discover, failed activate, discover
+  // again") replays the pre-failure text and the model retries the dead
+  // server.
   private invalidateDiscoverCache(): void {
     this.discoverCache = null;
   }
@@ -5327,6 +5480,14 @@ export class ConnectServer {
     // sees the short answer before the long list. Without this block
     // the relevance signal is easy to skim past — the per-server lines
     // carry a numeric score but no summary of WHY each matched.
+    //
+    // The tool names below (and on each `known tools:` line) are BARE upstream
+    // names, which do not route by themselves when the upstream's own names
+    // already carry its namespace (#232: puppeteer's puppeteer_navigate is
+    // served as puppeteer_puppeteer_navigate). The first one rendered that
+    // actually routes (callableExample) becomes the worked example in a
+    // single footer that says what to call.
+    let namingExample: string | undefined;
     if (context && !focused) {
       const matchedServers = sorted.filter((s) => {
         const score = scores.get(s.namespace);
@@ -5338,6 +5499,7 @@ export class ConnectServer {
         for (const server of matchedServers.slice(0, 5)) {
           const tools = this.matchedToolNames(server, queryTokens);
           const toolStr = tools.length > 0 ? ` → ${tools.join(", ")}` : "";
+          namingExample ??= this.callableExample(server.namespace, tools);
           lines.push(`  • ${server.namespace}${toolStr}`);
         }
         lines.push("");
@@ -5593,6 +5755,10 @@ export class ConnectServer {
             if (hidden > 0) omittedToolNames = true;
             const more = hidden > 0 ? ` (+${hidden} more)` : "";
             lines.push(`    known tools: ${shown.map(label).join(", ")}${more}`);
+            namingExample ??= this.callableExample(
+              server.namespace,
+              shown.map((t) => t.name),
+            );
           }
         }
       }
@@ -5611,6 +5777,13 @@ export class ConnectServer {
       );
     }
 
+    // The naming footer: one line wherever bare tool names rendered above.
+    if (namingExample !== undefined) {
+      lines.push(
+        `\nTool names above are the server's own; call one as <namespace>_<tool> (e.g. ${namingExample}). mcp_connect_exec and tools/call also accept a bare name that only one server has.`,
+      );
+    }
+
     // Overlapping tools block — detect bare tool names that appear in
     // ≥2 currently-connected servers. Dormant/installed-but-not-connected
     // servers are excluded; we only have live schemas for connected ones.
@@ -5626,6 +5799,9 @@ export class ConnectServer {
         const suffix = i === 0 ? " (use mcp_connect_dispatch to disambiguate)" : "";
         lines.push(`  ${o.bareName} — available in: ${o.namespaces.join(", ")}${suffix}`);
       }
+      // Each of these is also refused as ambiguous by exec and tools/call
+      // (which also count cached servers), so say what to pass instead.
+      lines.push("  A bare name listed here is ambiguous: call it by its full <namespace>_<tool> name.");
     }
 
     // Bundle completions — inline install nudge for curated stacks where
@@ -5833,8 +6009,10 @@ export class ConnectServer {
 
     // An explicit (non-prewarm) activation claims the namespace: prewarm
     // must not tear down a connection the user asked for.
+    let joinsPrewarm = false;
     if (!fromPrewarm) {
       const wasPrewarmClaim = this.prewarmNamespaces.delete(namespace);
+      joinsPrewarm = wasPrewarmClaim && this.activationInflight.has(namespace);
 
       // Joining a PREWARM-initiated in-flight activation needs its own cap
       // check: the prewarm activation skipped it (prewarm never advertises
@@ -5843,7 +6021,7 @@ export class ConnectServer {
       // mid-spawn slipped a live server past a full cap. On refusal, restore
       // the prewarm claim so prewarm's teardown proceeds normally, and
       // refuse exactly like a fresh activation would.
-      if (wasPrewarmClaim && this.activationInflight.has(namespace)) {
+      if (joinsPrewarm) {
         const capDecision = this.evaluateCapFor(namespace);
         if (!capDecision.allow) {
           this.prewarmNamespaces.add(namespace);
@@ -5860,12 +6038,45 @@ export class ConnectServer {
     const inflight = this.activationInflight.get(namespace);
     if (inflight) {
       progress?.(`"${namespace}" load already in flight — awaiting existing attempt`);
+      // On 2026-07-28 pre-warm has no client request to carry a vault or
+      // credential prompt, so its attempt gives up where the prompt would
+      // go and leaves the asking to "the next explicit activate" -- but an
+      // explicit activate that JOINED that attempt is the one that would
+      // have asked, and joining handed it the prompt-less failure instead.
+      // When this call can carry a prompt and pre-warm's attempt stopped at
+      // one, run the activation once more under this call's own request.
+      //
+      // Every joiner that can carry a prompt is checked, not only the one
+      // that claimed the namespace. Their callbacks run back to back when the
+      // attempt settles: the first re-run registers its own attempt, so a
+      // later joiner joins THAT instead of opening a second prompt.
+      const leg = this.inputLegFor(progress);
+      if (!fromPrewarm && leg && this.elicitationCapability(leg)) {
+        return inflight.then((r) => {
+          if (r.ok || r.capped || r.refused) return r;
+          // Whether THIS attempt stopped where a prompt would have gone, read
+          // after it settled. askDeferred alone is not enough: an explicit
+          // activate clears it when it starts its own attempt, so a mark left
+          // by an EARLIER activation is still set here and says nothing about
+          // the failure just received -- re-running on it would spawn a server
+          // the failure did not ask for. A pre-warm attempt carries its own
+          // evidence; a background one that gave up where a prompt goes is
+          // exactly the attempt that set the mark and left it standing.
+          if (!this.askDeferred.has(namespace) && !this.prewarmActivations.has(inflight)) return r;
+          // A re-run under another joiner's request is already in flight: the
+          // prompt this joiner would ask for has been asked, so join it.
+          const rerun = this.activationInflight.get(namespace);
+          if (rerun !== undefined && rerun !== inflight) return rerun;
+          return this.activateOne(namespace, progress);
+        });
+      }
       return inflight;
     }
 
     if (fromPrewarm) {
       this.prewarmNamespaces.add(namespace);
     }
+    this.askDeferred.delete(namespace);
 
     const promise = this.runActivateOne(namespace, progress, fromPrewarm).finally(() => {
       // Clear only if this promise is still the registered one. The
@@ -5878,6 +6089,7 @@ export class ConnectServer {
         this.activationInflight.delete(namespace);
       }
     });
+    if (fromPrewarm) this.prewarmActivations.add(promise);
     this.activationInflight.set(namespace, promise);
     return promise;
   }
@@ -6614,7 +6826,13 @@ export class ConnectServer {
     const leg = this.inputLegFor(progress);
     const answer = this.takeSecretAnswer(leg, credentialAskSubject(namespace));
     if (answer?.kind === "credential") {
-      if (answer.entry.kind !== "submitted") return this.credentialEntryRefusal(namespace, missing, answer.entry);
+      // prewarmOwned, exactly as the 2025 path below passes it: a decline that
+      // arrives HERE -- the answer to a prompt a previous round posted -- must
+      // not latch the namespace for the session either when pre-warm raised
+      // that prompt and still owns it.
+      if (answer.entry.kind !== "submitted") {
+        return this.credentialEntryRefusal(namespace, missing, answer.entry, this.prewarmOwns(namespace, fromPrewarm));
+      }
       isElicitRetry = true;
     }
 
@@ -6713,6 +6931,7 @@ export class ConnectServer {
         missing,
         era: "modern",
       });
+      this.askDeferred.add(namespace);
       return null;
     }
     if (!this.elicitationCapability(leg)) {
@@ -6794,7 +7013,9 @@ export class ConnectServer {
     }
     // Ended before it was posted (no page, shutdown): the round's slot is free.
     if (leg) leg.askClaimed = false;
-    if (entry.kind !== "submitted") return this.credentialEntryRefusal(namespace, missing, entry);
+    if (entry.kind !== "submitted") {
+      return this.credentialEntryRefusal(namespace, missing, entry, this.prewarmOwns(namespace, fromPrewarm));
+    }
     if (!this.storeCredentialValues(namespace, missing, entry.values)) return null;
     progress?.("Got credentials — retrying load");
     // Recurse — runActivateOne fills the env from elicitedEnv on this
@@ -6820,10 +7041,13 @@ export class ConnectServer {
   // The words for a missing-credential prompt that ended without values:
   // what maybeElicitAndRetry returns right after its prompt, and what a
   // 2026-07-28 re-run returns for the answer its retry brought back.
+  // `prewarmOwned`: pre-warm raised the prompt and no explicit activate has
+  // claimed the namespace since (prewarmOwns).
   private credentialEntryRefusal(
     namespace: string,
     missing: string[],
     entry: Exclude<LoopbackEntryResult, { kind: "submitted" }>,
+    prewarmOwned = false,
   ): ActivationResult | null {
     if (entry.kind === "failed") {
       log("info", "Credential elicitation did not complete", { namespace, missing });
@@ -6841,7 +7065,20 @@ export class ConnectServer {
       // hit the same answer. The early check above renders the raw
       // spawn error on follow-up -- a user who said no wants the
       // original "could not load" message, not a workaround hint.
-      this.credentialElicited.set(namespace, "declined");
+      // Except a prompt pre-warm raised, for a server nobody has called
+      // yet: that answer is about the interruption, as on the vault path.
+      // It spends its ask and latches nothing, so an explicit activate can
+      // still ask while MAX_CREDENTIAL_PROMPTS allows. Pre-warm itself
+      // tries each namespace once a session, so it needs no latch of its own.
+      if (!prewarmOwned) this.credentialElicited.set(namespace, "declined");
+      return null;
+    }
+    if (entry.kind === "cancelled") {
+      // Dismissed, not declined (see LoopbackEntryResult): the ask is spent,
+      // but nothing latches, so the next activate asks again while
+      // MAX_CREDENTIAL_PROMPTS allows -- the way an expired page is treated.
+      log("info", "User dismissed credential elicitation", { namespace });
+      if (this.shuttingDown) return this.shuttingDownRefusal(namespace);
       return null;
     }
     // entry.kind === "unreachable". Same latch rules as the vault path:
@@ -6946,7 +7183,10 @@ export class ConnectServer {
   // fail every vault-backed server until restart, with the latch preventing
   // the re-ask that could fix it. The user gets MAX_VAULT_PASSPHRASE_PROMPTS
   // tries in total across every server. A decline still ends it immediately
-  // -- that is an answer, not a typo.
+  // -- that is an answer, not a typo -- unless pre-warm raised the prompt and
+  // no explicit activate has claimed the namespace since, in which case it
+  // ends only pre-warm's asking (vaultPrewarmDismissed). A
+  // dismissed dialog (cancel) ends nothing but its own attempt.
   //
   // Concurrency: the prompt itself is deduped through vaultElicitInflight.
   // Prewarm runs three activations at once, so several namespaces can reach a
@@ -6985,9 +7225,10 @@ export class ConnectServer {
     // still re-ask while that budget lasts.
     //
     // Checked BEFORE the stop-asking latch, which governs STARTING a prompt:
-    // the winner sets that latch as it asks (and always on a verified
-    // answer), so testing it first would make a follower abandon the very
-    // prompt that is about to unlock the vault for it.
+    // the winner's ask can spend the last of the budget as it asks (and a
+    // verified answer always latches), so testing it first would make a
+    // follower abandon the very prompt that is about to unlock the vault for
+    // it.
     const joined = this.vaultElicitInflight;
     if (joined) {
       // On 2026-07-28 a follower whose own call holds a prompt -- the vault
@@ -7024,7 +7265,7 @@ export class ConnectServer {
       return null;
     }
 
-    if (this.vaultPassphraseElicited) {
+    if (this.vaultAskingEnded()) {
       // The latch was set by a passphrase that VERIFIED, and the same session
       // passphrase (it shadows the env var) now does not open the vault: the
       // vault was re-keyed -- rotated, or reset -- by another process since
@@ -7036,6 +7277,35 @@ export class ConnectServer {
       if (this.vaultPassphraseVerified && lastError.reason === "invalid") {
         return this.vaultRekeyedRefusal(namespace, lastError);
       }
+      // A LATCH is the user's own answer -- an explicit decline -- and the
+      // give-up path is deliberately right for it: the raw "could not load"
+      // text is what their action caused, and a workaround hint there reads as
+      // yaw-mcp second-guessing them. The credential path documents the same
+      // choice.
+      //
+      // A spent BUDGET is not an answer: nobody typed anything, the prompt was
+      // dismissed or its page expired MAX_VAULT_PASSPHRASE_PROMPTS times, and
+      // this server was never the problem. Falling through would log the stale
+      // "vault locked" error, book an activationFailures penalty that
+      // down-ranks a healthy server in dispatch, and word the reply as a spawn
+      // failure -- none of which a retry can act on. Say what ended the asking
+      // instead, the way the rejected and unreachable branches do. Newly
+      // reachable because a dismissed prompt now spends its attempt without
+      // latching, so two dismissals exhaust the budget with the latch still
+      // down.
+      if (!this.vaultPassphraseElicited) return this.vaultAskingOverRefusal(namespace, lastError);
+      return null;
+    }
+    // Keyed on who is waiting NOW, not on how the attempt started: an
+    // explicit activate that joined this pre-warm attempt claimed the
+    // namespace (activateOne drops it from prewarmNamespaces), and quietly
+    // giving up here would hand that caller the raw "vault locked" failure
+    // with no prompt -- and, on 2026-07-28, without the askDeferred mark its
+    // re-run waits for.
+    if (this.prewarmOwns(namespace, fromPrewarm) && this.vaultPrewarmDismissed) {
+      log("debug", "Vault is locked and a pre-warm prompt was already dismissed; leaving it to an explicit activate", {
+        namespace,
+      });
       return null;
     }
 
@@ -7046,6 +7316,7 @@ export class ConnectServer {
         reason: lastError.reason,
         era: "modern",
       });
+      this.askDeferred.add(namespace);
       return null;
     }
     if (!this.elicitationCapability(leg)) {
@@ -7061,7 +7332,7 @@ export class ConnectServer {
     if (leg?.askClaimed) return this.awaitingInputResult(namespace);
     if (leg) leg.askClaimed = true;
 
-    const prompt = this.promptForVaultPassphrase(namespace, lastError, progress);
+    const prompt = this.promptForVaultPassphrase(namespace, lastError, progress, fromPrewarm);
     this.vaultElicitInflight = prompt;
     // Only clear OUR entry: a later prompt (the re-ask after a typo)
     // registers its own, and this one must not delete it.
@@ -7119,13 +7390,43 @@ export class ConnectServer {
     return null;
   }
 
+  // Whether this session has stopped starting vault prompts: the latch
+  // (vaultPassphraseElicited), or every one of MAX_VAULT_PASSPHRASE_PROMPTS
+  // spent. The one predicate both the gate in elicitVaultPassphraseAndRetry
+  // and the retry hints read, so a hint cannot offer a prompt the gate will
+  // refuse.
+  private vaultAskingEnded(): boolean {
+    return this.vaultPassphraseElicited || this.vaultPassphrasePrompts >= MAX_VAULT_PASSPHRASE_PROMPTS;
+  }
+
+  // The result for a vault-locked server whose prompt BUDGET this session has
+  // spent without the user ever answering one -- every prompt was dismissed or
+  // its page expired -- so nothing was typed and the vault is still locked.
+  // Same reasoning as vaultPassphraseRejected and vaultPassphraseUnreachable:
+  // nothing is wrong with the server, so the give-up path's "spawn failed"
+  // would be a lie and its activationFailures entry would down-rank a healthy
+  // server in dispatch. NOT used when the latch is what ended the asking --
+  // that is an explicit decline, and the give-up path is right for it.
+  private vaultAskingOverRefusal(
+    namespace: string,
+    lastError: VaultPassphraseRequiredError,
+  ): { ok: false; message: string; isChanged: false } {
+    return {
+      ok: false,
+      isChanged: false,
+      message: `Could not load "${namespace}": your local secret vault, which ${vaultRefsClause(lastError)} references, is still locked, and yaw-mcp will not ask for the passphrase again this session. Set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env and restart this MCP client, or run \`yaw-mcp secrets unlock\` in a terminal.`,
+    };
+  }
+
   // The result for a passphrase the user typed that the vault gave nothing to
   // be checked against. Still reachable, though only by a race: the prompt is
   // raised only for a vault that exists, reads, and holds an entry (see
   // resolveServerEnv), so this means the vault was deleted, made unreadable,
-  // or emptied while the prompt was open. It was neither stored nor latched
-  // -- see promptForVaultPassphrase -- and like vaultPassphraseRejected it
-  // skips runActivateOne's give-up path: the server never got to run.
+  // or emptied while the prompt was open. It was neither stored nor latched,
+  // and its attempt was refunded -- see promptForVaultPassphrase -- so the
+  // "activate again" below is true even when it was the last attempt. Like
+  // vaultPassphraseRejected it skips runActivateOne's give-up path: the
+  // server never got to run.
   private vaultPassphraseUnverifiable(
     namespace: string,
     lastError: VaultPassphraseRequiredError,
@@ -7167,7 +7468,7 @@ export class ConnectServer {
     namespace: string,
     lastError: VaultPassphraseRequiredError,
   ): { ok: false; message: string; isChanged: false } {
-    const retryHint = this.vaultPassphraseElicited
+    const retryHint = this.vaultAskingEnded()
       ? " No further prompts this session: set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env and restart this MCP client."
       : ` Activate "${namespace}" again to try another passphrase.`;
     return {
@@ -7182,8 +7483,9 @@ export class ConnectServer {
   // for the same reason it skips runActivateOne's give-up path: nothing is
   // wrong with the server, and the original "vault locked" text would not
   // tell a user who said yes to the prompt that there was then nowhere to
-  // type. The retry hint reads the latch, which promptForVaultPassphrase sets
-  // for the two failures another prompt cannot fix (no page, no browser).
+  // type. The retry hint reads vaultAskingEnded: the budget, or the latch,
+  // which promptForVaultPassphrase sets for the two failures another prompt
+  // cannot fix (no page, no browser).
   private vaultPassphraseUnreachable(
     namespace: string,
     lastError: VaultPassphraseRequiredError,
@@ -7195,7 +7497,7 @@ export class ConnectServer {
         : reason === "no-page"
           ? "yaw-mcp could not start the local page that takes the passphrase in a masked field"
           : "the passphrase page expired with nothing submitted";
-    const retryHint = this.vaultPassphraseElicited
+    const retryHint = this.vaultAskingEnded()
       ? " No further prompts this session: set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env and restart this MCP client."
       : ` Activate "${namespace}" again for a new page, or set YAW_MCP_VAULT_PASSPHRASE in yaw-mcp's own env and restart this MCP client.`;
     return {
@@ -7394,7 +7696,7 @@ export class ConnectServer {
       }
       if (result.action !== "accept") {
         log("info", "User declined the secret entry prompt", { namespace, mode, action: result.action });
-        return { kind: "declined" };
+        return result.action === "cancel" ? { kind: "cancelled" } : { kind: "declined" };
       }
       // The latch went down while the dialog was up (a SIGTERM mid-prompt:
       // the round-trip is up to 60s). shutdown() has already closed the page,
@@ -7459,22 +7761,24 @@ export class ConnectServer {
   // which of these happened, because they need different words:
   //   unlocked    -- verified and stored; retry the activation.
   //   rejected    -- the user typed a passphrase and it did not verify.
-  //   unavailable -- declined; no answer (the elicitation request failed,
-  //                  or the page closed under the wait); or, from a drifted
-  //                  page only, an empty submission.
+  //   unavailable -- declined or dismissed; no answer (the elicitation
+  //                  request failed, or the page closed under the wait); or,
+  //                  from a drifted page only, an empty submission.
   //   unreachable -- the masked-entry page never took a passphrase.
   //   unverifiable -- typed, but the vault had nothing to check it against;
-  //                  not stored, not latched.
+  //                  not stored, not latched, attempt refunded.
   private async promptForVaultPassphrase(
     namespace: string,
     lastError: VaultPassphraseRequiredError,
     progress?: ProgressReporter,
+    fromPrewarm = false,
   ): Promise<VaultPromptOutcome> {
     // Count the ask BEFORE the round-trip: an elicitInput that throws must
     // still consume an attempt, or a client failing that request in a loop
-    // would re-prompt on every server with vault refs, forever.
+    // would re-prompt on every server with vault refs, forever. The count is
+    // what ends the asking at MAX_VAULT_PASSPHRASE_PROMPTS (vaultAskingEnded),
+    // so a prompt starting meanwhile sees this one's attempt as spent.
     this.vaultPassphrasePrompts++;
-    if (this.vaultPassphrasePrompts >= MAX_VAULT_PASSPHRASE_PROMPTS) this.vaultPassphraseElicited = true;
     progress?.("Vault is locked -- asking for the passphrase");
 
     // The two reasons need different words. "invalid" means a passphrase IS
@@ -7518,20 +7822,31 @@ export class ConnectServer {
     });
 
     if (entry.kind === "failed") return { kind: "unavailable" };
-    if (entry.kind === "declined") {
-      // An explicit decline is a decision, not a slip -- stop asking.
-      this.vaultPassphraseElicited = true;
+    if (entry.kind === "declined" || entry.kind === "cancelled") {
+      // Ownership is read when the answer arrives: an explicit activate that
+      // claimed the namespace while the prompt was up is the one this answer
+      // is for now.
+      if (this.prewarmOwns(namespace, fromPrewarm)) {
+        // Pre-warm asked on its own initiative, for a server nobody has
+        // called yet, seconds after startup. Whatever the answer, it is about
+        // THAT interruption, so it stops pre-warm asking and nothing more: an
+        // explicit activate can still ask while the budget lasts.
+        this.vaultPrewarmDismissed = true;
+      } else if (entry.kind === "declined") {
+        // An explicit decline is a decision, not a slip -- stop asking. A
+        // dismissal (cancel) is not one: it spent its attempt above and, like
+        // an expired page, leaves the rest of the budget to a later activate.
+        this.vaultPassphraseElicited = true;
+      }
       return { kind: "unavailable" };
     }
     if (entry.kind === "unreachable") {
       // No page, or no browser to show it in: asking again this session
       // would put up the same prompt and hit the same wall. An expired page
       // is different -- the user may simply have been away -- so it does
-      // not latch HERE. It still spent an attempt: the budget is counted at
-      // the top of this method, BEFORE the outcome is known, so the latch on
-      // MAX_VAULT_PASSPHRASE_PROMPTS may already have fired above for this
-      // very prompt. "Keeps the budget" means only that an expiry does not
-      // end the asking early.
+      // not latch. It still spent an attempt, counted at the top of this
+      // method, so it may have been the last one: an expiry does not end the
+      // asking early, but the budget can still end it.
       if (entry.reason !== "expired") this.vaultPassphraseElicited = true;
       return { kind: "unreachable", reason: entry.reason };
     }
@@ -7551,11 +7866,17 @@ export class ConnectServer {
     if (verdict === "unverifiable") {
       // Nothing to check it against. NOT stored and NOT latched: a vault
       // created later under a different passphrase would otherwise fail every
-      // vault-backed server until restart, with no prompt left to fix it.
+      // vault-backed server until restart, with no prompt left to fix it. The
+      // attempt is refunded for the same reason -- left spent, the last one
+      // ended the asking exactly as a latch would. Bounded all the same: the
+      // prompt is raised only for a vault with an entry to check against
+      // (resolveServerEnv), so each refund needs the vault to change while a
+      // prompt is open.
       log("info", "Elicited vault passphrase could not be verified (no vault to check against); not kept", {
         namespace,
         attempt: this.vaultPassphrasePrompts,
       });
+      this.vaultPassphrasePrompts--;
       progress?.("Nothing in the vault to check that passphrase against -- not kept");
       return { kind: "unverifiable" };
     }
@@ -8067,6 +8388,16 @@ export class ConnectServer {
     let fallbacksLeft = DISPATCH_MAX_FALLBACKS;
     // "<winner> failed to load; loaded runner-up <ns>" per rescue, for the header.
     const rescues: string[] = [];
+    // On 2026-07-28 an activation below can post a secret-entry prompt on this
+    // call's round (InputLeg). The call then answers input_required, its reply
+    // is never read, and the client's retry runs this whole handler again
+    // (callToolCarryingInput) -- so what this round books about the routing
+    // outcome would be booked twice, the first time for a load that had not
+    // finished. Once a prompt is posted: no runner-up stands in for the
+    // winner that is waiting on it, and the foundry trace and re-dispatch
+    // booking below are left to the round that completes.
+    const leg = this.inputLegFor(progress);
+    const awaitingInput = (): boolean => Boolean(leg?.ask);
     let i = 0;
     for (const winner of winners) {
       i += 1;
@@ -8082,7 +8413,14 @@ export class ConnectServer {
       // The pool is sorted best first, so its head decides whether any
       // candidate can replace this winner.
       const head = fallbackPool[0];
-      if (r.ok || r.capped || fallbacksLeft === 0 || head === undefined || !runnerUpCanReplace(winner, head)) {
+      if (
+        r.ok ||
+        r.capped ||
+        awaitingInput() ||
+        fallbacksLeft === 0 ||
+        head === undefined ||
+        !runnerUpCanReplace(winner, head)
+      ) {
         // Shared with handleActivate. Dispatch has to advertise what it
         // loaded: the client asked for a server for THIS intent (bounded by
         // `budget`), and the reply promises the tools are now callable ("no
@@ -8120,14 +8458,14 @@ export class ConnectServer {
           break;
         }
         failed.push({ namespace: next.namespace, r: fr });
+        if (awaitingInput()) break;
       }
-      if (rescued) {
-        // The dispatch delivered a working server, so the failures it routed
-        // around do not make the reply an error -- their messages are in the
-        // reply above. A failed attempt that still changed a connection keeps
-        // the route rebuild.
-        if (failed.some((f) => f.r.isChanged)) tally.anyChanged = true;
-      } else {
+      // When the dispatch delivered a working server, the failures it routed
+      // around do not make the reply an error -- their messages are in the
+      // reply above. (Nor do they owe the route rebuild: a failed activation
+      // never made a connection, and the rescuer's own recordExplicitLoad
+      // books its new one.)
+      if (!rescued) {
         for (const f of failed) this.recordExplicitLoad(tally, f.namespace, f.r);
       }
     }
@@ -8142,8 +8480,8 @@ export class ConnectServer {
     // pick, unchanged by what happened next; `loaded` is the first server
     // this call left loaded (the runner-up when the pick failed to start),
     // null when nothing loaded. Written after the load loop so `loaded` is
-    // known.
-    if (primary && isFoundryEnabled()) {
+    // known, and not on a round that posted a prompt (see awaitingInput).
+    if (primary && !awaitingInput() && isFoundryEnabled()) {
       const redacted = redactIntent(trimmed);
       void appendFoundryTrace({
         tokens: redacted.tokens,
@@ -8162,9 +8500,10 @@ export class ConnectServer {
     // re-route can be judged against it. Booking these on the ranked winner
     // before the loop left a rescuer with no record at all, so a later
     // re-route away from it could never count as a miss, and judged the
-    // earlier route against a server that never started.
+    // earlier route against a server that never started. Skipped on a round
+    // that posted a prompt, like the foundry trace above: the retry books it.
     const routed = dispatchedOk[0] ?? primary;
-    if (routed) {
+    if (routed && !awaitingInput()) {
       const intentTokens = tokenize(trimmed);
       const miss = this.redispatch.detectMiss(routed, intentTokens, dispatchedAt, (a, b) => this.isLegitChain(a, b));
       if (miss) {
@@ -8565,7 +8904,8 @@ export class ConnectServer {
     // Refuse once shutdown() has latched, for the same reason activateOne
     // does: the transient connect below SPAWNS a child, and one spawned
     // after the teardown snapshot is outside this.connections -- nothing
-    // reaps it, so it survives until index.ts force-exits the process.
+    // reaps it, so it survives until runShutdown's watchdog force-exits the
+    // process.
     // activateOne was the only caller checking the latch; read_tool spawns
     // through connectToUpstream directly and slipped past it.
     if (this.shuttingDown) {
@@ -9516,25 +9856,63 @@ export class ConnectServer {
         isError: true,
       };
     }
-    // Blocked tools next, for the same reason and in the same shape: a step
-    // naming a denied tool can never run, and finding that out at step 4 costs
-    // the side effects of steps 1 through 3. Plain text, because the SHAPE is
-    // the phase marker -- `exec: ...` means nothing ran, while the
-    // {ok, failedStep, error, partial} envelope means execution started.
-    for (let i = 0; i < steps.length; i++) {
-      const step = steps[i];
-      if (!this.isToolDenied(step.tool)) continue;
-      const key = stepBindingKey(step, i);
-      return {
-        content: [
-          {
-            type: "text",
-            text: `exec: step "${key}": tool "${step.tool}" is blocked by the "blockedTools" list in ${this.blockedToolsSource()}; no step ran.`,
-          },
-        ],
-        isError: true,
-      };
-    }
+    // Input aliases next (#232): a step may name a tool by the bare upstream
+    // name discover showed (puppeteer_navigate for the served
+    // puppeteer_puppeteer_navigate). Rewrite each resolvable step to its wire
+    // name BEFORE the deny pass, so every check below -- deny, spawn gate,
+    // schema, pins, dispatch -- sees the name that will actually be called.
+    // A name that resolves to nothing stays as typed: the pre-warm wait below
+    // may still produce its route, and handleToolCall re-resolves every step
+    // and is the authority. An ambiguous name is refused now, naming the
+    // candidates, in the same plain-text preflight shape as its siblings.
+    //
+    // Blocked tools in the same closure, for the same reason and in the same
+    // shape: a step naming a denied tool can never run, and finding that out
+    // at step 4 costs the side effects of steps 1 through 3. Plain text,
+    // because the SHAPE is the phase marker -- `exec: ...` means nothing ran,
+    // while the {ok, failedStep, error, partial} envelope means execution
+    // started. One closure because both passes run again after the pre-warm
+    // wait below: a step whose alias only resolves once the sweep has learned
+    // its server must meet the same deny preflight as every other step.
+    const preflightStepNames = (): { content: Array<{ type: string; text: string }>; isError: true } | null => {
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        const resolved = this.resolveToolName(step.tool);
+        // An alias never resolves to a meta-tool's name: resolveToolInput
+        // leaves it unknown, as on every other entry point.
+        if (resolved.kind === "route") {
+          step.tool = resolved.wire;
+        } else if (resolved.kind === "ambiguous") {
+          const key = stepBindingKey(step, i);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `exec: step "${key}": ${ConnectServer.ambiguousToolText(step.tool, resolved.candidates)} No step ran.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        if (!this.isToolDenied(step.tool)) continue;
+        const key = stepBindingKey(step, i);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `exec: step "${key}": tool "${step.tool}" is blocked by the "blockedTools" list in ${this.blockedToolsSource()}; no step ran.`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      return null;
+    };
+    const nameRefusal = preflightStepNames();
+    if (nameRefusal) return nameRefusal;
     const refCheck = validateExecRefs(steps);
     if (!refCheck.ok) {
       // Same plain-text shape as the validateExecRequest refusal above: this
@@ -9619,8 +9997,15 @@ export class ConnectServer {
     // learn (prewarmCouldRoute). A typo'd namespace, or a tool on a server
     // whose list is already known, has no route coming and used to block
     // for the full bound before failing with the same "Unknown tool".
+    // A bare alias (#232) waits only when its upstream name happens to start
+    // with a learning namespace (puppeteer_navigate does): an alias with no
+    // such prefix cannot be told apart from a typo, and waiting on every
+    // typo is the 20 s stall prewarmCouldRoute exists to avoid.
     if (this.startupPrewarm && steps.some((s) => !this.toolRoutes.has(s.tool))) {
       this.rebuildRoutes();
+      // The rebuild can route an alias it could not resolve before.
+      const rebuiltRefusal = preflightStepNames();
+      if (rebuiltRefusal) return rebuiltRefusal;
       const unrouted = steps.filter((s) => !this.toolRoutes.has(s.tool)).map((s) => s.tool);
       if (unrouted.length > 0 && this.prewarmCouldRoute(unrouted)) {
         await this.settleStartupPrewarm(signal);
@@ -9628,6 +10013,8 @@ export class ConnectServer {
           return { content: [{ type: "text", text: "exec: cancelled before step 0 ran." }], isError: true };
         }
         if (steps.some((s) => !this.toolRoutes.has(s.tool))) this.rebuildRoutes();
+        const lateRefusal = preflightStepNames();
+        if (lateRefusal) return lateRefusal;
       }
     }
     for (let i = 0; i < steps.length; i++) {
@@ -10061,8 +10448,9 @@ export class ConnectServer {
     //
     // BOUNDED, deliberately. A single runActivateOne can burn a 15s connect
     // timeout (upstream.ts) retried once, plus a 60s elicitInput round-trip
-    // — an unbounded await here outlives index.ts's 10s force-exit timer, so
-    // a SIGTERM landing on a cold npx handshake would sit for 10s and then
+    // — an unbounded await here outlives runShutdown's 10s force-exit timer
+    // (SHUTDOWN_FORCE_EXIT_MS, shutdown-triggers.ts), so a SIGTERM landing on
+    // a cold npx handshake would sit for 10s and then
     // exit(1) instead of exiting 0 promptly. 2s is what we can spend and
     // still finish: the downstream close is quick, and the disconnects
     // below race the SDK's stdio close timers (2s, twice), which leaves ~4s
@@ -10104,8 +10492,9 @@ export class ConnectServer {
     // Close the downstream face BEFORE the upstream teardown below: closing
     // it answers any open 2026-07-28 subscriptions/listen with its graceful
     // close result, and the staged upstream closes can take most of
-    // index.ts's 10s force-exit budget. A host that never served (tests, an
-    // embedder that skipped start()) closes the instance it holds.
+    // runShutdown's 10s force-exit budget (SHUTDOWN_FORCE_EXIT_MS). A host
+    // that never served (tests, an embedder that skipped start()) closes the
+    // instance it holds.
     if (this.stdioHandle) await this.stdioHandle.close();
     else await this.server.close();
 
@@ -10153,24 +10542,35 @@ export class ConnectServer {
   // write — the timer collapses bursts into one write so a busy session
   // isn't writing the state file 10×/sec. Silently no-ops until start()
   // has hydrated state, which keeps unit tests that skip start() from
-  // touching the user's ~/.yaw-mcp/state.json.
+  // touching the user's ~/.yaw-mcp/state.json. While state.json keeps
+  // failing its re-read the wait is the backed-off retry delay instead, so
+  // a busy session's record calls cannot pull the retry back to every second.
   private scheduleStateSave(): void {
     if (!this.persistenceReady) return;
     if (this.stateSaveTimer) clearTimeout(this.stateSaveTimer);
-    this.stateSaveTimer = setTimeout(() => {
-      this.stateSaveTimer = null;
-      this.flushStateSave().catch(() => {});
-    }, ConnectServer.STATE_SAVE_DEBOUNCE_MS);
+    this.stateSaveTimer = setTimeout(
+      () => {
+        this.stateSaveTimer = null;
+        this.flushStateSave().catch(() => {});
+      },
+      Math.max(ConnectServer.STATE_SAVE_DEBOUNCE_MS, this.stateSaveBackoffMs),
+    );
     if (this.stateSaveTimer.unref) this.stateSaveTimer.unref();
   }
 
   // One merging save (see stateSync). A save that could not land -- another
-  // pane held the lock past the wait budget, or state.json was momentarily
-  // unreadable -- has already logged its one line and kept the pending
-  // delta; re-arm the debounce so it lands on the next attempt instead of
-  // waiting for the next recorded call. Never during shutdown: the shutdown
-  // path flushes explicitly and then closes the save path, and a timer armed
-  // here would fire after it.
+  // pane held the lock past the wait budget, or the write failed -- has
+  // already logged its one line and kept the pending delta; re-arm the
+  // debounce so it lands on the next attempt instead of waiting for the next
+  // recorded call. Never during shutdown: the shutdown path flushes
+  // explicitly and then closes the save path, and a timer armed here would
+  // fire after it.
+  //
+  // A state.json that exists but cannot be re-read is retried too, since an
+  // AV or indexer handle passes, but with a doubling delay (1s, 2s, 4s ... up
+  // to STATE_SAVE_BACKOFF_MAX_MS): EISDIR or a permanent EACCES never clears,
+  // and a fixed one-second re-arm would take the lock and retry the read
+  // every second until exit. The first save that lands resets it.
   //
   // Not for a state.json written by a newer yaw-mcp either: that defers every
   // save while the file stays, so a re-armed timer would take the lock and
@@ -10179,7 +10579,14 @@ export class ConnectServer {
   // resumes once the file is gone (reset-learning deletes it).
   private async flushStateSave(): Promise<void> {
     const outcome = await this.stateSync.saveWithOutcome();
-    if (outcome === "pending" && !this.shuttingDown) this.scheduleStateSave();
+    if (outcome === "saved") this.stateSaveBackoffMs = 0;
+    if (outcome === "unreadable") {
+      this.stateSaveBackoffMs =
+        this.stateSaveBackoffMs === 0
+          ? ConnectServer.STATE_SAVE_DEBOUNCE_MS
+          : Math.min(this.stateSaveBackoffMs * 2, ConnectServer.STATE_SAVE_BACKOFF_MAX_MS);
+    }
+    if ((outcome === "pending" || outcome === "unreadable") && !this.shuttingDown) this.scheduleStateSave();
   }
 
   // Adopt the merged state a save just wrote: this pane now routes on the
