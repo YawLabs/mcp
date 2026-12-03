@@ -39,8 +39,19 @@ describe("runNeedsBrokerBundle", () => {
     expect(runNeedsBrokerBundle(planned, ROOT)).toBe(true);
   });
 
-  it("ignores drive-letter case on win32, and only there", () => {
-    if (process.platform !== "win32") return;
+  it("folds case on win32 and nowhere else, on any host", () => {
+    // `platform` is a parameter, so both halves run everywhere: a path
+    // segment, not a drive letter, carries the case flip, and a POSIX root
+    // resolves it as well as a Windows one does.
+    const planned = [join(ROOT, "src/Tests/shutdown-on-stdin-close.test.ts")];
+    expect(runNeedsBrokerBundle(planned, ROOT, "win32")).toBe(true);
+    expect(runNeedsBrokerBundle(planned, ROOT, "linux")).toBe(false);
+  });
+
+  // A real drive letter only exists on a win32 host. skipIf rather than a bare
+  // `return`, which vitest would score as a PASS with nothing checked (see
+  // symlinks.ts).
+  it.skipIf(process.platform !== "win32")("ignores drive-letter case on win32, and only there", () => {
     const planned = [join(ROOT, "src/tests/shutdown-on-stdin-close.test.ts")];
     const flipped = planned.map((p) => (/^[a-z]:/.test(p) ? p[0].toUpperCase() : p[0].toLowerCase()) + p.slice(1));
     expect(runNeedsBrokerBundle(flipped, ROOT, "win32")).toBe(true);

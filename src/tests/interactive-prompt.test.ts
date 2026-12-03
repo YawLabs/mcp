@@ -2,14 +2,21 @@
 // ask. Nine command files used to carry a private copy; the copies agreed on
 // the two test hooks and had drifted on which streams they judged.
 
-import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { isInteractivePrompt } from "../readline-question.js";
+import { sourceFiles } from "./source-files.js";
 
 const tty = (isTTY: boolean): PassThrough => Object.assign(new PassThrough(), { isTTY });
+
+/** One end of a hand-rolled verdict: `process.stdin.isTTY`, optionally inside
+ *  `Boolean(...)` and optionally compared `=== true`. */
+const end = (stream: string): string => `(?:Boolean\\()?process\\.${stream}\\.isTTY\\)?(?:\\s*===\\s*true)?`;
+
+/** Both ends joined by `&&`, in either order -- the shape every private copy had. */
+const PRIVATE_VERDICT = new RegExp(
+  `${end("stdin")}\\s*&&\\s*${end("stdout")}|${end("stdout")}\\s*&&\\s*${end("stdin")}`,
+);
 
 describe("isInteractivePrompt", () => {
   it("isTTY forces the verdict, over a canned answer and over the streams", () => {
@@ -44,12 +51,31 @@ describe("isInteractivePrompt", () => {
     // install-cmd.ts is left out by name: its prompt options are a different
     // shape (`io.isTTY`, one flag for the injected streams, and a
     // three-valued promptAnswer), which this helper does not model.
-    const src = join(dirname(fileURLToPath(import.meta.url)), "..");
-    const offenders = readdirSync(src)
-      .filter((f) => f.endsWith(".ts") && f !== "readline-question.ts" && f !== "install-cmd.ts")
-      .filter((f) =>
-        /process\.stdin\.isTTY\)? *&& *(Boolean\()?process\.stdout\.isTTY/.test(readFileSync(join(src, f), "utf8")),
-      );
+    // sourceFiles() walks src/ recursively, so a copy in a subdirectory counts.
+    const offenders = sourceFiles()
+      .filter((f) => f.path !== "src/readline-question.ts" && f.path !== "src/install-cmd.ts")
+      .filter((f) => PRIVATE_VERDICT.test(f.text))
+      .map((f) => f.path);
     expect(offenders).toEqual([]);
+  });
+
+  it("the scan's pattern matches the shape it hunts, in every spelling", () => {
+    // Positive control: install-cmd.ts, left out above, is the one file known
+    // to carry the shape, so a pattern that matched nothing fails here rather
+    // than passing the scan on an empty list.
+    const install = sourceFiles().find((f) => f.path === "src/install-cmd.ts");
+    expect(install, "src/install-cmd.ts").toBeDefined();
+    expect(PRIVATE_VERDICT.test(install?.text ?? "")).toBe(true);
+    for (const spelling of [
+      "process.stdin.isTTY && process.stdout.isTTY",
+      "process.stdout.isTTY && process.stdin.isTTY",
+      "Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY)",
+      "process.stdin.isTTY === true && process.stdout.isTTY === true",
+      "process.stdout.isTTY===true&&process.stdin.isTTY",
+    ]) {
+      expect(PRIVATE_VERDICT.test(spelling), spelling).toBe(true);
+    }
+    // One end alone is not a verdict.
+    expect(PRIVATE_VERDICT.test("if (!process.stdin.isTTY) return;")).toBe(false);
   });
 });
