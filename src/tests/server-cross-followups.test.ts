@@ -2,9 +2,10 @@
 //   * an entry that cannot be launched as written is not retried,
 //   * resources/read and prompts/get forward the client's abort signal,
 //   * the bundle "missing" split is the shared one in bundles.ts,
-//   * mcp_connect_secrets counts a git entry's tokenSecret (the projection
-//     in handleSecretsReport; computeSecretsReport itself is covered in
-//     git-token-secret-refs.test.ts).
+//   * mcp_connect_secrets counts a git entry's tokenSecret and a type-less
+//     url+headers entry's header refs (the projection in
+//     handleSecretsReport; computeSecretsReport itself is covered in
+//     git-token-secret-refs.test.ts and meta-tools.test.ts).
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -156,7 +157,7 @@ describe("resources/read and prompts/get forward the client's abort signal", () 
   });
 });
 
-describe("mcp_connect_secrets -- git.tokenSecret", () => {
+describe("mcp_connect_secrets -- the handler's projection", () => {
   let synthHome: string;
 
   beforeEach(() => {
@@ -193,6 +194,32 @@ describe("mcp_connect_secrets -- git.tokenSecret", () => {
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(result.content[0].text)).toEqual([
       { server: "privrepo", injectedSecrets: [], missing: ["GIT_TOKEN"], malformed: [] },
+    ]);
+  });
+
+  it("names a url+headers entry's header ref when the entry has no `type`", async () => {
+    // validateEntry defaults a missing `"type"` to "local", so this entry is
+    // recognised as remote only by isRemoteEntry's command-less-with-a-url
+    // fallback. That needs `command` and `url` in handleSecretsReport's
+    // projection: drop either and the row disappears.
+    priv.config = {
+      servers: [
+        makeServerConfig({
+          namespace: "notype",
+          type: "local",
+          command: undefined,
+          url: "https://mcp.example.test/mcp",
+          headers: { Authorization: "Bearer ${secret:LINEAR_TOKEN}" },
+        }),
+      ],
+      configVersion: "v1",
+    };
+
+    const result = await priv.handleSecretsReport();
+
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toEqual([
+      { server: "notype", injectedSecrets: [], missing: ["LINEAR_TOKEN"], malformed: [] },
     ]);
   });
 });

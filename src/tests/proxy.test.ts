@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LITE_META_TOOL_NAMES, META_TOOLS } from "../meta-tools.js";
 import {
+  __resetCallTimeout,
   type BuiltinResource,
   buildPromptList,
   buildPromptRoutes,
@@ -378,17 +379,9 @@ describe("buildToolList -- the blockedTools deny predicate", () => {
 describe("buildToolList — cross-namespace name collisions", () => {
   pinLogLevel();
 
-  it("emits ONE entry when two active namespaces flatten to the same name", () => {
-    // (ns=`gh`, tool=`actions_list`) and (ns=`gh_actions`, tool=`list`) both
-    // render as `gh_actions_list`. MCP tool names must be unique, so the
-    // list must not carry the name twice.
-    const connections = new Map<string, UpstreamConnection>();
-    connections.set("gh", makeConnection("gh", ["actions_list"]));
-    connections.set("gh_actions", makeConnection("gh_actions", ["list"]));
-    const tools = buildToolList(connections);
-    expect(tools.filter((t) => t.name === "gh_actions_list")).toHaveLength(1);
-    expect(tools).toHaveLength(Object.keys(META_TOOLS).length + 1);
-  });
+  // The basic two-live-namespaces case (ONE entry, owned by the route
+  // winner) is pinned with the route warning in "buildToolRoutes --
+  // active-vs-active collisions" below.
 
   // REGRESSION: the list used to decide the winner by its own `seen` set,
   // which a namespace hidden by gateway/lite exposure (or a tool hidden by a
@@ -696,7 +689,10 @@ describe("buildToolRoutes — active-vs-active collisions", () => {
 
     const advertised = buildToolList(connections);
     const collided = advertised.filter((t) => t.name === "gh_actions_list");
+    // MCP tool names must be unique: ONE entry, and the loser is dropped
+    // rather than listed under some other name.
     expect(collided).toHaveLength(1);
+    expect(advertised).toHaveLength(Object.keys(META_TOOLS).length + 1);
     const advertisedFrom = (collided[0].inputSchema as { properties: { from: { const: string } } }).properties.from
       .const;
     // Same namespace on both surfaces. Fails if either flips independently.
@@ -1060,12 +1056,6 @@ describe("buildPromptList / buildPromptRoutes — cross-namespace name collision
     return connections;
   }
 
-  it("emits ONE entry when two active namespaces flatten to the same prompt name", () => {
-    const prompts = buildPromptList(collidingConnections());
-    expect(prompts.filter((p) => p.name === "gh_review_pr")).toHaveLength(1);
-    expect(prompts).toHaveLength(1);
-  });
-
   it("warns and keeps the FIRST upstream, and both surfaces agree on it", () => {
     const connections = collidingConnections();
     const { writes, value: routes } = withCapturedStderr(() => buildPromptRoutes(connections));
@@ -1090,7 +1080,10 @@ describe("buildPromptList / buildPromptRoutes — cross-namespace name collision
     (connections.get("gh") as UpstreamConnection).prompts[0].description = "from gh";
     (connections.get("gh_review") as UpstreamConnection).prompts[0].description = "from gh_review";
 
-    const advertised = buildPromptList(connections).filter((p) => p.name === "gh_review_pr");
+    // ONE entry in the whole list: the loser is dropped, not listed twice.
+    const listed = buildPromptList(connections);
+    expect(listed).toHaveLength(1);
+    const advertised = listed.filter((p) => p.name === "gh_review_pr");
     expect(advertised).toHaveLength(1);
     expect(advertised[0].description).toBe("from gh");
     // Captured too: the rebuild warns again, and that line is noise in the
@@ -1289,6 +1282,19 @@ describe("routeToolCall — request options", () => {
     return conn;
   }
 
+  // Several cases below assert the 60s DEFAULT against the statically
+  // imported module, whose ceiling is memoized at its first proxied call --
+  // possibly an earlier describe's, under a developer shell that exports
+  // MCP_CALL_TIMEOUT. Clear the knob and the memo around every case.
+  beforeEach(() => {
+    vi.stubEnv("MCP_CALL_TIMEOUT", undefined);
+    __resetCallTimeout();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    __resetCallTimeout();
+  });
+
   it("bounds the call with a timeout passed as the THIRD argument", async () => {
     const calls: unknown[][] = [];
     const connections = new Map([["gh", recordingConnection(calls)]]);
@@ -1320,26 +1326,31 @@ describe("routeToolCall — request options", () => {
     // clamped ceiling never settles, so the namespace's inflightCalls marker
     // is never cleared and the namespace stops being deactivatable or
     // idle-reapable. The last two rows pin the edges of the accepted range.
+    //
+    // The rejected rows each log an "ignored" warn; captured so they stay out
+    // of the run's real stderr (the warn itself is pinned further down).
     try {
-      for (const [env, expected] of [
-        ["5000", 5000],
-        [" 5000 ", 5000],
-        ["nonsense", 60_000],
-        ["0", 60_000],
-        ["3e9", 60_000],
-        ["30s", 60_000],
-        ["3000000000", 60_000],
-        ["2147483647", 2_147_483_647],
-        ["2147483648", 60_000],
-      ] as const) {
-        vi.stubEnv("MCP_CALL_TIMEOUT", env);
-        vi.resetModules();
-        const fresh = await import("../proxy.js");
-        const calls: unknown[][] = [];
-        const connections = new Map([["gh", recordingConnection(calls)]]);
-        await fresh.routeToolCall("gh_create_issue", {}, fresh.buildToolRoutes(connections), connections);
-        expect(calls[0][2], `MCP_CALL_TIMEOUT=${env}`).toEqual({ timeout: expected });
-      }
+      await withCapturedStderrAsync(async () => {
+        for (const [env, expected] of [
+          ["5000", 5000],
+          [" 5000 ", 5000],
+          ["nonsense", 60_000],
+          ["0", 60_000],
+          ["3e9", 60_000],
+          ["30s", 60_000],
+          ["3000000000", 60_000],
+          ["2147483647", 2_147_483_647],
+          ["2147483648", 60_000],
+        ] as const) {
+          vi.stubEnv("MCP_CALL_TIMEOUT", env);
+          vi.resetModules();
+          const fresh = await import("../proxy.js");
+          const calls: unknown[][] = [];
+          const connections = new Map([["gh", recordingConnection(calls)]]);
+          await fresh.routeToolCall("gh_create_issue", {}, fresh.buildToolRoutes(connections), connections);
+          expect(calls[0][2], `MCP_CALL_TIMEOUT=${env}`).toEqual({ timeout: expected });
+        }
+      });
     } finally {
       vi.unstubAllEnvs();
       vi.resetModules();
@@ -1516,7 +1527,10 @@ describe("routeToolCall — request options", () => {
     // resolveTimeoutEnv calls log().
     const writes: string[] = [];
     const original = process.stderr.write.bind(process.stderr);
+    // YAW_MCP_LOG_LEVEL wins over LOG_LEVEL (logger.ts), so an exported
+    // YAW_MCP_LOG_LEVEL=error would drop the warn; clear it as pinLogLevel does.
     vi.stubEnv("LOG_LEVEL", "warn");
+    vi.stubEnv("YAW_MCP_LOG_LEVEL", undefined);
     vi.stubEnv("MCP_CALL_TIMEOUT", "3e9");
     vi.resetModules();
     (process.stderr as { write: unknown }).write = (chunk: string | Uint8Array) => {
@@ -1556,16 +1570,12 @@ describe("buildToolList — gateway exposure", () => {
   const inactive = [makeInactiveServer("tailscale", [{ name: "status", description: "d" }])];
 
   it("advertises only the meta-tools before anything is activated", () => {
+    // Deferred placeholders included: 242 of 252 advertised tools were
+    // placeholders carrying a 61-char schema, and the cost was in their
+    // names and descriptions. Meta-tools only means no tailscale_* either.
     const tools = buildToolList(connections, inactive, undefined, "gateway", new Set());
     expect(tools).toHaveLength(Object.keys(META_TOOLS).length);
     expect(tools.every((t) => t.name.startsWith("mcp_connect_"))).toBe(true);
-  });
-
-  it("drops deferred placeholders, which are the bulk of the payload", () => {
-    // 242 of 252 advertised tools were deferred placeholders carrying a
-    // 61-char schema; the cost was in their names and descriptions.
-    const tools = buildToolList(connections, inactive, undefined, "gateway", new Set());
-    expect(tools.some((t) => t.name.startsWith("tailscale_"))).toBe(false);
   });
 
   it("surfaces a namespace once it has been activated by name", () => {
@@ -1676,12 +1686,17 @@ describe("buildToolList — lite exposure", () => {
     expect(buildPromptList(connections, "lite", new Set(["db"]))).toHaveLength(1);
   });
 
-  it("leaves routes complete, so the eight unlisted meta-tools' work is still reachable by name", () => {
+  it("routes ignore exposure: a cold server's tool keeps its deferred route while lite lists nothing of it", () => {
     // The reach guarantee that makes withholding safe, for gateway and lite
-    // alike: a tool left off the list is still routed by buildToolRoutes.
-    // Lite depends on it more than gateway does: with no
-    // activate in the list, exec's load-on-first-use through the deferred
-    // route is the ONLY way a lite client gets a cold server's tool.
+    // alike: a tool left off the list is still routed by buildToolRoutes,
+    // which takes no exposure at all. Lite depends on it more than gateway
+    // does: with no activate in the list, exec's load-on-first-use through
+    // the deferred route is the ONLY way a lite client gets a cold server's
+    // tool. (That the unlisted META-tools stay callable by name under lite
+    // is a server-level property, pinned in server-start.test.ts.)
+    expect(buildToolList(connections, inactive, undefined, "lite", new Set()).map((t) => t.name)).not.toContain(
+      "tailscale_status",
+    );
     const routes = buildToolRoutes(connections, inactive);
     expect(routes.get("tailscale_status")?.deferred).toBe(true);
     expect(routes.has("db_query")).toBe(true);

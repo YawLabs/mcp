@@ -223,7 +223,23 @@ describe("dispatch names the tools that fit, with their arguments", () => {
     expect(text).toContain(
       '{"steps":[{"tool":"npmjs_npm_downloads","args":{}}]} (with the tool\'s own arguments in "args"',
     );
-    expect(text.match(/^ {2}npmjs_/gm)?.length ?? 0).toBeLessThanOrEqual(DISPATCH_TOOL_HINTS);
+  });
+
+  it("names at most DISPATCH_TOOL_HINTS tools when more than that fit the intent", async () => {
+    // More matching tools than the cap, or the cap is never exercised: with
+    // the cap's own number of tools in the fixture, dropping the slice would
+    // leave the count unchanged.
+    const many: ToolSpec[] = Array.from({ length: DISPATCH_TOOL_HINTS + 2 }, (_, i) => ({
+      name: `npm_downloads_${i}`,
+      description: `Weekly downloads for a package, view ${i}`,
+    }));
+    const p = priv();
+    p.server.getClientVersion = () => ({ name: "codex-mcp-client", version: "0.1.0" });
+    p.config = { configVersion: "v1", servers: [npm()] };
+    vi.mocked(connectToUpstream).mockImplementation(async (c: UpstreamServerConfig) => connection(c, many));
+    const text: string = (await p.handleDispatch("weekly downloads for the lodash package", 1)).content[0].text;
+    expect(text).toContain("Best tools for this request");
+    expect(text.match(/^ {2}npmjs_/gm)?.length ?? 0).toBe(DISPATCH_TOOL_HINTS);
   });
 
   it("names no tools when none shares a word with the intent", async () => {
@@ -261,7 +277,12 @@ describe("no exec line on load replies to a client that re-lists, and exec on a 
     vi.mocked(connectToUpstream).mockImplementation(async (c: UpstreamServerConfig) => connection(c, ghTools));
     expect((await p.handleActivate(["gh"])).content[0].text).toBe('Loaded "gh" — 1 tool: gh_create_issue');
     await p.handleDeactivate(["gh"]);
-    expect((await p.handleDispatch("create a github issue", 1)).content[0].text).not.toContain("mcp_connect_exec");
+    const dispatched: string = (await p.handleDispatch("create a github issue", 1)).content[0].text;
+    // The load itself must have happened, or the absence below proves
+    // nothing: every dispatch FAILURE reply lacks the exec line too.
+    expect(dispatched).toContain("gh_create_issue");
+    expect(p.connections.has("gh")).toBe(true);
+    expect(dispatched).not.toContain("mcp_connect_exec");
   });
 
   it("exec reaches a tool activated a moment ago, in the shape the line shows", async () => {

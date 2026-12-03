@@ -65,35 +65,61 @@ const MAX_GUIDE_BYTES = 256 * 1024;
 
 /** Read at most MAX_GUIDE_BYTES + 1 bytes of `path`. The extra byte is the
  *  oversize probe: reading exactly one past the cap is what tells us the file
- *  was longer without reading the rest of it. */
+ *  was longer without reading the rest of it.
+ *
+ *  Rejects with code ABORT_ERR as soon as `signal` aborts, whatever phase the
+ *  stream is in. Aborting the stream alone is not enough for that: node only
+ *  destroys a ReadStream once its open() has returned, so on a stuck mount
+ *  (where it is open() that hangs) the for-await would sit until the kernel
+ *  gave up. The signal still reaches the stream, which is what closes the fd
+ *  whenever that open() does return. */
 async function readCapped(path: string, signal: AbortSignal): Promise<{ text: string; truncated: boolean }> {
   // `end` is INCLUSIVE, so this reads bytes [0, MAX_GUIDE_BYTES] = cap + 1.
   const stream = createReadStream(path, { start: 0, end: MAX_GUIDE_BYTES, signal });
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of stream) {
-    const buf = chunk as Buffer;
-    chunks.push(buf);
-    total += buf.length;
+  const reading = (async () => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of stream) {
+      const buf = chunk as Buffer;
+      chunks.push(buf);
+      total += buf.length;
+    }
+    // Decode only the capped prefix. A truncation can land mid-codepoint; the
+    // trailing replacement char is noise in prose we are already cutting short.
+    return {
+      text: Buffer.concat(chunks, total).subarray(0, MAX_GUIDE_BYTES).toString("utf8"),
+      truncated: total > MAX_GUIDE_BYTES,
+    };
+  })();
+  // When the abort wins the race below, the stream still rejects later (once
+  // a stuck open() returns and the stream is destroyed); nobody awaits it then.
+  reading.catch(() => {});
+  let onAbort = (): void => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () =>
+      reject(Object.assign(new Error("guide read aborted", { cause: signal.reason }), { code: "ABORT_ERR" }));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([reading, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
-  // Decode only the capped prefix. A truncation can land mid-codepoint; the
-  // trailing replacement char is noise in prose we are already cutting short.
-  return {
-    text: Buffer.concat(chunks, total).subarray(0, MAX_GUIDE_BYTES).toString("utf8"),
-    truncated: total > MAX_GUIDE_BYTES,
-  };
 }
 
 async function readGuide(path: string, scope: GuideScope): Promise<GuideFile | null> {
   let read: { text: string; truncated: boolean };
   // A stuck NFS mount or a large accidental binary at this path should
   // never hang the yaw-mcp://guide resource — the client is usually the
-  // model, waiting on a prompt. Use AbortController so the read fd
-  // is not leaked when the timeout fires (unlike Promise.race which
-  // leaves the read promise — and its fd — alive in the background).
-  // The stream carries the same errno codes readFile did (ENOENT, ENOTDIR,
-  // EISDIR, EACCES) and ABORT_ERR on the timeout, so the branches below are
-  // unchanged by the switch away from readFile.
+  // model, waiting on a prompt. The AbortController both ends the wait
+  // (readCapped races it, so a hung open() is bounded as well as a slow
+  // read) and destroys the stream, so the fd is not leaked once a stuck
+  // open() returns -- a bare Promise.race would leave the stream and its fd
+  // alive in the background. The stream carries the same errno codes
+  // readFile did (ENOENT, ENOTDIR, EISDIR, EACCES) and ABORT_ERR on the
+  // timeout, so the branches below are unchanged by the switch away from
+  // readFile.
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error("guide read timeout")), GUIDE_READ_TIMEOUT_MS);
   try {

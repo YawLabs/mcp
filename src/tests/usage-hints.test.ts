@@ -183,6 +183,18 @@ describe("selectFlakyNamespaces", () => {
     expect(out.map((e) => e.namespace)).toEqual(["alpha", "zeta"]);
   });
 
+  it("breaks those ties in code-unit order, not the host locale's", () => {
+    // localeCompare would put "alpha" first, and its answer varies by locale.
+    const out = selectFlakyNamespaces(
+      [
+        { namespace: "alpha", usage: usage(5, 10) },
+        { namespace: "Zeta", usage: usage(5, 10) },
+      ],
+      5,
+    );
+    expect(out.map((e) => e.namespace)).toEqual(["Zeta", "alpha"]);
+  });
+
   it("caps the result at the given limit", () => {
     const entries = Array.from({ length: 10 }, (_, i) => ({
       namespace: `ns${i}`,

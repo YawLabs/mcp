@@ -18,7 +18,9 @@
 //     (the catalog snapshot `yaw-mcp foundry export` scores a corpus
 //     against). Change the shape of a list here and both see it.
 //   * keyed by the server's IDENTITY -- the docker image or the binary its
-//     command runs -- never by the namespace the user chose, so a server
+//     command runs, as server-identity.ts computes it for the deny lists, so
+//     a tag, `docker.io/`, `.cmd` or a `cmd /c` wrapper is seen through the
+//     same way there -- never by the namespace the user chose, so a server
 //     someone named "github" that runs something else gets nothing.
 //   * names plus the first sentence of each description, nothing else. No
 //     input schemas: these lists are never used to validate or build a call,
@@ -33,16 +35,17 @@
 // the tag. A stale entry costs one ranking hint, never a failed call -- the
 // list is replaced by the real one as soon as the server loads.
 
+import { serverIdentity, unwrapCmd } from "./server-identity.js";
+
 export interface FallbackTool {
   name: string;
   description: string;
 }
 
 interface FallbackEntry {
-  /** Docker image repositories (no tag or digest) that run this server. */
-  images: readonly string[];
-  /** Binary basenames (no extension) that run this server directly. */
-  binaries: readonly string[];
+  /** The identities that run this server, in serverIdentity's normalised
+   *  spelling: `package:<image repository>` and `command:<binary basename>`. */
+  ids: readonly string[];
   tools: readonly FallbackTool[];
 }
 
@@ -169,52 +172,34 @@ const VAULT = list([
 ]);
 
 const ENTRIES: readonly FallbackEntry[] = [
-  { images: ["ghcr.io/github/github-mcp-server"], binaries: ["github-mcp-server"], tools: GITHUB },
+  { ids: ["package:ghcr.io/github/github-mcp-server", "command:github-mcp-server"], tools: GITHUB },
+  { ids: ["package:hashicorp/terraform-mcp-server", "command:terraform-mcp-server"], tools: TERRAFORM },
   {
-    images: ["hashicorp/terraform-mcp-server", "docker.io/hashicorp/terraform-mcp-server"],
-    binaries: ["terraform-mcp-server"],
-    tools: TERRAFORM,
-  },
-  {
-    images: ["hashicorp/vault-mcp-server", "docker.io/hashicorp/vault-mcp-server"],
-    binaries: ["vault-mcp-server"],
+    ids: ["package:hashicorp/vault-mcp-server", "command:vault-mcp-server"],
     tools: VAULT,
   },
 ];
 
-/** `ghcr.io/github/github-mcp-server:v2@sha256:...` -> `ghcr.io/github/github-mcp-server`. */
-function imageRepository(arg: string): string {
-  const noDigest = arg.split("@")[0];
-  // A tag colon comes after the last slash; a registry port colon does not.
-  const slash = noDigest.lastIndexOf("/");
-  const colon = noDigest.lastIndexOf(":");
-  return (colon > slash ? noDigest.slice(0, colon) : noDigest).toLowerCase();
-}
-
-/** `C:\tools\vault-mcp-server.exe` -> `vault-mcp-server`. */
-function binaryName(command: string): string {
-  const base = command.split(/[\\/]/).pop() ?? command;
-  return base.replace(/\.exe$/i, "").toLowerCase();
-}
-
 /** The bundled tool list for the server this entry launches, or undefined
- *  when it is not one of the known servers. Matches a docker/podman image
- *  anywhere in the args (after `run`, past its flags) or the command's own
- *  binary name. Remote (url) entries never match: a hosted endpoint can serve
- *  a different tool set than the image. */
+ *  when it is not one of the known servers. Matches the image a docker/podman
+ *  `run` launches (any tag or digest, with or without `docker.io/`), as an
+ *  explicit `package:` deny would, or the launched executable's own binary
+ *  name (any path, `.exe` / `.cmd` / `.bat`), each also through a `cmd /c`
+ *  wrapper. Narrower than a `command:` deny on purpose: a script an
+ *  interpreter runs (`node ./github-mcp-server`) is not the Go binary and
+ *  gets nothing. Remote (url) entries never match: a hosted endpoint can
+ *  serve a different tool set than the image. */
 export function fallbackToolsFor(server: {
   command?: string;
   args?: readonly string[];
 }): readonly FallbackTool[] | undefined {
   if (!server.command) return undefined;
-  const bin = binaryName(server.command);
-  const args = server.args ?? [];
-  const containerRuntime = bin === "docker" || bin === "podman";
-  for (const entry of ENTRIES) {
-    if (entry.binaries.includes(bin)) return entry.tools;
-    if (containerRuntime && args.some((a) => !a.startsWith("-") && entry.images.includes(imageRepository(a)))) {
-      return entry.tools;
-    }
-  }
-  return undefined;
+  // Only the launch is passed on: a git-built entry is identified by its
+  // repository URL there, but here it is the binary it runs that counts.
+  const launch = { command: server.command, args: server.args ?? [] };
+  const packages = serverIdentity(launch).all.filter((id) => id.startsWith("package:"));
+  // The executable alone, with no args, has just its own `command:` ids.
+  const exe = unwrapCmd(launch.command, launch.args)?.command ?? launch.command;
+  const ids = [...packages, ...serverIdentity({ command: exe }).all];
+  return ENTRIES.find((entry) => entry.ids.some((id) => ids.includes(id)))?.tools;
 }

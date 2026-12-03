@@ -69,7 +69,7 @@ describe("exec-engine: parseRefPath", () => {
   });
 
   it("rejects bare identifier glued to closing bracket (foo[0]bar)", () => {
-    // exec-engine.ts:68 -- after ']', the next char must be '.', '[', or EOS.
+    // parseRefPath's after-bracket check -- after ']', the next char must be '.', '[', or EOS.
     // A bare identifier immediately following ']' is malformed.
     expect(parseRefPath("foo[0]bar")).toBeNull();
   });
@@ -157,7 +157,7 @@ describe("exec-engine: resolveRef", () => {
   });
 
   it("throws RefError on a bracket-leading ref instead of indexing the bindings map", () => {
-    // LOAD-BEARING guard (exec-engine.ts:129-136). "[0]" parses to the single
+    // LOAD-BEARING guard (resolveRef's missing-step-id check). "[0]" parses to the single
     // NUMBER token 0, which names no step. The bindings here deliberately
     // carry a "0" key -- the positional slot an unnamed step would bind
     // under -- so a regression to a bare `bindings[stepIdToken]` lookup would
@@ -633,7 +633,7 @@ describe("exec-engine: collectRefDeps", () => {
   });
 
   it("contributes no dep for a bracket-leading ref", () => {
-    // Pins the typeof guard at exec-engine.ts:270, which is NOT redundant:
+    // Pins collectRefDeps' typeof guard on the first token, which is NOT redundant:
     // "[0]" parses fine but to a NUMBER first token, which names no producer
     // step. Without the guard the number would be added as a dep and blame a
     // step that never existed.

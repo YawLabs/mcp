@@ -315,10 +315,10 @@ describe("computeSecretsReport (names only, never values)", () => {
     // isRemoteEntry does not read `type` alone, and this is the case that
     // forced the fallback: validateEntry defaults a missing `"type"` to
     // "local", so a hand-written url+headers entry looks local and its only
-    // credential looks like a channel nothing uses. The report reaches the
-    // predicate through the caller's projection, so this also pins that
-    // `command` and `url` are actually threaded through -- passing neither
-    // leaves the fallback permanently false and the row silently absent.
+    // credential looks like a channel nothing uses. This pins the
+    // isRemoteEntry fallback inside computeSecretsReport only; that the
+    // caller's projection threads `command` and `url` through to it is pinned
+    // at the handler, in server-cross-followups.test.ts.
     const servers = [
       {
         namespace: "notype",

@@ -91,7 +91,7 @@ const SERVERS: RankableServer[] = [
 ];
 
 // Invented dispatch intents. These are RAW strings, the shape server.ts hands
-// to redactIntent at the dispatch call site (server.ts:3735), and they go
+// to redactIntent at the dispatch call site (handleDispatch), and they go
 // through the real redactor below rather than being hand-written as token
 // bags -- so the traces on disk carry whatever redactIntent actually emits
 // today (sorted, lowercased, bare alphanumeric runs, structured PII scrubbed)

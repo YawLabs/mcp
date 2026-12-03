@@ -7,8 +7,12 @@ import { BROKER_BUNDLE_HOOK_TIMEOUT_MS, useBrokerBundle } from "./broker-bundle.
 
 // The broker used to register SIGTERM and SIGINT and nothing else. That is a
 // POSIX assumption: on Windows an MCP client ends the broker by closing the
-// pipe it holds on the child's stdin, and StdioServerTransport binds only
-// 'data' and 'error', so nothing anywhere noticed EOF.
+// pipe it holds on the child's stdin, and nothing that ends the PROCESS
+// noticed EOF. (The v1 StdioServerTransport bound only 'data' and 'error'.
+// The v2 one does close itself on stdin 'end'/'close', but that closes only
+// the MCP connection: yaw-mcp never ties an instance's onclose to shutdown,
+// so the stdin listeners in shutdown-triggers.ts are still what runs the
+// upstream teardown.)
 //
 // The symptom was NOT simply "exits without cleaning up". Measured against
 // the pre-fix build with one upstream server loaded, closing stdin left the

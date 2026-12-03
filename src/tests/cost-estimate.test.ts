@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { estimateFromConnectedTools, estimateFromToolCache, formatCostLabel } from "../cost-estimate.js";
+import { buildToolList } from "../proxy.js";
+import type { UpstreamConnection } from "../types.js";
 
 // ═══════════════════════════════════════════════════════════════════════
 // Context-cost estimator for discover()
@@ -58,6 +60,33 @@ describe("estimateFromConnectedTools", () => {
     const expectedBytes = Buffer.byteLength(JSON.stringify(tool), "utf8");
     expect(r.bytes).toBe(expectedBytes);
     expect(r.cached).toBe(false);
+  });
+
+  it("measures exactly the tools/list entry buildToolList advertises, structured-output fields included", () => {
+    // Counting only name/description/inputSchema under-counted a server
+    // with outputSchema / annotations / _meta, and the same number decides
+    // the YAW_MCP_TOOL_TOKEN_CAP refusal.
+    const tool = {
+      name: "query",
+      namespacedName: "db_query",
+      title: "Run a query",
+      description: "run SQL",
+      inputSchema: { type: "object", properties: { sql: { type: "string" } } },
+      outputSchema: { type: "object", properties: { rows: { type: "array" } } },
+      annotations: { readOnlyHint: true },
+      _meta: { "example.com/x": 1 },
+    };
+    const conn = {
+      config: { id: "1", name: "db", namespace: "db", type: "local", isActive: true },
+      tools: [tool],
+      resources: [],
+      prompts: [],
+      status: "connected",
+    } as unknown as UpstreamConnection;
+    const advertised = buildToolList(new Map([["db", conn]])).find((t) => t.name === "db_query");
+    expect(advertised).toBeDefined();
+    const r = estimateFromConnectedTools([tool]);
+    expect(r.bytes).toBe(Buffer.byteLength(JSON.stringify(advertised), "utf8"));
   });
 
   it("falls back to cache formula for a single tool with a cyclic schema", () => {

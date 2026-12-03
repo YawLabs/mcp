@@ -22,7 +22,11 @@
 //
 // This is a guard against re-registration, not a proof of what a server does.
 // A wrapper script, a renamed copy of a binary, a fork published under another
-// name and a shell-string launch all have a different identity (or none).
+// name and a shell-string launch all have a different identity (or none). A
+// relative script is named as written: neither the entry's `cwd` nor a
+// `uv --directory` in front of a nested command (`uv --directory /a run python
+// s.py`) is applied to it; only a script `uv run` runs itself is resolved
+// against `--directory`.
 
 import { posix } from "node:path";
 import { launcherBasename } from "./oam-spawn.js";
@@ -90,6 +94,19 @@ const UV_RUNNER: FlagTable = {
       "--no-env-file --preview --no-preview --compile-bytecode --no-sources",
   ),
   target: flags("--from"),
+};
+/** `uv run`'s flags: uv's shared ones plus its project, sync and module flags.
+ *  Unlike `uv tool run` it has no `--from`; `-m` names a Python module. */
+const UV_RUN: FlagTable = {
+  value: new Set([...UV_RUNNER.value, ...flags("--extra --group --only-group --no-group --package")]),
+  bool: new Set([
+    ...UV_RUNNER.bool,
+    ...flags(
+      "--no-project --frozen --locked --no-sync --all-extras --no-dev --dev --only-dev --all-packages " +
+        "--all-groups --no-default-groups --active --no-active --exact --no-editable -s --script --gui-script",
+    ),
+  ]),
+  target: flags("-m --module"),
 };
 const PIPX_RUNNER: FlagTable = {
   value: flags("--python --pip-args --index-url -i --backend"),
@@ -264,6 +281,9 @@ function runnerArgs(launcher: string, args: readonly string[]): { rest: readonly
 
 interface ParsedTarget {
   target: string | null;
+  /** Where a positional `target` sits in the args, or -1 when there is none
+   *  or it came from a flag. */
+  index: number;
   /** True when `target` came from a flag in `table.target`. */
   viaFlag: boolean;
   /** True when an unknown runner flag took the positional before `target` as
@@ -276,16 +296,17 @@ interface ParsedTarget {
 function parseTarget(args: readonly string[], table: FlagTable): ParsedTarget {
   const ambiguous: string[] = [];
   let consumed = false;
-  const done = (target: string | null, viaFlag = false): ParsedTarget => ({
+  const done = (target: string | null, viaFlag = false, index = -1): ParsedTarget => ({
     target,
+    index: target === null ? -1 : index,
     viaFlag,
     uncertain: consumed && !viaFlag,
     ambiguous,
   });
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--") return done(args[i + 1] ?? null);
-    if (!a.startsWith("-") || a === "-") return done(a);
+    if (a === "--") return done(args[i + 1] ?? null, false, i + 1);
+    if (!a.startsWith("-") || a === "-") return done(a, false, i);
     const eq = a.indexOf("=");
     const name = eq === -1 ? a : a.slice(0, eq);
     if (table.stop?.has(name)) return done(null);
@@ -348,19 +369,81 @@ function identity(strong: string[], weak: string[], launchers: string[] = []): S
   return { primary: strong[0] ?? null, strong, weak, all: [...strong, ...weak, ...launchers] };
 }
 
-function localIdentity(command: string, args: readonly string[]): ServerIdentity {
-  const launcher = launcherBasename(command);
-  // `cmd /c npx pkg` is how npx is launched on Windows: look through it.
-  if (launcher === "cmd") {
-    const at = args.findIndex((a) => !/^\/[a-z]$/i.test(a));
-    if (at > 0) {
-      const inner = at === args.length - 1 ? args[at].trim().split(/\s+/) : args.slice(at);
-      if (inner[0]) return localIdentity(inner[0], inner.slice(1));
-    }
+/** The last value given to `name` in `args`, in either spelling. */
+function optionValue(args: readonly string[], name: string): string | undefined {
+  let value: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === name) value = args[i + 1];
+    else if (args[i].startsWith(`${name}=`)) value = args[i].slice(name.length + 1);
   }
+  return value;
+}
+
+/** `uv [flags] run [flags] <target> [args]`, the usual Python project launch:
+ *  the target is a module (`-m`), a script, or a command run in the project's
+ *  environment, which is then identified as if launched directly. Null when
+ *  this is not a `uv run` launch. */
+function uvRunIdentity(command: string, args: readonly string[], launchers: string[]): ServerIdentity | null {
+  const verb = parseTarget(args, UV_RUNNER);
+  if (verb.target !== "run" || verb.viaFlag) return null;
+  const head = args.slice(0, verb.index);
+  const rest = args.slice(verb.index + 1);
+  const run = parseTarget(rest, UV_RUN);
+  const readings = [...verb.ambiguous, ...run.ambiguous].flatMap((v) => {
+    const c = commandIds(v);
+    return [c.strong, ...c.weak];
+  });
+  const { target } = run;
+  if (verb.uncertain || run.uncertain) {
+    // An unknown flag may have taken the verb or the target as its value:
+    // as for the other runners, only this exact launch is definite.
+    if (target) readings.push(run.viaFlag ? packageId(target) : commandIds(target).strong);
+    const exact = commandIds(command, `${ARGS_SEPARATOR}${JSON.stringify(args)}`);
+    return { ...identity([exact.strong], [...exact.weak, ...readings]), all: [...readings, ...launchers] };
+  }
+  if (!target) return identity([], readings, launchers);
+  if (run.viaFlag) return identity([packageId(target)], readings, launchers);
+  if (/\.pyw?$/i.test(target) || /[\\/]/.test(target)) {
+    // A script `uv run` runs itself. `--directory` is where uv runs it from,
+    // so two projects' `server.py` are different servers.
+    const dir = optionValue([...head, ...rest.slice(0, run.index)], "--directory");
+    const relative = !/^(?:[\\/]|[a-z]:[\\/]|~)/i.test(target);
+    const script = commandIds(
+      dir && relative ? posix.join(dir.replace(/\\/g, "/"), target.replace(/\\/g, "/")) : target,
+    );
+    return identity([script.strong], [...script.weak, ...readings], launchers);
+  }
+  // A command (`python s.py`, a project entry point): identified as if it
+  // were launched directly, with uv's own ids added to what an entry matches.
+  const inner = localIdentity(target, rest.slice(run.index + 1));
+  return { ...inner, weak: [...inner.weak, ...readings], all: [...inner.all, ...readings, ...launchers] };
+}
+
+/** The command a `cmd /c` wrapper runs, with its arguments, or null when
+ *  `command` is not such a wrapper. `cmd /c npx pkg` is how npx is launched
+ *  on Windows, so identity looks through it. */
+export function unwrapCmd(
+  command: string,
+  args: readonly string[],
+): { command: string; args: readonly string[] } | null {
+  if (launcherBasename(command) !== "cmd") return null;
+  const at = args.findIndex((a) => !/^\/[a-z]$/i.test(a));
+  if (at <= 0) return null;
+  const inner = at === args.length - 1 ? args[at].trim().split(/\s+/) : args.slice(at);
+  return inner[0] ? { command: inner[0], args: inner.slice(1) } : null;
+}
+
+function localIdentity(command: string, args: readonly string[]): ServerIdentity {
+  const wrapped = unwrapCmd(command, args);
+  if (wrapped) return localIdentity(wrapped.command, wrapped.args);
+  const launcher = launcherBasename(command);
   const self = commandIds(command);
   const launchers = [self.strong, ...self.weak];
 
+  if (launcher === "uv") {
+    const run = uvRunIdentity(command, args, launchers);
+    if (run) return run;
+  }
   const runner = runnerArgs(launcher, args);
   if (runner) {
     const { target, uncertain, ambiguous } = parseTarget(runner.rest, runner.table);
@@ -377,10 +460,15 @@ function localIdentity(command: string, args: readonly string[]): ServerIdentity
   const table = interpreterFlags(launcher);
   if (table) {
     const scriptArgs = (launcher === "deno" || launcher === "bun") && args[0] === "run" ? args.slice(1) : args;
-    // `python -um pkg` is `-u -m pkg`.
+    // `python -um pkg` is `-u -m pkg`, and `python -mpkg` / `-umpkg` is
+    // `-m pkg`: Python reads the rest of the token as the module.
     const expanded =
       table === PYTHON_INTERPRETER
-        ? scriptArgs.flatMap((a) => (/^-[bBdEiIOPqRsSuvx]+m$/.test(a) ? [a.slice(0, -1), "-m"] : [a]))
+        ? scriptArgs.flatMap((a) => {
+            const m = /^-([bBdEiIOPqRsSuvx]*)m(.*)$/.exec(a);
+            if (!m) return [a];
+            return [...(m[1] ? [`-${m[1]}`] : []), "-m", ...(m[2] ? [m[2]] : [])];
+          })
         : scriptArgs;
     const { target, viaFlag, ambiguous } = parseTarget(expanded, table);
     // `ambiguous` holds the positional after an unlisted flag's possible value
@@ -402,7 +490,9 @@ function localIdentity(command: string, args: readonly string[]): ServerIdentity
   return { ...identity([exact.strong], exact.weak), all: launchers };
 }
 
-export function serverIdentity(server: UpstreamServerConfig): ServerIdentity {
+export function serverIdentity(
+  server: Pick<Partial<UpstreamServerConfig>, "git" | "type" | "url" | "command"> & { args?: readonly string[] },
+): ServerIdentity {
   if (server.git?.url) return identity([`url:${normalizeUrl(server.git.url)}`], []);
   if (isRemoteEntry(server)) return server.url ? identity([`url:${normalizeUrl(server.url)}`], []) : identity([], []);
   if (!server.command) return identity([], []);

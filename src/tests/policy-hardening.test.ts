@@ -154,6 +154,18 @@ describe("serverIdentity", () => {
     [local("a", "docker", ["run", "--rm", "-e", "K=V", "img/x"]), "package:img/x"],
     [local("a", "python", ["-m", "mcp_x"]), "package:mcp-x"],
     [local("a", "python3.12", ["-um", "mcp_x"]), "package:mcp-x"],
+    [local("a", "python", ["-mmcp_x"]), "package:mcp-x"],
+    [local("a", "python", ["-Bmmcp_x", "stdio"]), "package:mcp-x"],
+    [local("a", "uv", ["run", "--with", "mcp", "server.py"]), "command:server.py"],
+    [local("a", "uv", ["--directory", "/srv/x", "run", "server.py"]), "command:/srv/x/server.py"],
+    [
+      local("a", "uv", ["run", "--directory=C:\\srv\\x", "--frozen", "server.py", "stdio"]),
+      "command:c:/srv/x/server.py",
+    ],
+    [local("a", "uv", ["--directory", "/srv/x", "run", "/opt/s.py"]), "command:/opt/s.py"],
+    [local("a", "uv", ["run", "-m", "mcp_x"]), "package:mcp-x"],
+    [local("a", "uv", ["run", "--no-sync", "python", "-m", "mcp_x"]), "package:mcp-x"],
+    [local("a", "uv", ["run", "mcp-server-git"]), "command:mcp-server-git"],
     [local("a", "docker", ["run", "-it", "--cap-drop", "ALL", "--pull", "always", "img/x:1"]), "package:img/x"],
     [local("a", "podman", ["container", "run", "docker.io/library/alpine:3"]), "package:alpine"],
     [local("a", "uvx", ["--python", "3.12", "mcp-x==1.0"]), "package:mcp-x"],
@@ -202,6 +214,18 @@ describe("serverIdentity", () => {
     // A flag-given package is definite whatever the unknown flag consumed.
     const viaFlag = serverIdentity(local("a", "npx", ["--new-flag", "v", "--package", "pkg", "bin"]));
     expect(viaFlag.strong).toEqual(["package:pkg"]);
+  });
+
+  it("`uv run` keeps uv in what an entry matches, and an unknown uv flag leaves only the exact launch definite", () => {
+    const plain = serverIdentity(local("a", "uv", ["run", "python", "/x/s.py"]));
+    expect(plain.strong).toEqual(["command:/x/s.py"]);
+    expect(plain.all).toEqual(expect.arrayContaining(["command:python", "command:uv"]));
+    const args = ["run", "--new-flag", "v", "/x/s.py"];
+    const unknown = serverIdentity(local("a", "uv", args));
+    expect(unknown.strong).toEqual([`command:uv\0${JSON.stringify(args)}`]);
+    expect(unknown.weak).toEqual(["command:v", "command:/x/s.py"]);
+    // Any other uv verb is still a generic launch.
+    expect(serverIdentity(local("a", "uv", ["sync"])).primary).toBeNull();
   });
 
   it("a known runner flag's `=` value adds no weak reading", () => {
@@ -369,6 +393,16 @@ describe("a deny does not spread to unrelated servers", () => {
     ["wsl with different commands", local("a", "wsl", ["a"]), local("b", "wsl", ["b"])],
     ["env with different commands", local("a", "env", ["X=1", "a"]), local("b", "env", ["X=1", "b"])],
     ["python3.12 scripts", local("a", "python3.12", ["a.py"]), local("b", "python3.12", ["b.py"])],
+    [
+      "uv run scripts with the same name in two projects",
+      local("a", "uv", ["--directory", "/x", "run", "server.py"]),
+      local("b", "uv", ["--directory", "/y", "run", "server.py"]),
+    ],
+    [
+      "uv run scripts sharing --with",
+      local("a", "uv", ["run", "--with", "mcp", "a.py"]),
+      local("b", "uv", ["run", "--with", "mcp", "b.py"]),
+    ],
     ["same-named binaries in two directories", local("a", "/x/srv"), local("b", "/y/srv")],
     ["same-named scripts in two directories", local("a", "node", ["/x/index.js"]), local("b", "node", ["/y/index.js"])],
     [
@@ -454,6 +488,14 @@ describe("a deny is not escaped by respelling the launch", () => {
     ["an image digest", local("a", "docker", ["run", "i/x"]), local("b", "docker", ["run", "i/x@sha256:abc"])],
     ["a Python version pin", local("a", "uvx", ["m-x"]), local("b", "uvx", ["m_x==1.0"])],
     ["a uv flag", local("a", "uvx", ["m-x"]), local("b", "uvx", ["--python", "3.12", "m-x"])],
+    ["uv run --with", local("a", "uv", ["run", "/x/s.py"]), local("b", "uv", ["run", "--with", "mcp", "/x/s.py"])],
+    [
+      "uv run --directory",
+      local("a", "uv", ["run", "/x/s.py"]),
+      local("b", "uv", ["--directory", "/x", "run", "s.py"]),
+    ],
+    ["uv run of a module", local("a", "python", ["-m", "m_x"]), local("b", "uv", ["run", "-m", "m_x"])],
+    ["an attached -m", local("a", "python", ["-m", "m_x"]), local("b", "python", ["-mm_x"])],
     ["a bare name for a path", local("a", "/opt/srv"), local("b", "srv")],
     ["a relative spelling", local("a", "node", ["./x/a.js"]), local("b", "node", ["x/../x/a.js"])],
     ["an interpreter flag", local("a", "node", ["/x/a.js"]), local("b", "node", ["--title", "t", "/x/a.js"])],

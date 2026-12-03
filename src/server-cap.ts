@@ -23,6 +23,7 @@
 // back. Deliberate, and brief; a user who needs the process count itself
 // bounded turns pre-warm off with YAW_MCP_PREWARM=0.
 
+import { compareNamespaces } from "./namespace-order.js";
 import { resolveNonNegativeIntEnv } from "./opt-out-env.js";
 
 export const DEFAULT_SERVER_CAP = 6;
@@ -130,7 +131,7 @@ export function evaluateServerCap(
 
   const sorted = [...loaded].sort((a, b) => {
     if (b.idleCount !== a.idleCount) return b.idleCount - a.idleCount;
-    return a.namespace.localeCompare(b.namespace);
+    return compareNamespaces(a.namespace, b.namespace);
   });
   const list = sorted.map(describeSlot).join(", ");
 
@@ -186,7 +187,7 @@ function tokenRefusal(
     const at = a.tokens ?? 0;
     const bt = b.tokens ?? 0;
     if (bt !== at) return bt - at;
-    return a.namespace.localeCompare(b.namespace);
+    return compareNamespaces(a.namespace, b.namespace);
   });
   const list = sorted.map(describeSlot).join(", ");
   const over = loadedTokens + candidateTokens - tokenCap;
