@@ -106,7 +106,7 @@ import { PackDetector } from "./pack-detect.js";
 import { userConfigDir } from "./paths.js";
 import {
   isPersistenceDisabled,
-  loadState,
+  loadStateClassified,
   type PersistedPrewarmFailure,
   type PersistedToolCacheEntry,
   PREWARM_FAILURE_BACKOFF_MS,
@@ -1728,6 +1728,10 @@ export class ConnectServer {
   // single write; flushed synchronously on shutdown.
   private persistenceReady = false;
   private stateSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  // Retry delay while state.json keeps failing its re-read (see
+  // flushStateSave); 0 when the last save did not hit that, so the plain
+  // debounce applies.
+  private stateSaveBackoffMs = 0;
   // Merging saver: every flush takes the cross-process state.json lock,
   // re-reads the file and lands only this process's delta, so concurrent
   // yaw-mcp panes stop overwriting each other (see persistence.ts StateSync).
@@ -1742,11 +1746,12 @@ export class ConnectServer {
     applyMerged: (merged) => this.applyMergedState(merged),
   });
   private static readonly STATE_SAVE_DEBOUNCE_MS = 1000;
+  private static readonly STATE_SAVE_BACKOFF_MAX_MS = 60_000;
 
   // How long shutdown() will wait for in-flight activations before it
-  // stops caring and tears down anyway. Sized against index.ts's 10s
-  // force-exit timer — see the drain comment in shutdown() for the
-  // arithmetic.
+  // stops caring and tears down anyway. Sized against runShutdown's 10s
+  // SHUTDOWN_FORCE_EXIT_MS timer (shutdown-triggers.ts) — see the drain
+  // comment in shutdown() for the arithmetic.
   private static readonly SHUTDOWN_DRAIN_MS = 2000;
 
   constructor() {
@@ -3263,8 +3268,8 @@ export class ConnectServer {
   private async loadStartupState(opts: { config?: ResolvedConfig }): Promise<void> {
     // Hydrate learning + pack-history state from ~/.yaw-mcp/state.json
     // before anything else so subsequent record* writes land on top of
-    // the restored signal rather than replacing it. loadState() never
-    // throws — missing/corrupt files yield an empty snapshot.
+    // the restored signal rather than replacing it. loadStateClassified()
+    // never throws — missing/corrupt files yield an empty snapshot.
     //
     // YAW_MCP_DISABLE_PERSISTENCE=1 keeps `persistenceReady` false, which
     // silently no-ops both the debounced scheduleStateSave() and the
@@ -3272,7 +3277,8 @@ export class ConnectServer {
     if (isPersistenceDisabled()) {
       log("info", "Cross-session persistence disabled via YAW_MCP_DISABLE_PERSISTENCE");
     } else {
-      const persisted = await loadState();
+      const loaded = await loadStateClassified();
+      const persisted = loaded.state;
       if (Object.keys(persisted.learning).length > 0 || persisted.packHistory.length > 0) {
         this.learning.loadSnapshot(persisted.learning);
         this.packDetector.loadSnapshot(persisted.packHistory);
@@ -3292,15 +3298,25 @@ export class ConnectServer {
         toolCache: this.exportToolCache(),
         prewarmFailures: this.exportPrewarmFailures(),
       });
-      // loadFailed means the state file exists but could not be READ (a
-      // transient handle error, not a missing or corrupt file), or was
-      // written by a newer yaw-mcp (persistence.ts: a stale-version file
-      // whose version is above STATE_SCHEMA_VERSION). The empty
-      // snapshot we just hydrated is a stand-in, not the truth -- leaving
-      // persistenceReady false keeps scheduleStateSave and the shutdown
-      // flush from overwriting the real file with it. Session-local
-      // learning is lost for this run; that is the safe direction.
-      if (!persisted.loadFailed) this.persistenceReady = true;
+      // loadFailed means the state file exists and the empty snapshot we
+      // just hydrated is a stand-in, not the truth. Its two causes differ in
+      // how long they last, so they are gated differently.
+      //
+      // Written by a NEWER yaw-mcp (a stale-version failure; persistence.ts
+      // flags only the above-STATE_SCHEMA_VERSION case): permanent while that
+      // file stays, so persistenceReady stays false for the session and the
+      // debounced save and shutdown flush never run. Session-local learning
+      // is lost for this run; that is the safe direction.
+      //
+      // Could not be READ (EBUSY/EACCES from an AV or indexer handle on
+      // win32): usually transient, and disabling saves for it dropped a whole
+      // session's learning over one locked read. Saving stays on, because
+      // StateSync already makes it safe: every save re-reads under the lock,
+      // defers while the file is still unreadable, and once it reads again
+      // merges only this session's delta (measured from the empty baseline
+      // set above) onto what is on disk -- it never writes the stand-in.
+      const newerFile = persisted.loadFailed === true && loaded.failure?.kind === "stale-version";
+      if (!newerFile) this.persistenceReady = true;
     }
 
     // Load the effective config (allow/deny lists + the install-nudge flag)
@@ -3504,7 +3520,9 @@ export class ConnectServer {
             // the state hydration at the top of start()), so name the one that
             // applies. Once per session: beginSession is latched.
             log("info", "YAW_MCP_AUTO_LOAD is set but persisted history is unavailable; skipping auto-load", {
-              reason: isPersistenceDisabled() ? "YAW_MCP_DISABLE_PERSISTENCE is set" : "state.json could not be read",
+              reason: isPersistenceDisabled()
+                ? "YAW_MCP_DISABLE_PERSISTENCE is set"
+                : "state.json was written by a newer yaw-mcp",
             });
           }
         }
@@ -8648,7 +8666,8 @@ export class ConnectServer {
     // Refuse once shutdown() has latched, for the same reason activateOne
     // does: the transient connect below SPAWNS a child, and one spawned
     // after the teardown snapshot is outside this.connections -- nothing
-    // reaps it, so it survives until index.ts force-exits the process.
+    // reaps it, so it survives until runShutdown's watchdog force-exits the
+    // process.
     // activateOne was the only caller checking the latch; read_tool spawns
     // through connectToUpstream directly and slipped past it.
     if (this.shuttingDown) {
@@ -10191,8 +10210,9 @@ export class ConnectServer {
     //
     // BOUNDED, deliberately. A single runActivateOne can burn a 15s connect
     // timeout (upstream.ts) retried once, plus a 60s elicitInput round-trip
-    // — an unbounded await here outlives index.ts's 10s force-exit timer, so
-    // a SIGTERM landing on a cold npx handshake would sit for 10s and then
+    // — an unbounded await here outlives runShutdown's 10s force-exit timer
+    // (SHUTDOWN_FORCE_EXIT_MS, shutdown-triggers.ts), so a SIGTERM landing on
+    // a cold npx handshake would sit for 10s and then
     // exit(1) instead of exiting 0 promptly. 2s is what we can spend and
     // still finish: the downstream close is quick, and the disconnects
     // below race the SDK's stdio close timers (2s, twice), which leaves ~4s
@@ -10234,8 +10254,9 @@ export class ConnectServer {
     // Close the downstream face BEFORE the upstream teardown below: closing
     // it answers any open 2026-07-28 subscriptions/listen with its graceful
     // close result, and the staged upstream closes can take most of
-    // index.ts's 10s force-exit budget. A host that never served (tests, an
-    // embedder that skipped start()) closes the instance it holds.
+    // runShutdown's 10s force-exit budget (SHUTDOWN_FORCE_EXIT_MS). A host
+    // that never served (tests, an embedder that skipped start()) closes the
+    // instance it holds.
     if (this.stdioHandle) await this.stdioHandle.close();
     else await this.server.close();
 
@@ -10283,24 +10304,35 @@ export class ConnectServer {
   // write — the timer collapses bursts into one write so a busy session
   // isn't writing the state file 10×/sec. Silently no-ops until start()
   // has hydrated state, which keeps unit tests that skip start() from
-  // touching the user's ~/.yaw-mcp/state.json.
+  // touching the user's ~/.yaw-mcp/state.json. While state.json keeps
+  // failing its re-read the wait is the backed-off retry delay instead, so
+  // a busy session's record calls cannot pull the retry back to every second.
   private scheduleStateSave(): void {
     if (!this.persistenceReady) return;
     if (this.stateSaveTimer) clearTimeout(this.stateSaveTimer);
-    this.stateSaveTimer = setTimeout(() => {
-      this.stateSaveTimer = null;
-      this.flushStateSave().catch(() => {});
-    }, ConnectServer.STATE_SAVE_DEBOUNCE_MS);
+    this.stateSaveTimer = setTimeout(
+      () => {
+        this.stateSaveTimer = null;
+        this.flushStateSave().catch(() => {});
+      },
+      Math.max(ConnectServer.STATE_SAVE_DEBOUNCE_MS, this.stateSaveBackoffMs),
+    );
     if (this.stateSaveTimer.unref) this.stateSaveTimer.unref();
   }
 
   // One merging save (see stateSync). A save that could not land -- another
-  // pane held the lock past the wait budget, or state.json was momentarily
-  // unreadable -- has already logged its one line and kept the pending
-  // delta; re-arm the debounce so it lands on the next attempt instead of
-  // waiting for the next recorded call. Never during shutdown: the shutdown
-  // path flushes explicitly and then closes the save path, and a timer armed
-  // here would fire after it.
+  // pane held the lock past the wait budget, or the write failed -- has
+  // already logged its one line and kept the pending delta; re-arm the
+  // debounce so it lands on the next attempt instead of waiting for the next
+  // recorded call. Never during shutdown: the shutdown path flushes
+  // explicitly and then closes the save path, and a timer armed here would
+  // fire after it.
+  //
+  // A state.json that exists but cannot be re-read is retried too, since an
+  // AV or indexer handle passes, but with a doubling delay (1s, 2s, 4s ... up
+  // to STATE_SAVE_BACKOFF_MAX_MS): EISDIR or a permanent EACCES never clears,
+  // and a fixed one-second re-arm would take the lock and retry the read
+  // every second until exit. The first save that lands resets it.
   //
   // Not for a state.json written by a newer yaw-mcp either: that defers every
   // save while the file stays, so a re-armed timer would take the lock and
@@ -10309,7 +10341,14 @@ export class ConnectServer {
   // resumes once the file is gone (reset-learning deletes it).
   private async flushStateSave(): Promise<void> {
     const outcome = await this.stateSync.saveWithOutcome();
-    if (outcome === "pending" && !this.shuttingDown) this.scheduleStateSave();
+    if (outcome === "saved") this.stateSaveBackoffMs = 0;
+    if (outcome === "unreadable") {
+      this.stateSaveBackoffMs =
+        this.stateSaveBackoffMs === 0
+          ? ConnectServer.STATE_SAVE_DEBOUNCE_MS
+          : Math.min(this.stateSaveBackoffMs * 2, ConnectServer.STATE_SAVE_BACKOFF_MAX_MS);
+    }
+    if ((outcome === "pending" || outcome === "unreadable") && !this.shuttingDown) this.scheduleStateSave();
   }
 
   // Adopt the merged state a save just wrote: this pane now routes on the

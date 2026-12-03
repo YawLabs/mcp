@@ -556,6 +556,7 @@ describe("--help environment variable coverage", () => {
     const srcDir = fileURLToPath(new URL("../", import.meta.url));
     const read: string[] = [];
     const helperReads: string[] = [];
+    const envParamReads: string[] = [];
     for (const entry of readdirSync(srcDir, { recursive: true })) {
       const rel = String(entry);
       if (!rel.endsWith(".ts") || rel.includes("tests")) continue;
@@ -570,6 +571,16 @@ describe("--help environment variable coverage", () => {
       const code = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
       for (const m of code.matchAll(/process\.env\.([A-Z_]+)/g)) read.push(m[1]);
       for (const m of code.matchAll(/env\["([A-Z_]+)"\]/g)) read.push(m[1]);
+      // An injected `env` param read by name (`env.YAW_MCP_PROTOCOL`), the
+      // shape a knob takes once its reader accepts an env for tests -- four
+      // documented knobs are read ONLY this way. Prefix-restricted: a bare
+      // `env.X` would pull in plumbing (env.PATHEXT, env.WINDIR, env.DISPLAY,
+      // env.XDG_DATA_HOME) that no --help should list. The lookbehind leaves
+      // `process.env.X` to the first pattern, so this shape keeps its own floor.
+      for (const m of code.matchAll(/(?<!process\.)\benv\.((?:YAW_MCP|MCP)_[A-Z0-9_]+)/g)) {
+        read.push(m[1]);
+        envParamReads.push(m[1]);
+      }
       // The shared parsers in opt-out-env.ts take the variable NAME as their
       // first argument, so a knob read through them never spells
       // `process.env.X`. Match the call, with the name either as a literal
@@ -594,15 +605,20 @@ describe("--help environment variable coverage", () => {
         helperReads.push(name);
       }
     }
-    // Literal-name reads plus the opt-out-env.ts helper calls; a knob reached
-    // through a destructured `env` param is still invisible, so this is a
-    // floor on coverage, not a full census. The floors are the thing that was
-    // missing, and each shape has its own so one regex rotting cannot hide
-    // behind the other's count.
+    // Literal-name reads, `env.YAW_MCP_*` param reads and the opt-out-env.ts
+    // helper calls; a knob reached through a destructured `env` param, or
+    // under an unprefixed name through `env.X`, is still invisible, so this is
+    // a floor on coverage, not a full census. The floors are the thing that
+    // was missing, and each shape has its own so one regex rotting cannot hide
+    // behind another's count.
     expect(
       new Set(helperReads).size,
       "the helper-call scan found almost nothing -- isFeatureEnabled/isFeatureDisabled/resolveNonNegativeIntEnv calls stopped matching",
     ).toBeGreaterThan(10);
+    expect(
+      new Set(envParamReads).size,
+      "the env-param scan found almost nothing -- `env.YAW_MCP_*` reads stopped matching",
+    ).toBeGreaterThanOrEqual(4);
     const knobs = [...new Set(read)].filter((n) => !UNDOCUMENTED_INTERNAL_ENV.has(n)).sort();
     expect(knobs.length, "the scan found almost nothing -- the regexes stopped matching").toBeGreaterThan(20);
     const missing = knobs.filter((n) => !envBlock.includes(n));

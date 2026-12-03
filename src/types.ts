@@ -127,8 +127,11 @@ export interface UpstreamServerConfig {
  *  default anything without an explicit `"type": "remote"` to "local", so a
  *  hand-written url+headers entry that omitted the field read as local and its
  *  headers -- the only credential it had -- got treated as a channel nothing
- *  uses; that is the history behind this fallback. The url fallback is the same shape test renderLaunch and pinGaps in
- *  trust-cmd.ts already apply.
+ *  uses; that is the history behind this fallback. renderLaunch and pinGaps
+ *  in trust-cmd.ts call this too, rather than keeping copies of the test: the
+ *  copies had drifted on an empty-string url (truthiness there, `!==
+ *  undefined` here), so the review screen and the loader could classify the
+ *  same hand-built entry differently.
  *
  *  It lives here, in the module that owns UpstreamServerConfig and imports
  *  nothing at runtime, so every surface that has to agree on the answer can

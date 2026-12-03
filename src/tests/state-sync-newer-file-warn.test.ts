@@ -81,21 +81,38 @@ describe("StateSync and a state.json written by a newer yaw-mcp", () => {
     expect(lines).toHaveLength(2);
   });
 
-  it("a transient unreadable re-read still logs one line per attempt, with the read error", async () => {
+  it("an unreadable re-read logs once per stretch of deferrals, with the read error", async () => {
     // A directory where the file should be: readFile fails with EISDIR, the
-    // same "exists but could not be read" class as a win32 EBUSY.
+    // same "exists but could not be read" class as a win32 EBUSY -- but one
+    // that does not pass. server.ts retries a pending save on its 1s debounce
+    // and keeps saving enabled after an unreadable startup load, so a line per
+    // attempt here would be a line a second for the life of the process.
+    const asDir = join(dir, "state-as-dir.json");
+    mkdirSync(asDir);
+    const sync = newSync(asDir);
+    const lines = await captured(async () => {
+      for (let i = 0; i < 3; i++) expect(await sync.save()).toBe(false);
+    });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("state save deferred: state.json could not be re-read; pending changes kept");
+    expect(lines[0]).toContain("EISDIR");
+  });
+
+  it("says the unreadable deferral again after a save that completed", async () => {
     const asDir = join(dir, "state-as-dir.json");
     mkdirSync(asDir);
     const sync = newSync(asDir);
     const lines = await captured(async () => {
       expect(await sync.save()).toBe(false);
+      rmSync(asDir, { recursive: true });
+      expect(await sync.save()).toBe(true);
+      rmSync(asDir);
+      mkdirSync(asDir);
+      expect(await sync.save()).toBe(false);
       expect(await sync.save()).toBe(false);
     });
+    expect(lines.filter((l) => l.includes("could not be re-read"))).toHaveLength(2);
     expect(lines).toHaveLength(2);
-    for (const l of lines) {
-      expect(l).toContain("state save deferred: state.json could not be re-read; pending changes kept");
-      expect(l).toContain("EISDIR");
-    }
   });
 
   it("a corrupt file is replaced, with one line saying so", async () => {
