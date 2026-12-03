@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IMPORT_USAGE } from "../import-cmd.js";
@@ -144,8 +144,16 @@ describe("isUserGlobalBundlesPath", () => {
 
   it("is true for the user-global file, in any spelling that resolves to it", () => {
     expect(isUserGlobalBundlesPath(globalPath, home)).toBe(true);
-    expect(isUserGlobalBundlesPath(join(home, CONFIG_DIRNAME, ".", BUNDLES_FILENAME), home)).toBe(true);
-    expect(isUserGlobalBundlesPath(join(home, "sub", "..", CONFIG_DIRNAME, BUNDLES_FILENAME), home)).toBe(true);
+    // Built by CONCATENATION, not join: path.join collapses `.` and `..`
+    // segments itself, so a join-built "other spelling" is byte-identical to
+    // globalPath and only re-tests `p === p`. These are distinct strings that
+    // only resolve() can fold, which is what the predicate promises.
+    const dot = `${home}${sep}${CONFIG_DIRNAME}${sep}.${sep}${BUNDLES_FILENAME}`;
+    const dotdot = `${home}${sep}sub${sep}..${sep}${CONFIG_DIRNAME}${sep}${BUNDLES_FILENAME}`;
+    expect(dot).not.toBe(globalPath);
+    expect(dotdot).not.toBe(globalPath);
+    expect(isUserGlobalBundlesPath(dot, home)).toBe(true);
+    expect(isUserGlobalBundlesPath(dotdot, home)).toBe(true);
   });
 
   it.runIf(process.platform === "win32" || process.platform === "darwin")(

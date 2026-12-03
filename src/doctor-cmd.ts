@@ -457,7 +457,10 @@ export interface DoctorJsonSnapshot {
     /** Null when the persisted stamp is outside the range a Date can hold. */
     lastUsedAt: string | null;
   }>;
-  clients: ClientProbeResult[];
+  /** The probe rows, minus the renderer-only `checkFailedFileLevel`: that
+   *  field only picks the CLIENTS wording (see ClientProbeResult), so it is
+   *  not part of the JSON contract and is stripped at the boundary. */
+  clients: Array<Omit<ClientProbeResult, "checkFailedFileLevel">>;
   shellShadows: ShadowHit[];
   // Trial state. `cleared` is the count of expired trials swept this run
   // (the GC write side effect — runs on the --json path too, matching the
@@ -795,8 +798,17 @@ export interface ClientProbeResult {
    *  file's permissions. Like `unreadable` it counts as a cannot-launch state
    *  for the warning fold -- doctor cannot vouch for the entry -- but it is
    *  keyed on the row's container there, not folded file-wide (see
-   *  clientLaunchWarnings). Additive JSON field. */
+   *  clientLaunchWarnings). Additive JSON field.
+   *
+   *  `checkFailedFileLevel` distinguishes the two: true only for the outer
+   *  catch in classifyProbeContent, whose throw is in the walk BEFORE any
+   *  entry, so the message describes the whole file ("could not classify the
+   *  parsed file") and the row must not say "this entry". False for a throw
+   *  from the entry's own launch checks. The row has no containerPath to key
+   *  on in the file-level case, so the fold keys it on the state instead --
+   *  exactly as it does for `unreadable`. Not serialised. */
   checkFailed: string | null;
+  checkFailedFileLevel: boolean;
   /** The container key install cannot splice its entry into, worded for a
    *  message (`"mcpServers" is an array of 2`), or null -- the shape install
    *  REFUSES with exit 1. On a JSON-family row it is set only for a key
@@ -1282,7 +1294,10 @@ function clientLaunchWarnings(clients: readonly ClientProbeResult[]): string[] {
     // always come out one line per scope. Nor is `checkFailed`: it is a throw
     // from one row's own entry or container walk, not a fact about the file,
     // and folding it file-wide put one scope's failure under every scope
-    // reading that file.
+    // reading that file. The ONE exception is the outer catch in
+    // classifyProbeContent (checkFailedFileLevel): that throw is in the walk
+    // before any entry, so it describes the whole file and has no container to
+    // key on -- it is keyed on the state, like `unreadable`.
     //
     // ENTRY-level states key on the CONTAINER rather than on the rendered
     // status. Status embeds the scope's own install command, so two probes
@@ -1293,7 +1308,13 @@ function clientLaunchWarnings(clients: readonly ClientProbeResult[]): string[] {
     // printed one identical fault twice, each line naming a remedy that was
     // wrong for the other. Container identity is what actually decides
     // whether two probes describe one entry or two.
-    const fileLevel = c.malformed ? "malformed" : c.unreadable !== null ? "unreadable" : null;
+    const fileLevel = c.malformed
+      ? "malformed"
+      : c.unreadable !== null
+        ? "unreadable"
+        : c.checkFailedFileLevel
+          ? "checkFailed"
+          : null;
     const key =
       fileLevel !== null ? `${c.path}\0${client}\0${fileLevel}` : `${c.path}\0${client}\0${c.containerPath.join(".")}`;
     const seen = grouped.get(key);
@@ -1977,7 +1998,7 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
     vault,
     state,
     reliability,
-    clients,
+    clients: clients.map(({ checkFailedFileLevel: _rendererOnly, ...row }) => row),
     shellShadows,
     trials,
     backgroundPosters,
@@ -4158,9 +4179,14 @@ function renderClientStatus(c: ClientProbeResult, installCmd: string, client: st
     return `exists but could not be read (${c.unreadable}) -- check the file and its permissions, then rerun doctor`;
   }
   // The file was read and parsed; doctor's own check on it threw. Nothing the
-  // user can fix in the file, so the line says whose fault it is.
+  // user can fix in the file, so the line says whose fault it is. Two shapes,
+  // named apart: a throw from the walk BEFORE any entry (checkFailedFileLevel)
+  // describes the whole file, and saying "this entry" over it would name a row
+  // the check never reached.
   if (c.checkFailed !== null) {
-    return `read, but doctor could not check this entry (${c.checkFailed}) -- please report this as a yaw-mcp bug`;
+    return c.checkFailedFileLevel
+      ? `read, but doctor could not check this file (${c.checkFailed}) -- please report this as a yaw-mcp bug`
+      : `read, but doctor could not check this entry (${c.checkFailed}) -- please report this as a yaw-mcp bug`;
   }
   // install REFUSES this file (exit 1, --force included -- see
   // unparseableConfigFix), so the old "fix or rerun `yaw-mcp install`" offered
@@ -4526,6 +4552,7 @@ const EMPTY_PROBE: Readonly<ProbeClassification> = {
   unreadable: null,
   unreadableCode: null,
   checkFailed: null,
+  checkFailedFileLevel: false,
   containerBlocked: null,
   launchCommandMissing: null,
   launchRuntime: null,
@@ -5383,6 +5410,7 @@ function classifyProbeContent(
       ...EMPTY_PROBE,
       unloadable,
       checkFailed: `could not classify the parsed file: ${e instanceof Error ? e.message : String(e)}`,
+      checkFailedFileLevel: true,
     };
   }
 }

@@ -187,7 +187,27 @@ describe("runDoctor -- a throw in the JSON classifier past the parse", () => {
     expect(client?.hasMcpEntry).toBe(false);
     expect(client?.unreadable).toBeNull();
     expect(client?.checkFailed).toBe("could not classify the parsed file: injected classify failure");
+    // This throw is in the walk BEFORE any entry, so the row must not say
+    // "this entry": that names a row the check never reached.
+    expect(cap.text()).toContain("doctor could not check this file (could not classify the parsed file");
+    expect(cap.text()).not.toContain("doctor could not check this entry");
     expect(cap.text()).not.toContain("JSON is malformed");
+    // `checkFailedFileLevel` only picks the CLIENTS wording, so it is stripped
+    // from the --json rows rather than shipped as an undocumented field.
+    const json = await runDoctor({
+      cwd: synthCwd,
+      home: synthHome,
+      env: {},
+      os: "linux",
+      out: () => {},
+      err: () => {},
+      json: true,
+    });
+    const row = JSON.parse(json.lines[0]).clients.find(
+      (c: { clientId: string; scope: string }) => c.clientId === "claude-code" && c.scope === "user",
+    );
+    expect(row.checkFailed).toBe("could not classify the parsed file: injected classify failure");
+    expect("checkFailedFileLevel" in row).toBe(false);
   });
 });
 

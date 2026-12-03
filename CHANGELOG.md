@@ -4,6 +4,18 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Fixed -- `doctor` and `status` report their own faults, in their own words**
+
+`yaw-mcp doctor` no longer writes yaw-mcp's server-style `warning:` lines to stderr on every run when the vault cannot be read, is not valid JSON, or has a damaged check marker or recovery slot -- the SECRET VAULT section already reports these itself. A v1/v2 vault whose verification marker is malformed (it still opens, and the next `yaw-mcp secrets set` re-stamps it) now gets its own `check:` line and a `vault.checkMarkerIgnored` field in `--json`. `yaw-mcp status` likewise no longer logs a malformed `grades.json` to stderr on each poll.
+
+`yaw-mcp status` showed `NaN%` for a server whose namespace is `constructor`. It now reports that server as never called.
+
+When one of doctor's own checks on a client config throws, the CLIENTS line no longer says the file "could not be read" and tells you to check its permissions. It now says doctor could not check the entry -- or, for a throw in the walk before any entry, the file -- and asks for a bug report. The `--json` row carries this in a new `checkFailed` field instead of `unreadable`. The warning is now given once per container, not once for the whole file, so it no longer appears under every scope that reads the file. `install --list` shows `check failed: <reason>` for such a row.
+
+`yaw-mcp doctor` reported a `state.json` whose `savedAt` is missing or not a number as "no persisted state yet", with zero counts and no RELIABILITY, even though the broker and `status` load its rows. It now counts those rows and prints `last saved: unknown`.
+
+`status` and `doctor` now share one check for which `bundles.json` is the user-global one, so they cannot disagree about it.
+
 **Fixed -- a relative or space-padded `CLAUDE_CONFIG_DIR` no longer gives Claude Code and typed a relative config path**
 
 `CLAUDE_CONFIG_DIR` is now trimmed and resolved to an absolute path the same way as every other variable that moves a client config (`CODEX_HOME`, `CONTINUE_GLOBAL_DIR`, the `CLINE_*` variables, `TYPED_CLI_BUNDLE`). Before this, a relative value such as `CLAUDE_CONFIG_DIR=.claude-work`, or a value with extra spaces around it, gave Claude Code and typed a relative or space-named `.claude.json` / `settings.json` path, which install, doctor and heal then each resolved against their own working directory. A value made only of spaces now counts as unset. A Yaw Mode overlay is still recognised when its `CLAUDE_CONFIG_DIR` is spelled with a trailing `/.` or a `dir/..` segment.
