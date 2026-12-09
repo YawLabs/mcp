@@ -566,6 +566,122 @@ describe("release.sh mcp_registry_gh_token", () => {
   });
 });
 
+describe("release.sh registry token-kind pre-flight", () => {
+  // Anchored on the guard's heading and the NEXT guard's heading, so the
+  // harness lifts the same region before and after the token-kind check
+  // existed, and each case fails on its assertions rather than on an anchor.
+  const block = extractBlock(
+    "# --- Guard: the same shape for the OTHER credential, the one step 5 needs.",
+    "# --- Guard: on a FRESH bump, a tag v${VERSION} that already exists is a",
+  );
+  const dir = newTmp("release-pat-");
+
+  function run(token: string, listed = false): RunResult {
+    const body = [
+      STRICT_MODE,
+      STUB_HELPERS,
+      'VERSION="0.81.0"',
+      'mcp_registry_gh_token() { printf %s "$FAKE_TOKEN"; }',
+      `registry_has_version() { echo "PROBED $1"; return ${listed ? 0 : 1}; }`,
+      // Through the SAME capture the guard uses, so a bash that dropped a CR
+      // inside $( ... ) would show here instead of passing a CR case vacuously.
+      `case "$(mcp_registry_gh_token)" in *$'\\r') echo "CAPTURED_CR" ;; esac`,
+      block,
+      'echo "CONTINUED leaked=${REGISTRY_PREFLIGHT_TOKEN:-none}"',
+    ].join("\n");
+    return runBash(body, dir, { FAKE_TOKEN: token });
+  }
+
+  it("fails a gho_ OAuth token before step 1, naming both env vars, without echoing the token", () => {
+    // What `gh auth token` returns after a browser `gh auth login`; the
+    // registry has answered it with a 401 since 2026-12-06.
+    const r = run("gho_SeCrEtBody0123456789");
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("FAIL The GitHub token for the step-5 MCP-registry login is a gho_ token");
+    expect(r.out).toContain("GITHUB_TOKEN");
+    expect(r.out).toContain("MCP_REGISTRY_TOKEN");
+    expect(r.out).toContain("accepts only personal access tokens that start with ghp_ or github_pat_");
+    expect(r.out).toContain("refuses the gho_ OAuth token");
+    expect(r.out).toContain("a classic PAT (ghp_) with read:org from a YawLabs org Owner");
+    expect(r.out).toContain("Nothing was changed.");
+    expect(r.out).not.toContain("SeCrEtBody");
+    expect(r.out).not.toContain("CONTINUED");
+  });
+
+  it("fails when no token resolves at all", () => {
+    const r = run("");
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("FAIL The GitHub token for the step-5 MCP-registry login is missing");
+    // The usual cause on a workstation: the export lives in ~/.bash_profile and
+    // the run came from a non-login shell.
+    expect(r.out).toContain("~/.bash_profile, that file is read by login shells only");
+    expect(r.out).toContain("Nothing was changed.");
+    expect(r.out).not.toContain("CONTINUED");
+  });
+
+  it("fails a fine-grained github_pat_ token: only a classic ghp_ PAT is accepted", () => {
+    const r = run("github_pat_SeCrEtBody_0123456789");
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("is a fine-grained PAT (github_pat_)");
+    expect(r.out).not.toContain("SeCrEtBody");
+    expect(r.out).not.toContain("CONTINUED");
+  });
+
+  it("fails a token of unrecognized kind, or a ghp_ one with a stray space, printing none of it", () => {
+    const odd = run("abc");
+    expect(odd.status).toBe(1);
+    expect(odd.out).toContain("(unrecognized kind)");
+    expect(odd.out).not.toMatch(/\babc\b/);
+    const nl = run("ghp_SeCrEtBody0123 ");
+    expect(nl.status).toBe(1);
+    expect(nl.out).toContain("holds characters outside [A-Za-z0-9_]");
+    expect(nl.out).not.toContain("SeCrEtBody");
+  });
+
+  it('fails a bare "ghp_" that a ghp_* glob would pass', () => {
+    const r = run("ghp_");
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("is a bare ghp_ prefix with no token after it");
+    expect(r.out).not.toContain("CONTINUED");
+  });
+
+  it("fails a ghp_ token ending in the CR of a CRLF profile line", () => {
+    // Command substitution strips a trailing LF but keeps a CR, so this is
+    // exactly what mcp_registry_gh_token hands back from such an export.
+    // Passed through env, never built inside a $( ... ): Git for Windows bash
+    // can drop a CR written there. CAPTURED_CR proves the CR reached the guard.
+    const token = "ghp_abc\r";
+    expect(token.endsWith("\r")).toBe(true);
+    const r = run(token);
+    expect(r.out).toContain("CAPTURED_CR");
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("the CR of a CRLF line");
+    expect(r.out).not.toContain("ghp_abc");
+    expect(r.out).not.toContain("CONTINUED");
+  });
+
+  it("passes a classic ghp_ PAT without probing the registry", () => {
+    const r = run("ghp_SeCrEtBody0123456789");
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain("CONTINUED leaked=none");
+    expect(r.out).not.toContain("PROBED");
+    expect(r.out).not.toContain("WARN");
+    expect(r.out).not.toContain("SeCrEtBody");
+  });
+
+  it("warns and continues on a bad or missing token when the registry already lists this version", () => {
+    // A legitimate resume: step 5's own probe skips the whole auth block.
+    for (const token of ["gho_SeCrEtBody0123456789", ""]) {
+      const r = run(token, true);
+      expect(r.status, r.out).toBe(0);
+      expect(r.out).toContain("PROBED 0.81.0");
+      expect(r.out).toContain("already lists io.github.YawLabs/mcp 0.81.0");
+      expect(r.out).toContain("CONTINUED leaked=none");
+      expect(r.out).not.toContain("SeCrEtBody");
+    }
+  });
+});
+
 describe("release.sh npm auth guard", () => {
   const block = extractBlock("WHOAMI_RC=0", "fi");
   const dir = newTmp("release-who-");
@@ -3790,7 +3906,7 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
         HOME: shPath(f.home),
         NPM_CONFIG_USERCONFIG: join(f.root, "npmrc"),
         NPM_CONFIG_REGISTRY: "http://127.0.0.1:9/",
-        GITHUB_TOKEN: "fixture-token",
+        GITHUB_TOKEN: "ghp_fixturetoken",
         MCP_REGISTRY_TOKEN: "",
         // Set only as a prefix on the login call; an inherited one would
         // show up on every publisher.log line.
@@ -3861,7 +3977,7 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
     expect(r.out).not.toContain("A 401 there is");
     expect(stateLines(f, "publisher.log")).toEqual([
       "mcp-publisher --help token=",
-      "mcp-publisher login github token=fixture-token",
+      "mcp-publisher login github token=ghp_fixturetoken",
     ]);
   });
 
@@ -3872,12 +3988,16 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
     expect(r.status, r.out).not.toBe(0);
     expect(r.out).toContain("token exchange failed with status 401");
     expect(r.out).toContain(
-      "mcp-publisher login github failed -- its output is above. A 401 there is the registry refusing the token exchange -- most often the GitHub token (GITHUB_TOKEN, MCP_REGISTRY_TOKEN or `gh auth token`) is invalid or expired, though the registry answers 401 when GitHub's own API fails too; a 429, a 5xx or a connection error is the registry or the network. Re-run ./release.sh 1.0.2 once that is fixed",
+      "mcp-publisher login github failed -- its output is above. A 401 there is the registry refusing the token exchange -- most often the GitHub token (GITHUB_TOKEN, MCP_REGISTRY_TOKEN or `gh auth token`) is invalid, expired or not a PAT",
+    );
+    expect(r.out).toContain("the gh fallback works only when gh holds a PAT");
+    expect(r.out).toContain(
+      "though the registry answers 401 when GitHub's own API fails too; a 429, a 5xx or a connection error is the registry or the network. Re-run ./release.sh 1.0.2 once that is fixed",
     );
     expect(r.out).not.toContain("did not answer");
     expect(stateLines(f, "publisher.log")).toEqual([
       "mcp-publisher --help token=",
-      "mcp-publisher login github token=fixture-token",
+      "mcp-publisher login github token=ghp_fixturetoken",
     ]);
   });
 
@@ -3927,7 +4047,7 @@ describe("release.sh oam floor gate (stubbed full run)", () => {
     expect(r.out).toContain("MCP registry: io.github.YawLabs/mcp@1.0.2");
     expect(stateLines(f, "publisher.log")).toEqual([
       "mcp-publisher --help token=",
-      "mcp-publisher login github token=fixture-token",
+      "mcp-publisher login github token=ghp_fixturetoken",
       "mcp-publisher publish token=",
     ]);
     // github.com saw exactly the two pinned release assets -- the tarball and

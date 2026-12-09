@@ -4,6 +4,10 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Fixed -- `release.sh` refuses a registry token the MCP registry would reject, before anything ships**
+
+Since 2026-12-06 the MCP registry's token exchange accepts only personal access tokens (upstream 37538c7, GHSA-gffq-g4jm-4rph) and answers the `gho_` OAuth token `gh auth token` returns after a browser `gh auth login` with a 401. `release.sh` resolves the step-5 token from `GITHUB_TOKEN`, then `MCP_REGISTRY_TOKEN`, then `gh auth token`, and on a workstation with neither variable set it used that `gho_` token -- so step 5 failed after step 4's npm publish, leaving the version half-released. Pre-flight now fails before step 1 unless the token is a well-formed classic PAT (`ghp_` followed by letters, digits or `_`), with a message naming the cause: missing (and that `~/.bash_profile` is read by login shells only), a fine-grained `github_pat_` (which cannot be relied on to read the org roles the `io.github.YawLabs/*` publish needs), a bare `ghp_`, a stray space or CR from a CRLF profile line, or another `gh?_` kind. At most the token's 4-character prefix is printed. A resume where the registry already lists the version only warns, since step 5 then skips the login.
+
 ## 1.2.7
 
 **Changed -- the oam floor moves to 0.23.1**
