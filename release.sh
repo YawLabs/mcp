@@ -125,23 +125,32 @@
 #                                    the release then ships with no proof an
 #                                    installed entry starts.
 #   GITHUB_TOKEN=<pat>               GitHub token for the step-5 MCP-registry
-#                                    login (needs publish rights on
-#                                    io.github.YawLabs/*). Step 5 reads it
-#                                    when the persisted registry JWT is
-#                                    missing/expired -- in practice every
-#                                    run, since that JWT lasts 300 seconds.
+#                                    login: a classic PAT (ghp_) with read:org
+#                                    from a YawLabs org Owner. Pre-flight
+#                                    refuses anything else (gho_, github_pat_,
+#                                    empty) unless the registry already lists
+#                                    the version. Step 5 reads it when the
+#                                    persisted registry JWT is missing/expired
+#                                    -- in practice every run, since that JWT
+#                                    lasts 300 seconds.
 #   MCP_REGISTRY_TOKEN=<pat>         second-choice spelling of the same token;
 #                                    read only when GITHUB_TOKEN is unset. If
-#                                    neither is set, `gh auth token` is tried.
+#                                    neither is set, `gh auth token` is tried
+#                                    -- which only helps when gh holds a PAT
+#                                    (GH_TOKEN/GITHUB_TOKEN set to one, or one
+#                                    stored with `gh auth login --with-token`):
+#                                    after a browser `gh auth login` it returns
+#                                    a gho_ OAuth token the registry refuses.
 #
 # Required tools on PATH: node, npm, git, curl, tar, sha256sum (or shasum),
 # and oam (or OAM_BIN naming it) for step 1's oam floor gate -- the gate
 # installs nothing and fails by name when it is missing; SKIP_OAM_FLOOR_VERIFY=1
 # above is the way past it.
-# Optional but load-bearing in practice: gh -- the step-5 registry-auth
-# fallback, used whenever GITHUB_TOKEN and MCP_REGISTRY_TOKEN are unset, which
-# is every release on this workstation, since the persisted registry JWT's
-# 300-second TTL never survives steps 1-4.
+# Optional: gh -- the step-5 registry-auth fallback, used whenever GITHUB_TOKEN
+# and MCP_REGISTRY_TOKEN are unset. It only works when gh holds a classic PAT
+# (GH_TOKEN/GITHUB_TOKEN set to one, or one stored with
+# `gh auth login --with-token`); a browser `gh auth login` leaves a gho_ OAuth
+# token the registry has refused since 2026-12-06, and pre-flight fails on it.
 # Step 5 also needs `mcp-publisher`: it is downloaded to a temp dir on every
 # run that reaches the registry publish, sha256-verified against the registry's
 # per-release `registry_<ver>_checksums.txt`, and deleted on exit. Step 5 runs
@@ -1265,12 +1274,64 @@ fi
 # Resolving it is pure local computation (two env reads plus one `gh` call)
 # that depends on nothing steps 1-4 produce, yet it first runs at the
 # `mcp-publisher login github` call -- after the irreversible npm publish.
-# warn and not fail, deliberately: on a legitimate resume where the registry
-# already lists this version, step 5's own probe skips the entire auth block,
-# so a hard failure here would block a run that succeeds today.
-if [ -z "$(mcp_registry_gh_token)" ]; then
-  warn "No GitHub token for the step-5 MCP-registry login (GITHUB_TOKEN and MCP_REGISTRY_TOKEN unset, \`gh auth token\` empty). The persisted JWT's 300-second TTL never survives steps 1-4, so step 5 will need one -- and it runs after the npm publish. Fix it now with \`gh auth login\`, or export GITHUB_TOKEN (a PAT with publish rights on io.github.YawLabs/*)."
+#
+# It must be present AND of a kind the registry accepts. Since upstream
+# 37538c7 "Tighten GitHub token validation" (GHSA-gffq-g4jm-4rph, live on
+# 2026-12-06) the registry's token exchange (internal/api/handlers/v0/auth/
+# github_at.go) takes only tokens matching ^(ghp|github_pat)_[a-zA-Z0-9_]+$
+# and answers anything else with 401 "This type of token is not accepted" --
+# including the gho_ OAuth token `gh auth token` returns after a browser
+# `gh auth login`, which is what mcp_registry_gh_token resolves to on a
+# workstation with neither env var set. Measured 2026-12-09: a ghp_ classic PAT
+# with read:org published io.github.YawLabs/aws-mcp; gho_ got the 401. That is
+# how postgres-mcp 0.15.0 and aws-mcp 2.7.6 were stranded half-released: npm
+# published in step 4, the registry refused the login in step 5.
+#
+# This guard is stricter than the registry and accepts ONLY a classic ghp_
+# PAT, matching every other YawLabs release script (tailscale-mcp's
+# registry_token_accepted() and the rest): a fine-grained github_pat_ passes
+# the token exchange but cannot be relied on to read the org roles the
+# io.github.YawLabs/* publish is granted from, so it fails here too.
+#
+# The one exception is a legitimate resume: when the registry already lists
+# this version, step 5's own probe skips the entire auth block, so a bad token
+# blocks nothing. The registry is probed ONLY when the token is bad, so a
+# healthy run pays nothing extra; registry_has_version fails open (returns 1
+# when the registry is unreadable), which here means fail closed -- the safe
+# side before anything has changed.
+#
+# The token itself never reaches the output: at most its 4-character kind
+# prefix (gho_, ghu_, ghs_, ...), which identifies the kind and nothing else.
+REGISTRY_PREFLIGHT_TOKEN=$(mcp_registry_gh_token)
+# An anchored regex, not a ghp_* glob: the glob would pass a bare "ghp_" and a
+# token carrying the CR of a CRLF line in a shell profile, and both would then
+# fail at the step-5 login after npm has shipped.
+REGISTRY_PAT_RE='^ghp_[A-Za-z0-9_]+$'
+if ! [[ "$REGISTRY_PREFLIGHT_TOKEN" =~ $REGISTRY_PAT_RE ]]; then
+  if [ -z "$REGISTRY_PREFLIGHT_TOKEN" ]; then
+    # Usually not a missing token but a shell that never read it: an export in
+    # ~/.bash_profile reaches LOGIN shells only, so a run from a non-login or
+    # agent shell sees both variables unset.
+    REGISTRY_TOKEN_WHAT="is missing (GITHUB_TOKEN and MCP_REGISTRY_TOKEN unset, \`gh auth token\` empty; if the token is exported in ~/.bash_profile, that file is read by login shells only -- run from a fresh login shell, or \`source ~/.bash_profile\` first)"
+  elif [[ "$REGISTRY_PREFLIGHT_TOKEN" =~ ^github_pat_ ]]; then
+    REGISTRY_TOKEN_WHAT="is a fine-grained PAT (github_pat_), which logs in but cannot be relied on to read the org roles the io.github.YawLabs/* publish needs"
+  elif [ "$REGISTRY_PREFLIGHT_TOKEN" = "ghp_" ]; then
+    REGISTRY_TOKEN_WHAT="is a bare ghp_ prefix with no token after it"
+  elif [[ "$REGISTRY_PREFLIGHT_TOKEN" =~ ^ghp_ ]]; then
+    REGISTRY_TOKEN_WHAT="starts like a classic PAT but holds characters outside [A-Za-z0-9_] (a stray space, or the CR of a CRLF line in a shell profile?)"
+  elif [[ "$REGISTRY_PREFLIGHT_TOKEN" =~ ^gh[a-z]_ ]]; then
+    REGISTRY_TOKEN_WHAT="is a ${REGISTRY_PREFLIGHT_TOKEN:0:4} token, not a personal access token"
+  else
+    REGISTRY_TOKEN_WHAT="is not a GitHub personal access token (unrecognized kind)"
+  fi
+  unset REGISTRY_PREFLIGHT_TOKEN
+  if registry_has_version "$VERSION"; then
+    warn "The GitHub token for the step-5 MCP-registry login ${REGISTRY_TOKEN_WHAT}, but the registry already lists io.github.YawLabs/mcp ${VERSION}, so step 5 skips the login -- continuing. Set GITHUB_TOKEN or MCP_REGISTRY_TOKEN to a classic PAT (ghp_) with read:org from a YawLabs org Owner before the next release."
+  else
+    fail "The GitHub token for the step-5 MCP-registry login ${REGISTRY_TOKEN_WHAT}. The MCP registry accepts only personal access tokens that start with ghp_ or github_pat_ and refuses the gho_ OAuth token \`gh auth token\` returns after a browser \`gh auth login\`, and this release requires a classic PAT (ghp_) -- step 5 runs after the npm publish, so a refused login would strand v${VERSION} half-released. Export GITHUB_TOKEN (or MCP_REGISTRY_TOKEN) as a classic PAT (ghp_) with read:org from a YawLabs org Owner -- the known-good kind -- and re-run ./release.sh ${VERSION}. Nothing was changed."
+  fi
 fi
+unset REGISTRY_PREFLIGHT_TOKEN
 
 # --- Guard: on a FRESH bump, a tag v${VERSION} that already exists is a
 # collision (e.g. a fat-finger reusing an old release number, as 0.8.0 did with
@@ -2153,13 +2214,19 @@ else
       # YawLabs org Owner (a classic PAT with repo, user, read:org, write:org or
       # admin:org lets it read them, as does a fine-grained PAT that can read
       # the organization's Members). It enforces that grant only at publish.
+      # The pre-flight token-kind guard nonetheless admits only a classic ghp_
+      # PAT, as every YawLabs release script does: a fine-grained one cannot
+      # be relied on to read those roles.
       # Resolution order:
-      #   1. $GITHUB_TOKEN (explicit env, takes priority -- the operator's
-      #      workstation with a fine-grained PAT)
+      #   1. $GITHUB_TOKEN (explicit env, takes priority -- a classic ghp_ PAT
+      #      with read:org from a YawLabs org Owner)
       #   2. $MCP_REGISTRY_TOKEN (an explicit override name some setups use)
-      #   3. `gh auth token` (works on any host that has the `gh` CLI
-      #      authenticated -- the established fallback for the parallel
-      #      ssh-mcp / npmjs-mcp release scripts per their memory)
+      #   3. `gh auth token` -- only useful when gh holds a PAT (GH_TOKEN /
+      #      GITHUB_TOKEN set to one, or one stored with
+      #      `gh auth login --with-token`). After a browser `gh auth login` it
+      #      returns a gho_ OAuth token, which the registry's token exchange
+      #      has refused with a 401 since upstream 37538c7 (2026-12-06); the
+      #      pre-flight token-kind guard stops such a run before step 1.
       # mcp-publisher reads the GitHub token only at login and writes the
       # registry JWT it gets back to ${TOKEN_FILE}. That JWT lasts 300 seconds,
       # so it covers this step's publish and retries and nothing later: every
@@ -2177,7 +2244,7 @@ else
         # exits, and the EXIT trap deletes ${WORKDIR} with the binary in it;
         # and a JWT from a manual login would expire (300 s) while the re-run
         # repeats steps 1-2.
-        fail "mcp-publisher token ${TOKEN_STATE} and no GitHub token available. Set GITHUB_TOKEN (a PAT with publish rights on io.github.YawLabs/*), or run \`gh auth login\` so the \`gh auth token\` fallback works, then re-run ./release.sh ${VERSION}: steps 1-2 repeat their gates and build, steps 3-4 skip what is done."
+        fail "mcp-publisher token ${TOKEN_STATE} and no GitHub token available. Set GITHUB_TOKEN (a classic PAT (ghp_) with read:org from a YawLabs org Owner); the \`gh auth token\` fallback works only when gh holds a PAT (GH_TOKEN/GITHUB_TOKEN set to one, or one stored with \`gh auth login --with-token\`), never after a browser \`gh auth login\`, whose gho_ token the registry refuses. Then re-run ./release.sh ${VERSION}: steps 1-2 repeat their gates and build, steps 3-4 skip what is done."
       fi
       info "MCP-registry token ${TOKEN_STATE} -- refreshing via \`mcp-publisher login github\`"
       # A login the limit stopped is the registry not answering. Any other
@@ -2186,7 +2253,7 @@ else
         if [ -n "${MCP_BOUNDED_STOPPED:-}" ]; then
           fail "The MCP registry did not answer mcp-publisher login within ${MCP_PUBLISH_TIMEOUT_S}s. Re-run ./release.sh ${VERSION} once it answers: steps 1-2 repeat their gates and build, steps 3-4 skip what is done."
         fi
-        fail "mcp-publisher login github failed -- its output is above. A 401 there is the registry refusing the token exchange -- most often the GitHub token (GITHUB_TOKEN, MCP_REGISTRY_TOKEN or \`gh auth token\`) is invalid or expired, though the registry answers 401 when GitHub's own API fails too; a 429, a 5xx or a connection error is the registry or the network. Re-run ./release.sh ${VERSION} once that is fixed: steps 1-2 repeat their gates and build, steps 3-4 skip what is done."
+        fail "mcp-publisher login github failed -- its output is above. A 401 there is the registry refusing the token exchange -- most often the GitHub token (GITHUB_TOKEN, MCP_REGISTRY_TOKEN or \`gh auth token\`) is invalid, expired or not a PAT (the registry refuses everything but ghp_ and github_pat_, including the gho_ token \`gh auth token\` returns after a browser \`gh auth login\`; the gh fallback works only when gh holds a PAT -- GH_TOKEN/GITHUB_TOKEN set to one, or one stored with \`gh auth login --with-token\`), though the registry answers 401 when GitHub's own API fails too; a 429, a 5xx or a connection error is the registry or the network. Re-run ./release.sh ${VERSION} once that is fixed: steps 1-2 repeat their gates and build, steps 3-4 skip what is done."
       fi
     else
       [ "${2:-}" = quiet ] || info "Reusing persisted mcp-publisher token at ${TOKEN_FILE}"
