@@ -24,7 +24,39 @@
 // brackets, or a leading dot (other than via the expected shape) all
 // return null so callers fail loudly instead of silently reading `undefined`.
 export function parseRefPath(raw: string): Array<string | number> | null {
-  return parseRefSegments(raw)?.tokens ?? null;
+  return parseRef(raw)?.tokens ?? null;
+}
+
+/** Which of a step's two outputs a ref reads: "text" is the parsed text body
+ *  (every ref before exec v2), "structured" the result's `structuredContent`. */
+export type RefView = "text" | "structured";
+
+export interface ParsedRef {
+  view: RefView;
+  tokens: Array<string | number>;
+  dotText: Array<string | undefined>;
+}
+
+// The one place the `<id>[structured]` marker is recognized. It is legal only
+// directly after the step id, so `a.b[structured]` and `a[foo]` stay
+// malformed, and it is written in brackets because that spelling was refused
+// before step 0 until now (brackets took digits only): no pipeline that ever
+// ran can change meaning. The marker is stripped and the rest parsed as an
+// ordinary path, so both views share one grammar and `tokens[0]` is the step
+// id either way.
+export function parseRef(raw: string): ParsedRef | null {
+  if (typeof raw !== "string") return null;
+  const m = /^([^.[\]]+)\[structured\]/.exec(raw);
+  if (!m) {
+    const plain = parseRefSegments(raw);
+    return plain ? { view: "text", ...plain } : null;
+  }
+  const rest = raw.slice(m[0].length);
+  // After the marker: end of ref, a dot or a bracket. Anything else
+  // ("a[structured]b") is malformed, as after any other bracket.
+  if (rest.length > 0 && rest[0] !== "." && rest[0] !== "[") return null;
+  const parsed = parseRefSegments(m[1] + rest);
+  return parsed ? { view: "structured", ...parsed } : null;
 }
 
 // parseRefPath plus, for each token, the text a DOT-numeric segment was
@@ -145,10 +177,19 @@ export function isRefNode(node: unknown): node is { $ref: string } {
 // failure (unknown step id, missing intermediate key, index out of range,
 // attempt to drill into a primitive). The thrown error carries the
 // original ref string so the caller can surface it to the user.
-export function resolveRef(refRaw: string, bindings: Record<string, unknown>): unknown {
-  const parsed = parseRefSegments(refRaw);
+//
+// `structured` is the second bindings map, holding each step's
+// `structuredContent`; only a `<id>[structured]` ref reads it. A step that ran
+// but returned none gets its own error, so the reader is not told the step is
+// missing when what is missing is its structured half.
+export function resolveRef(
+  refRaw: string,
+  bindings: Record<string, unknown>,
+  structured?: Record<string, unknown>,
+): unknown {
+  const parsed = parseRef(refRaw);
   if (!parsed) throw new RefError({ ref: refRaw, reason: "malformed path" });
-  const { tokens, dotText } = parsed;
+  const { tokens, dotText, view } = parsed;
 
   const stepIdToken = tokens[0];
   if (typeof stepIdToken !== "string") {
@@ -164,6 +205,12 @@ export function resolveRef(refRaw: string, bindings: Record<string, unknown>): u
   }
 
   let cursor: unknown = bindings[stepIdToken];
+  if (view === "structured") {
+    if (!structured || !Object.hasOwn(structured, stepIdToken)) {
+      throw new RefError({ ref: refRaw, reason: `step "${stepIdToken}" returned no structuredContent` });
+    }
+    cursor = structured[stepIdToken];
+  }
   for (let j = 1; j < tokens.length; j++) {
     let seg = tokens[j];
     if (cursor === null || cursor === undefined) {
@@ -237,23 +284,32 @@ export class ExecDepthError extends Error {
 // LLM produced — it cannot contain cycles. It DOES have a depth cap: a
 // non-cyclic tree can still be deep enough to blow the stack, and
 // MAX_REF_DEPTH turns that into a loud, attributable step failure.
-export function resolveArgs(args: unknown, bindings: Record<string, unknown>): unknown {
-  return resolveArgsAt(args, bindings, 0);
+export function resolveArgs(
+  args: unknown,
+  bindings: Record<string, unknown>,
+  structured?: Record<string, unknown>,
+): unknown {
+  return resolveArgsAt(args, bindings, structured, 0);
 }
 
 // `depth` counts containers entered: the root value is 0, its members are 1.
-function resolveArgsAt(args: unknown, bindings: Record<string, unknown>, depth: number): unknown {
+function resolveArgsAt(
+  args: unknown,
+  bindings: Record<string, unknown>,
+  structured: Record<string, unknown> | undefined,
+  depth: number,
+): unknown {
   if (depth > MAX_REF_DEPTH) throw new ExecDepthError(MAX_REF_DEPTH);
   if (isRefNode(args)) {
-    return resolveRef(args.$ref, bindings);
+    return resolveRef(args.$ref, bindings, structured);
   }
   if (Array.isArray(args)) {
-    return args.map((v) => resolveArgsAt(v, bindings, depth + 1));
+    return args.map((v) => resolveArgsAt(v, bindings, structured, depth + 1));
   }
   if (args !== null && typeof args === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(args as Record<string, unknown>)) {
-      const resolved = resolveArgsAt(v, bindings, depth + 1);
+      const resolved = resolveArgsAt(v, bindings, structured, depth + 1);
       // `out[k] = v` is wrong for k === "__proto__". JSON.parse produces
       // __proto__ as an OWN property, but plain assignment hits
       // Object.prototype's __proto__ setter instead of creating an own key,
@@ -324,17 +380,106 @@ export function collectRefDeps(args: unknown): string[] {
 // Hard cap on steps per exec. Keeps the pipeline small enough to reason
 // about while still letting the common a→b→c chains through. Tuned by
 // vibes, not measurement — if someone actually needs more, bump it.
+//
+// Counts CALL SITES: a top-level step is one, and so is each child of a
+// `parallel` group. A `forEach` step is one site however many items it fans
+// out over; MAX_EXEC_FANOUT and MAX_EXEC_CALLS bound that side.
 export const MAX_EXEC_STEPS = 16;
+
+/** Most items one `forEach` step may fan out over. Past it the step fails with
+ *  none of its calls made: a list that long was not meant to be iterated here. */
+export const MAX_EXEC_FANOUT = 32;
+
+/** Most upstream calls one exec may make in total, fan-out included. */
+export const MAX_EXEC_CALLS = 64;
+
+/** Most calls a `parallel` group or a `forEach` keeps in flight at once. */
+export const MAX_EXEC_CONCURRENCY = 4;
+
+/** Most paths one `pick` may list. */
+export const MAX_EXEC_PICK_PATHS = 32;
+
+/** The two ref heads a `forEach` step's args may use: the current element and
+ *  its position. They live in the bindings map for that one call. */
+export const FOREACH_ITEM = "$item";
+export const FOREACH_INDEX = "$index";
+
+// YAW_MCP_EXEC_CONCURRENCY, read by the caller (this file does no I/O). It can
+// only LOWER the cap: an integer 1..MAX_EXEC_CONCURRENCY is used as written
+// (1 = strictly one call at a time), anything else is the default.
+export function resolveExecConcurrency(raw: string | undefined): number {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) return MAX_EXEC_CONCURRENCY;
+  const n = Number(raw.trim());
+  return n >= 1 && n <= MAX_EXEC_CONCURRENCY ? n : MAX_EXEC_CONCURRENCY;
+}
 
 export interface ExecStepInput {
   id?: string;
   tool: string;
   args?: Record<string, unknown>;
+  /** Paths (in $ref path syntax, relative to the step's output) to keep in
+   *  the echoed copy of this step's output. `$ref`s still read all of it. */
+  pick?: string[];
+  /** A `$ref` to an array: the step is called once per element. */
+  forEach?: { $ref: string };
 }
 
+/** A `parallel` group: its children run concurrently and bind under their ids. */
+export interface ExecGroupInput {
+  parallel: ExecStepInput[];
+}
+
+export type ExecEntry = ExecStepInput | ExecGroupInput;
+
 export interface ExecRequest {
-  steps: ExecStepInput[];
+  steps: ExecEntry[];
   return?: string;
+  dryRun?: boolean;
+}
+
+/** True for a `{ parallel: [...] }` entry. Decided by the key alone, so a
+ *  malformed group is reported as a group and not as a step missing `tool`. */
+export function isExecGroup(entry: unknown): entry is ExecGroupInput {
+  return entry !== null && typeof entry === "object" && !Array.isArray(entry) && Object.hasOwn(entry, "parallel");
+}
+
+/** One upstream call site of a validated request, in declared order. */
+export interface ExecCall {
+  step: ExecStepInput;
+  /** The key its output binds under: the explicit id, else the TOP-LEVEL index. */
+  key: string;
+  /** Index of the entry in `steps` (shared by every child of one group). */
+  topIndex: number;
+  /** Set on a `parallel` child: the group's top-level index. */
+  group?: number;
+}
+
+// Flatten a VALIDATED request's entries into call sites. A group's children
+// follow each other in declared order, which is also the order their outputs
+// are reported in, whatever order they complete in.
+export function flattenExec(entries: ExecEntry[]): ExecCall[] {
+  const calls: ExecCall[] = [];
+  entries.forEach((entry, topIndex) => {
+    if (isExecGroup(entry)) {
+      for (const step of entry.parallel) calls.push({ step, key: stepBindingKey(step, topIndex), topIndex, group: topIndex });
+    } else {
+      calls.push({ step: entry, key: stepBindingKey(entry, topIndex), topIndex });
+    }
+  });
+  return calls;
+}
+
+// A pick path is a $ref path without the step id, optionally led by the
+// `[structured]` marker (`[structured]` alone keeps the whole structured
+// output). Parsed by prefixing a placeholder id, so the two grammars cannot
+// drift. Returns the parsed ref, or null when the path is malformed.
+function parsePickPath(path: unknown): ParsedRef | null {
+  if (typeof path !== "string" || path.length === 0) return null;
+  const parsed = parseRef(path.startsWith("[") ? `p${path}` : `p.${path}`);
+  // A text pick must name something: a bare placeholder cannot happen (the
+  // path is non-empty), but `[structured]` alone legitimately has no tail.
+  if (!parsed || (parsed.view === "text" && parsed.tokens.length < 2)) return null;
+  return parsed;
 }
 
 // Validate the exec input shape. Returns { ok: false, message } on the
@@ -344,7 +489,7 @@ export function validateExecRequest(req: unknown): { ok: true } | { ok: false; m
   if (req === null || typeof req !== "object" || Array.isArray(req)) {
     return { ok: false, message: "exec input must be an object with a `steps` array" };
   }
-  const { steps, return: ret } = req as { steps?: unknown; return?: unknown };
+  const { steps, return: ret, dryRun } = req as { steps?: unknown; return?: unknown; dryRun?: unknown };
   if (!Array.isArray(steps)) {
     return { ok: false, message: "`steps` must be an array" };
   }
@@ -354,24 +499,37 @@ export function validateExecRequest(req: unknown): { ok: true } | { ok: false; m
   if (steps.length > MAX_EXEC_STEPS) {
     return { ok: false, message: `too many steps (${steps.length}); max is ${MAX_EXEC_STEPS}` };
   }
+  // A truthy non-boolean must not run for real: `dryRun: "false"` is a string,
+  // and guessing either way is wrong for a pipeline with side effects.
+  if (dryRun !== undefined && typeof dryRun !== "boolean") {
+    return { ok: false, message: "`dryRun` must be a boolean" };
+  }
   const seenIds = new Set<string>();
   // Positional fallback slots ("0".."N-1") reserved by UNNAMED steps. An
   // explicit id that is a pure-integer string colliding with one of these
   // slots would silently overwrite the other step in the bindings map, so
   // a later `$ref:"0.foo"` / `return:"0"` resolves to the wrong step.
   const positionalSlots = new Set<string>();
-  for (let i = 0; i < steps.length; i++) {
-    const step = steps[i];
+  let usesForEach = false;
+  let callSites = 0;
+
+  // One call step: a top-level entry (`group` false) or a `parallel` child.
+  // `label` is how messages name it; for a top-level step it is `step <i>`,
+  // exactly as before groups existed.
+  const checkCall = (step: unknown, label: string, topIndex: number, inGroup: boolean): string | null => {
     if (step === null || typeof step !== "object" || Array.isArray(step)) {
-      return { ok: false, message: `step ${i}: must be an object` };
+      return `${label}: must be an object`;
     }
     const s = step as Record<string, unknown>;
+    if (inGroup && Object.hasOwn(s, "parallel")) {
+      return `${label}: a \`parallel\` group cannot be nested`;
+    }
     if (typeof s.tool !== "string" || s.tool.length === 0) {
-      return { ok: false, message: `step ${i}: \`tool\` is required and must be a string` };
+      return `${label}: \`tool\` is required and must be a string`;
     }
     if (s.id !== undefined) {
       if (typeof s.id !== "string" || s.id.length === 0) {
-        return { ok: false, message: `step ${i}: \`id\` must be a non-empty string` };
+        return `${label}: \`id\` must be a non-empty string`;
       }
       // `.`, `[` and `]` are the $ref path separators (see parseRefPath), so
       // an id containing one can never be named by a ref: "a.b" parses as
@@ -379,10 +537,7 @@ export function validateExecRequest(req: unknown): { ok: true } | { ok: false; m
       // step id the request never declared. Refusing the id up front is the
       // only place the mismatch is still explainable.
       if (/[.[\]]/.test(s.id)) {
-        return {
-          ok: false,
-          message: `step ${i}: \`id\` "${s.id}" may not contain '.', '[' or ']' (they are $ref path separators)`,
-        };
+        return `${label}: \`id\` "${s.id}" may not contain '.', '[' or ']' (they are $ref path separators)`;
       }
       // The id becomes a key in the plain-object bindings map (server.ts:
       // `bindings[key] = ...`), where assigning "__proto__" hits
@@ -393,17 +548,39 @@ export function validateExecRequest(req: unknown): { ok: true } | { ok: false; m
       // defineProperty; on the id side refusing up front is cheaper than
       // threading defineProperty through every bindings writer/reader.
       if (s.id === "__proto__") {
-        return { ok: false, message: `step ${i}: \`id\` "__proto__" is reserved; use a different id` };
+        return `${label}: \`id\` "__proto__" is reserved; use a different id`;
       }
       if (seenIds.has(s.id)) {
-        return { ok: false, message: `step ${i}: duplicate id "${s.id}"` };
+        return `${label}: duplicate id "${s.id}"`;
       }
       seenIds.add(s.id);
+    } else if (inGroup) {
+      // Children finish in any order, so a positional key would name whichever
+      // the reader guessed; and all of them share one top-level index.
+      return `${label}: a step in a \`parallel\` group needs an \`id\``;
     } else {
-      positionalSlots.add(String(i));
+      positionalSlots.add(String(topIndex));
     }
     if (s.args !== undefined && (s.args === null || typeof s.args !== "object" || Array.isArray(s.args))) {
-      return { ok: false, message: `step ${i}: \`args\` must be an object if provided` };
+      return `${label}: \`args\` must be an object if provided`;
+    }
+    if (s.pick !== undefined) {
+      if (!Array.isArray(s.pick) || s.pick.length === 0 || s.pick.length > MAX_EXEC_PICK_PATHS) {
+        return `${label}: \`pick\` must be an array of 1-${MAX_EXEC_PICK_PATHS} path strings`;
+      }
+      for (const p of s.pick) {
+        if (!parsePickPath(p)) {
+          return `${label}: \`pick\` path ${JSON.stringify(p)} is malformed (use $ref path syntax without the step id, e.g. "user.login")`;
+        }
+      }
+    }
+    if (s.forEach !== undefined) {
+      if (inGroup) return `${label}: \`forEach\` is not allowed inside a \`parallel\` group`;
+      if (!isRefNode(s.forEach)) return `${label}: \`forEach\` must be {"$ref": "<stepId>[.path]"} naming an array`;
+      // Its output is an array of per-item outputs; a positional key for a
+      // step that is really N calls reads as one of them.
+      if (s.id === undefined) return `${label}: a \`forEach\` step needs an \`id\``;
+      usesForEach = true;
     }
     // Unknown keys are a typo, not an extension point. A step written as
     // `{tool, arguments: {...}}` (or `arg` / `input` / `params`) otherwise
@@ -413,10 +590,37 @@ export function validateExecRequest(req: unknown): { ok: true } | { ok: false; m
     // low-level Server never validates against it, so the check has to live
     // here too.
     for (const k of Object.keys(s)) {
-      if (k !== "id" && k !== "tool" && k !== "args") {
-        return { ok: false, message: `step ${i}: unknown key "${k}" (allowed: id, tool, args)` };
+      if (k !== "id" && k !== "tool" && k !== "args" && k !== "pick" && k !== "forEach") {
+        return `${label}: unknown key "${k}" (allowed: id, tool, args, pick, forEach)`;
       }
     }
+    callSites++;
+    return null;
+  };
+
+  for (let i = 0; i < steps.length; i++) {
+    const entry = steps[i];
+    if (!isExecGroup(entry)) {
+      const problem = checkCall(entry, `step ${i}`, i, false);
+      if (problem) return { ok: false, message: problem };
+      continue;
+    }
+    const children = entry.parallel as unknown;
+    if (Object.keys(entry).length !== 1) {
+      return { ok: false, message: `step ${i}: a \`parallel\` group takes no other keys` };
+    }
+    if (!Array.isArray(children) || children.length < 2) {
+      return { ok: false, message: `step ${i}: \`parallel\` must be an array of at least 2 steps` };
+    }
+    for (let j = 0; j < children.length; j++) {
+      const problem = checkCall(children[j], `step ${i}.parallel[${j}]`, i, true);
+      if (problem) return { ok: false, message: problem };
+    }
+  }
+  // Same sentence as the top-level length check above: one limit, counted in
+  // call sites, whether the steps are written flat or grouped.
+  if (callSites > MAX_EXEC_STEPS) {
+    return { ok: false, message: `too many steps (${callSites}); max is ${MAX_EXEC_STEPS}` };
   }
   // Reject explicit ids that collide with another step's positional slot --
   // both would bind under the same key and the second overwrites the first.
@@ -426,6 +630,16 @@ export function validateExecRequest(req: unknown): { ok: true } | { ok: false; m
         ok: false,
         message: `step id "${id}" collides with the positional binding key of an unnamed step; rename it`,
       };
+    }
+  }
+  // `$item` / `$index` are bound per call inside a forEach, where a step of
+  // the same name would be shadowed. Refused only when the request HAS a
+  // forEach, so a pipeline written before forEach existed keeps its ids.
+  if (usesForEach) {
+    for (const reserved of [FOREACH_ITEM, FOREACH_INDEX]) {
+      if (seenIds.has(reserved)) {
+        return { ok: false, message: `step id "${reserved}" is reserved in a pipeline that uses \`forEach\`; rename it` };
+      }
     }
   }
   if (ret !== undefined) {
@@ -457,33 +671,41 @@ export function stepBindingKey(step: ExecStepInput, index: number): string {
 // message, or null when the subtree is clean. Throws ExecDepthError past the
 // cap, mirroring the resolver so a too-deep tree is reported once, in the
 // same words, whichever walker sees it first.
-function checkRefsAt(node: unknown, bound: Set<string>, stepIndex: number, depth: number): string | null {
+//
+// `inForEach` is true for the args of a forEach step, the one place the
+// `$item` / `$index` heads are bound.
+function checkRefsAt(node: unknown, bound: Set<string>, label: string, depth: number, inForEach: boolean): string | null {
   if (depth > MAX_REF_DEPTH) throw new ExecDepthError(MAX_REF_DEPTH);
   if (isRefNode(node)) {
     const raw = node.$ref;
-    const tokens = parseRefPath(raw);
-    if (!tokens) return `step ${stepIndex}: $ref "${raw}" is malformed`;
-    const head = tokens[0];
+    const parsed = parseRef(raw);
+    if (!parsed) return `${label}: $ref "${raw}" is malformed`;
+    const head = parsed.tokens[0];
     if (typeof head !== "string") {
       // Same case resolveRef guards at runtime: a bracket-leading ref like
       // "[0]" parses to a NUMBER first token, which names no producer step.
-      return `step ${stepIndex}: $ref "${raw}": missing step id (a bracket index cannot name a step)`;
+      return `${label}: $ref "${raw}": missing step id (a bracket index cannot name a step)`;
+    }
+    if (inForEach && (head === FOREACH_ITEM || head === FOREACH_INDEX)) {
+      // The element is a plain value, not a tool result: it has no second view.
+      if (parsed.view === "structured") return `${label}: $ref "${raw}": [structured] applies to a step id, not ${head}`;
+      return null;
     }
     if (!bound.has(head)) {
-      return `step ${stepIndex}: $ref "${raw}" names step "${head}" which has not run by then`;
+      return `${label}: $ref "${raw}" names step "${head}" which has not run by then`;
     }
     return null;
   }
   if (Array.isArray(node)) {
     for (const v of node) {
-      const problem = checkRefsAt(v, bound, stepIndex, depth + 1);
+      const problem = checkRefsAt(v, bound, label, depth + 1, inForEach);
       if (problem) return problem;
     }
     return null;
   }
   if (node !== null && typeof node === "object") {
     for (const v of Object.values(node as Record<string, unknown>)) {
-      const problem = checkRefsAt(v, bound, stepIndex, depth + 1);
+      const problem = checkRefsAt(v, bound, label, depth + 1, inForEach);
       if (problem) return problem;
     }
     return null;
@@ -513,21 +735,194 @@ function checkRefsAt(node: unknown, bound: Set<string>, stepIndex: number, depth
 // only earlier: `$ref`-shaped DATA (a JSON-Schema `{"$ref": "#/defs/X"}`
 // travelling as an argument) already matches isRefNode and already fails
 // during resolution, so no working pipeline loses.
-export function validateExecRefs(steps: ExecStepInput[]): { ok: true } | { ok: false; message: string } {
+//
+// Takes the request's entries as written (groups included). A group's
+// children are bound only once the WHOLE group is past, so one child naming a
+// sibling is a forward ref: they run concurrently and neither has an output
+// the other could read.
+export function validateExecRefs(entries: ExecEntry[]): { ok: true } | { ok: false; message: string } {
   // Keys bound so far, built with stepBindingKey so a positional ref ("0",
   // "1") to an unnamed step is accepted rather than falsely rejected.
   const bound = new Set<string>();
-  for (let i = 0; i < steps.length; i++) {
-    const step = steps[i];
-    try {
-      const problem = checkRefsAt(step.args, bound, i, 0);
-      if (problem) return { ok: false, message: problem };
-    } catch (err) {
-      if (err instanceof ExecDepthError) return { ok: false, message: `step ${i}: ${err.message}` };
-      throw err;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const group = isExecGroup(entry);
+    const members = group ? entry.parallel : [entry];
+    for (let j = 0; j < members.length; j++) {
+      const step = members[j];
+      const label = group ? `step ${i}.parallel[${j}]` : `step ${i}`;
+      try {
+        // The forEach source is read before any of the step's calls, so it
+        // sees only earlier steps -- never `$item`.
+        const problem =
+          (step.forEach !== undefined ? checkRefsAt(step.forEach, bound, label, 0, false) : null) ??
+          checkRefsAt(step.args, bound, label, 0, step.forEach !== undefined);
+        if (problem) return { ok: false, message: problem };
+      } catch (err) {
+        if (err instanceof ExecDepthError) return { ok: false, message: `${label}: ${err.message}` };
+        throw err;
+      }
     }
     // Added AFTER the check, so a step referencing itself is a forward ref.
-    bound.add(stepBindingKey(step, i));
+    for (const step of members) bound.add(stepBindingKey(step, i));
   }
   return { ok: true };
+}
+
+// Every `$ref` string in an args tree, in walk order, duplicates removed.
+// For the dry-run plan. Same depth bound and same never-throws contract as
+// collectRefDeps.
+export function collectRefs(args: unknown): string[] {
+  const refs = new Set<string>();
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > MAX_REF_DEPTH) return;
+    if (isRefNode(node)) {
+      refs.add(node.$ref);
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const v of node) walk(v, depth + 1);
+    } else if (node !== null && typeof node === "object") {
+      for (const v of Object.values(node as Record<string, unknown>)) walk(v, depth + 1);
+    }
+  };
+  walk(args, 0);
+  return Array.from(refs);
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+// Keep only the picked paths of one step output, for the ECHOED copy. Never
+// throws, and a path that is not there is simply omitted: by the time a pick
+// is applied the call has happened, so there is nothing left to refuse.
+//
+//   * A plain-object output becomes a flat object keyed by each path as
+//     written (`{"user.login": "octocat"}`), which keeps two paths ending in
+//     the same key apart and never invents nesting.
+//   * An array output is mapped per element, unless a `[structured]` path is
+//     listed: then the paths address the array as a whole (`[0].name`),
+//     because the structured output belongs to the step, not to an element.
+//   * Anything else (a string, a number) has no fields to pick and is
+//     returned unchanged, again unless a `[structured]` path is listed.
+//
+// `structuredValue` is the step's structuredContent; undefined when it sent
+// none, which makes every `[structured]` path a miss.
+export function projectPick(value: unknown, paths: string[], structuredValue?: unknown): unknown {
+  const parsed = paths.map((p) => ({ path: p, ref: parsePickPath(p) })).filter((p) => p.ref !== null);
+  const usesStructured = parsed.some((p) => p.ref?.view === "structured");
+  const pickFrom = (source: unknown): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const { path } of parsed) {
+      let hit: unknown;
+      try {
+        hit = resolveRef(
+          path.startsWith("[") ? `p${path}` : `p.${path}`,
+          { p: source },
+          structuredValue === undefined ? undefined : { p: structuredValue },
+        );
+      } catch {
+        continue;
+      }
+      // Same own-key hazard resolveArgsAt documents: a path spelled
+      // "__proto__" must land as a data property, not hit the setter.
+      Object.defineProperty(out, path, { value: hit, writable: true, enumerable: true, configurable: true });
+    }
+    return out;
+  };
+  if (!usesStructured) {
+    if (Array.isArray(value)) return value.map((el) => (isPlainObject(el) || Array.isArray(el) ? pickFrom(el) : el));
+    if (!isPlainObject(value)) return value;
+  }
+  return pickFrom(value);
+}
+
+/** What a ref's path looks like against the producer tool's outputSchema. */
+export type RefShapeCheck = { check: "ok" } | { check: "unverified" } | { check: "missing"; segment: string };
+
+const SCHEMA_COMBINATORS = ["$ref", "anyOf", "oneOf", "allOf", "if", "not"];
+
+// Walk `tokens` (a ref's path AFTER the step id) through a JSON Schema and
+// say whether the path can exist. "missing" is a refusal before step 0, so it
+// is returned only on PROVABLE absence: a closed object node (type "object",
+// `properties` present, `additionalProperties: false`, no patternProperties,
+// no combinator) that does not list the key, an index applied to an object
+// node, or a key applied to an array node. Everything else this cannot follow
+// is "unverified" and left to run time -- including a root whose type is not
+// "object", since how a non-object structuredContent arrives varies by
+// protocol era.
+export function checkRefAgainstSchema(
+  outputSchema: unknown,
+  tokens: Array<string | number>,
+  dotText: Array<string | undefined> = [],
+): RefShapeCheck {
+  if (!isPlainObject(outputSchema) || outputSchema.type !== "object") return { check: "unverified" };
+  let node: unknown = outputSchema;
+  for (let j = 0; j < tokens.length; j++) {
+    if (!isPlainObject(node)) return { check: "unverified" };
+    const schema = node;
+    if (SCHEMA_COMBINATORS.some((k) => Object.hasOwn(schema, k))) return { check: "unverified" };
+    const seg = tokens[j];
+    if (schema.type === "object") {
+      // A dot-numeric segment on an object is that object's key (resolveRef);
+      // a bracket index never is.
+      const key = typeof seg === "number" ? dotText[j] : seg;
+      if (key === undefined) return { check: "missing", segment: `[${seg}]` };
+      const props = schema.properties;
+      if (isPlainObject(props) && Object.hasOwn(props, key)) {
+        node = props[key];
+        continue;
+      }
+      const closed =
+        isPlainObject(props) && schema.additionalProperties === false && !Object.hasOwn(schema, "patternProperties");
+      return closed ? { check: "missing", segment: key } : { check: "unverified" };
+    }
+    if (schema.type === "array") {
+      if (typeof seg !== "number") return { check: "missing", segment: seg };
+      if (!isPlainObject(schema.items)) return { check: "unverified" };
+      node = schema.items;
+      continue;
+    }
+    return { check: "unverified" };
+  }
+  return { check: "ok" };
+}
+
+/** How one task of a pool ended. `notRun` means it was never launched. */
+export type PoolResult<T> = { state: "done"; value: T } | { state: "threw"; error: unknown } | { state: "notRun" };
+
+// Run `tasks` with at most `limit` in flight and return their results IN TASK
+// ORDER, whatever order they finish in -- the ordering guarantee fan-out
+// output rests on.
+//
+// Once `halt()` says stop (a result `failed`, a throw, or the caller's abort
+// signal) nothing further is launched, and what is already in flight is left
+// to settle rather than aborted: a side-effecting call cut off mid-flight has
+// an unknown outcome, which is worse to report than a slow one. Never rejects.
+export async function runPool<T>(
+  tasks: Array<() => Promise<T>>,
+  limit: number,
+  failed: (value: T) => boolean,
+  aborted: () => boolean = () => false,
+): Promise<Array<PoolResult<T>>> {
+  const results: Array<PoolResult<T>> = tasks.map(() => ({ state: "notRun" }));
+  let next = 0;
+  let stopped = false;
+  const worker = async (): Promise<void> => {
+    while (!stopped && !aborted() && next < tasks.length) {
+      const i = next++;
+      try {
+        const value = await tasks[i]();
+        results[i] = { state: "done", value };
+        if (failed(value)) stopped = true;
+      } catch (error) {
+        results[i] = { state: "threw", error };
+        stopped = true;
+      }
+    }
+  };
+  const width = Math.max(1, Math.min(Math.floor(limit) || 1, tasks.length));
+  await Promise.all(Array.from({ length: width }, worker));
+  return results;
 }
