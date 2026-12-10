@@ -136,9 +136,11 @@ describe("parseTrustArgs", () => {
   });
 
   it("rejects an unknown flag instead of silently ignoring it", () => {
-    const r = parseTrustArgs(["--all"]);
+    // Not `--all`: that became a real flag of the `trust tools` sub-verb, and
+    // is refused here as misplaced rather than as unknown.
+    const r = parseTrustArgs(["--everything"]);
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error).toContain('unknown flag "--all"');
+    if (!r.ok) expect(r.error).toContain('unknown flag "--everything"');
   });
 
   it("rejects more than one path", () => {

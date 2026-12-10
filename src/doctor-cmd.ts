@@ -215,6 +215,7 @@ import {
   type SidecarsPlatform,
   sidecarsRoot,
 } from "./sidecars-cmd.js";
+import { isToolPinningEnabled, pendingToolDrift, readToolPins, toolPinConfigKey, toolPinsPath } from "./tool-pins.js";
 import { TRUST_BYPASS_ENV } from "./trust.js";
 import {
   formatTtl,
@@ -583,6 +584,10 @@ export interface DoctorJsonSnapshot {
   /** The COPIES section: every yaw-mcp copy this machine runs, against the
    *  one Yaw Terminal bundles. See CopiesStatus. Additive JSON field. */
   copies: CopiesStatus;
+  /** The TOOL SURFACE section: configured servers whose tools differ from the
+   *  surface pinned at first sight. See ToolPinStatus. Additive JSON field;
+   *  never feeds `warnings` or the exit code. */
+  toolPins: ToolPinStatus;
   /** `summary` is the text path's DIAGNOSIS in one string: the verdict; on
    *  the healthy verdict with no servers, the no-servers step in one
    *  sentence; and on either verdict, one sentence per file that holds our
@@ -1485,6 +1490,11 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
     home,
   });
 
+  // Servers whose tool surface differs from its pin (tool-pins.ts). Printed
+  // only when there is one; informational -- see renderToolPinSection for why
+  // it never becomes a warning.
+  renderToolPinSection({ status: await collectToolPinStatus({ home, env, servers: oamStatus.servers }), print });
+
   // state.json, peeked and loaded ONCE for both the STATE and RELIABILITY
   // sections -- by the same helper the --json path uses, so the two surfaces
   // read the file identically. See collectStateStatus.
@@ -1914,6 +1924,9 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
     bundlesPath: oamStatus.bundlesPath,
     bundlesExtends: oamStatus.bundlesExtends,
   });
+  // Same collector as the text path's TOOL SURFACE section; informational on
+  // both, so it is a block of its own and never a `.warnings` entry.
+  const toolPins = await collectToolPinStatus({ home, env, servers: oamStatus.servers });
   // Trial-GC failures (or, on a read-only run, the unswept expired trials)
   // fold AFTER the bundle warnings, matching the text path's order (trust ->
   // bundle -> trials) so the two surfaces emit the same warning list in the
@@ -2031,6 +2044,7 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
     oamRuntime,
     upgrade: { current: effectiveVersion, latest, stale },
     copies: copies.status,
+    toolPins,
     diagnosis: { exitCode, summary },
   };
 
@@ -2083,6 +2097,7 @@ export const DOCTOR_ENV_VARS: ReadonlyArray<{ name: string; defaultHint: string 
   { name: "YAW_MCP_PRUNE_RESPONSES", defaultHint: "pruning active" },
   { name: "YAW_MCP_CALL_LEDGER", defaultHint: "default on" },
   { name: "YAW_MCP_EXEC_CONCURRENCY", defaultHint: "default 4" },
+  { name: "YAW_MCP_TOOL_PINS", defaultHint: "default on" },
   { name: "YAW_MCP_MAX_RESULT_BYTES", defaultHint: "default 100000" },
   { name: "YAW_MCP_DEFAULT_RUNTIME", defaultHint: "oam when installed" },
   { name: "YAW_MCP_TOOL_EXPOSURE", defaultHint: "gateway; lite for typed-cli" },
@@ -3002,6 +3017,10 @@ interface OamRuntimeStatus {
     /** The clone token's vault NAME on a git entry (`git.tokenSecret`), for
      *  the vault section's reference scan. Undefined on every other entry. */
     gitTokenSecret: string | undefined;
+    /** tool-pins.ts toolPinConfigKey of the entry, computed while the full
+     *  entry is still in hand: the TOOL SURFACE section looks the server's pin
+     *  up by it, and this row does not carry the args it is derived from. */
+    toolPinKey: string;
     info: ServerRuntimeInfo;
     /** Which file the server came from. Set only for a layered load (see
      *  `bundlesExtends`). */
@@ -3314,6 +3333,7 @@ async function collectOamRuntimeStatus(opts: {
     url: s.url,
     type: s.type,
     gitTokenSecret: s.git?.tokenSecret,
+    toolPinKey: toolPinConfigKey(s),
     info: describeServerRuntime(s, dflt.runtime, probe),
     ...(bundles?.sources?.[s.namespace] !== undefined ? { source: bundles.sources[s.namespace] } : {}),
   }));
@@ -3891,6 +3911,64 @@ function renderCopiesSection(status: CopiesStatus, print: (s?: string) => void):
             : ` -- not compared: ${row.note}`;
     print(`  ${row.label}: ${row.version ?? "unknown"}${verdict}`);
     if (row.path !== null) print(`    ${row.path}`);
+  }
+  print("");
+}
+
+/** What the TOOL SURFACE section (text) / `toolPins` block (json) reports:
+ *  whether pinning is on, where the pins live, and each CONFIGURED server
+ *  whose tool surface differs from its pin (tool-pins.ts). Counts only -- the
+ *  names are `yaw-mcp trust tools <ns>`'s to print. */
+export interface ToolPinStatus {
+  enabled: boolean;
+  path: string;
+  changed: Array<{ namespace: string; added: number; removed: number; changed: number }>;
+}
+
+/** Read-only by construction (one quiet read of tool-pins.json, no lock), so
+ *  it needs no READONLY_DIAGNOSTICS branch. Looked up under each server's
+ *  CURRENT launch config, the same key a session would use, so a pin left
+ *  behind by an edited entry is not reported against the new one. */
+async function collectToolPinStatus(opts: {
+  home: string;
+  env: NodeJS.ProcessEnv;
+  servers: OamRuntimeStatus["servers"];
+}): Promise<ToolPinStatus> {
+  const store = await readToolPins(opts.home, { quiet: true });
+  const changed: ToolPinStatus["changed"] = [];
+  for (const s of opts.servers) {
+    const diff = pendingToolDrift(store, s.namespace, s.toolPinKey);
+    if (diff) {
+      changed.push({
+        namespace: s.namespace,
+        added: diff.added.length,
+        removed: diff.removed.length,
+        changed: diff.changed.length,
+      });
+    }
+  }
+  return { enabled: isToolPinningEnabled(opts.env), path: toolPinsPath(opts.home), changed };
+}
+
+/** TOOL SURFACE section. Omitted when no configured server has a pending
+ *  change, so an ordinary report is unchanged.
+ *
+ *  Informational, and deliberately NOT folded into config.warnings (same call
+ *  as renderProjectGuideSection): tool-surface pinning is WARN MODE, and a
+ *  folded warning takes doctor to exit 2 -- which would fail a CI job over a
+ *  server that published a new tool. */
+function renderToolPinSection(opts: { status: ToolPinStatus; print: (s?: string) => void }): void {
+  const { status, print } = opts;
+  if (status.changed.length === 0) return;
+  print("TOOL SURFACE (changed since pinned)");
+  for (const c of status.changed) {
+    print(
+      `  ! ${c.namespace}: tool surface changed since it was pinned (+${c.added} added, -${c.removed} removed, ~${c.changed} changed) -- review with \`yaw-mcp trust tools ${c.namespace}\``,
+    );
+  }
+  print("  Not blocked: this is a warning, and it does not change the exit code.");
+  if (!status.enabled) {
+    print("  YAW_MCP_TOOL_PINS is off, so sessions no longer record or report changes.");
   }
   print("");
 }

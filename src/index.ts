@@ -457,6 +457,11 @@ if (subcommand === "compliance") {
                              one is ignored (your user-global bundles.json
                              still loads). Shows the exact commands before
                              asking. \`--list\` / \`--revoke\` manage approvals.
+                             \`trust tools [<ns>]\` shows servers whose tool
+                             names, descriptions or schemas changed since
+                             yaw-mcp first saw them (a warning, nothing is
+                             blocked); \`trust tools --accept <ns>|--all\`
+                             accepts the change.
     policy show [<ns>]       Show each server's effective tool policy -- the
                              blocked tools, allow-list, read-only mode and
                              confirm tier -- with the scope and file every
@@ -644,6 +649,13 @@ if (subcommand === "compliance") {
                                runs without a
                                managed tree; explicit pins and ranges are
                                never moved (default: on).
+    YAW_MCP_TOOL_PINS             Set to \`0\` to stop pinning upstream tool
+                               surfaces. By default yaw-mcp records a hash of
+                               each server's tools (name, description, input
+                               schema, annotations) the first time it loads it
+                               and warns, without blocking, when a later
+                               session sees them changed; review with
+                               \`yaw-mcp trust tools\` (default: on).
     YAW_MCP_PRUNE_RESPONSES       Set to \`0\` to disable response pruning.
     YAW_MCP_CALL_LEDGER           Set to \`0\` to stop recording tool calls in
                                the local call ledger (~/.yaw-mcp/calls.jsonl),

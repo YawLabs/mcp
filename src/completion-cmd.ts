@@ -279,11 +279,14 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     flags: ["--yes", "--json", "--help"],
   },
   // Consent gate for a project-local .yaw-mcp/bundles.json. Flags mirror
-  // parseTrustArgs in src/trust-cmd.ts -- keep them in sync.
+  // parseTrustArgs in src/trust-cmd.ts -- keep them in sync. `tools` is the
+  // literal sub-verb (`trust tools [<namespace>]`), and --accept / --all
+  // belong to it.
   {
     name: "trust",
     description: "Approve a project-local bundles.json",
-    flags: ["--yes", "--list", "--revoke", "--json", "--help"],
+    positional: [["tools"]],
+    flags: ["--yes", "--list", "--revoke", "--accept", "--all", "--json", "--help"],
   },
   // Per-tool policy. Slot 2 is `set`'s rule word; flags mirror
   // parsePolicyArgs in src/policy-cmd.ts -- keep them in sync.

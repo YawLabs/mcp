@@ -49,6 +49,7 @@ import {
   vaultVerifiesPassphrases,
 } from "./secrets-vault.js";
 import { MAX_TIMEOUT_MS } from "./timeouts.js";
+import { computeToolSurface } from "./tool-pins.js";
 import {
   launchIdentity,
   type UpstreamConnection,
@@ -2969,6 +2970,10 @@ async function connectToUpstreamOnce(
         queueRefresh(toolsRefresh, async () => {
           try {
             connection.tools = await fetchToolsFromUpstream(client, config.namespace);
+            // Re-hashed with the list it describes, BEFORE the callback: the
+            // session server compares this against the pin, and a mid-session
+            // change is the one a pin exists to catch.
+            connection.toolSurface = computeToolSurface(connection.tools);
             onListChanged(config.namespace);
           } catch (err) {
             log("warn", "Failed to refresh tools from upstream", {
@@ -3053,6 +3058,10 @@ async function connectToUpstreamOnce(
       client,
       transport,
       tools,
+      // Hash of the inventory just read -- the post-filter list, i.e. what is
+      // republished. Computed here and only compared elsewhere: this function
+      // also serves one-shot transient connects, which must not write pins.
+      toolSurface: computeToolSurface(tools),
       resources,
       prompts,
       health: { totalCalls: 0, errorCount: 0, totalLatencyMs: 0, resultBytesUpstream: 0, resultBytesDownstream: 0 },
