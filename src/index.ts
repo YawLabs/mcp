@@ -14,6 +14,7 @@ import { parseInstallArgs, parseUninstallArgs, runInstall, runUninstall } from "
 import { parseAddArgs, parseListArgs, parseRemoveArgs, runAdd, runList, runRemove } from "./local-add-cmd.js";
 import { parseSetArgs, parseToggleArgs, runEnableDisable, runSet } from "./local-set-cmd.js";
 import { log, setLogSurface } from "./logger.js";
+import { parseLogsArgs, parseStatsArgs, runLogs, runStats } from "./logs-cmd.js";
 import { parseResetLearningArgs, RESET_LEARNING_USAGE, runResetLearning } from "./reset-learning-cmd.js";
 import { parseSearchArgs, runSearch } from "./search-cmd.js";
 import { parseSecretsArgs, runSecrets } from "./secrets-cmd.js";
@@ -295,6 +296,12 @@ if (subcommand === "compliance") {
   // every neighbour here it is safe for a GUI to spawn on a timer -- see the
   // contract at the top of status-cmd.ts.
   run("status", parseStatusArgs(process.argv.slice(3)), runStatus);
+} else if (subcommand === "logs") {
+  // The two readers of the local call ledger (call-ledger.ts). Read-only, like
+  // status: the ledger is written by the server process, never by these.
+  run("logs", parseLogsArgs(process.argv.slice(3)), runLogs);
+} else if (subcommand === "stats") {
+  run("stats", parseStatsArgs(process.argv.slice(3)), runStats);
 } else if (subcommand === "secrets") {
   // Compact: every other `secrets --json` envelope is one line, and the parser
   // hands the plain message over as `jsonError` (its `error` is the stderr
@@ -428,6 +435,15 @@ if (subcommand === "compliance") {
                              locked, and cross-session call counts. Writes
                              nothing and makes no network call, so a GUI can
                              poll it. \`--json\` is the machine-readable form.
+    logs                     Show the tool calls yaw-mcp proxied, newest last,
+                             from the local call ledger: server, tool, outcome,
+                             duration and result size, plus policy refusals
+                             and server loads and unloads. Argument values and
+                             results are never recorded. --server, --tool,
+                             --errors, --since, --limit, --json, --follow.
+    stats                    Summarize that ledger per server: calls, error
+                             rate, p50/p95 latency and the most-used tools.
+                             --since <dur> (default 7d), --json.
     doctor                   Diagnose setup: config, clients, learning,
                              upgrade, flaky-namespace reliability rollup.
     bundles [list|match]     Browse curated multi-server bundles. \`list\` shows
@@ -586,6 +602,13 @@ if (subcommand === "compliance") {
                                managed tree; explicit pins and ranges are
                                never moved (default: on).
     YAW_MCP_PRUNE_RESPONSES       Set to \`0\` to disable response pruning.
+    YAW_MCP_CALL_LEDGER           Set to \`0\` to stop recording tool calls in
+                               the local call ledger (~/.yaw-mcp/calls.jsonl),
+                               the file \`yaw-mcp logs\` and \`yaw-mcp stats\`
+                               read. A line holds metadata only -- server,
+                               tool, outcome, duration, result size, client
+                               name -- never argument values or results, and
+                               the file stays on this machine (default: on).
     YAW_MCP_MAX_RESULT_BYTES      Hard ceiling on ONE proxied tool result; over it
                                the reply is CUT and says so (default 100000,
                                \`0\` disables).
@@ -679,7 +702,8 @@ if (subcommand === "compliance") {
                                lists. Default: such candidates are skipped
                                with a warning.
     YAW_MCP_DISABLE_PERSISTENCE   Disable cross-session state (learning, pack
-                               history, doctor's registry cache).
+                               history, doctor's registry cache, the call
+                               ledger).
     YAW_MCP_FOUNDRY               Set to \`1\` to OPT IN to harvesting dispatch
                                traces to ~/.yaw-mcp/foundry.jsonl for routing
                                evals (default: off). Only a redacted, SORTED
