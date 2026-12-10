@@ -25,7 +25,8 @@ export const FLAG_ALIASES = ["--help", "-h", "--version", "-V"] as const;
 // removed keeps passing the guard while did-you-mean and shell
 // completion suggest a dead command (exactly what happened when commit
 // 45a3462 removed the Yaw Team surface: login/logout/sync/stats/token/
-// set-active lingered here). When you add or remove an index.ts branch,
+// set-active lingered here; today's `stats` is a different, local command
+// that reads the call ledger). When you add or remove an index.ts branch,
 // update this list in the same commit.
 //
 // That last sentence is enforced now, not merely requested: the test
@@ -51,6 +52,8 @@ export const KNOWN_SUBCOMMANDS = [
   "disable",
   "list",
   "status",
+  "logs",
+  "stats",
   "doctor",
   "heal",
   "reset-learning",
