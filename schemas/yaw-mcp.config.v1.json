@@ -59,6 +59,61 @@
         "pattern": "^([A-Za-z0-9_.:-]+\\*?|(package|command|url):\\S.*#[A-Za-z0-9_.:-]+\\*?)$"
       },
       "description": "Deny-list of individual TOOLS that are never callable, merged as a union across all scopes exactly like `blocked`. A different axis from `blocked`: that one names whole servers, while these name tools and are enforced when one would be called. Entries are the FLATTENED wire name tools/list advertises, `<namespace>_<tool>` (`gh_delete_repo`), matched literally and case-sensitively, with an optional single trailing `*` for a prefix match (`pg_drop_*`); such an entry also covers the same tool on any configured server with the same launch identity, and a wildcard covering a whole namespace (`ssh*`) covers every tool on those servers. `<identity>#<tool>` (`package:@scope/name#delete_repo`) names the upstream's own tool under any namespace. A bare `*` is refused, and a bare tool name does NOT match across servers. Meta-tools (`mcp_connect_*`) cannot be blocked. A blocked tool is withheld from tools/list but keeps its route, so calling it by name returns an explicit refusal."
+    },
+    "toolPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9_]{0,29}$": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowTools": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_.:-]+\\*?$"
+              },
+              "description": "Allow-list for this server's tools. When present, ONLY the listed tools are advertised and callable; an empty list allows nothing. Entries are the server's own BARE tool names (`search`, not `gh_search`), with an optional single trailing `*` for a prefix match (`get_*`)."
+            },
+            "readOnly": {
+              "type": "boolean",
+              "description": "When true, every tool the server does not annotate `readOnlyHint: true` is refused -- tools with no annotations included. The annotation is the server's own claim and is not verified."
+            },
+            "confirmDestructive": {
+              "type": "boolean",
+              "description": "When true, a tool this server annotates `destructiveHint: true` runs only after the user confirms (MCP elicitation; a [y/N] prompt for `yaw-mcp call`). A client that cannot be asked is refused."
+            },
+            "confirmTools": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_.:-]+\\*?$"
+              },
+              "description": "Bare tool names (same grammar as `allowTools`) that always ask for confirmation, whatever their annotations say."
+            }
+          }
+        }
+      },
+      "description": "Per-server tool policy, keyed by namespace and enforced when a tool would be listed or called. Merged across all scopes and tighten-only: `readOnly` and `confirmDestructive` are on when ANY scope turns them on, `confirmTools` is a union, and each scope's `allowTools` is its own list that a tool must be on (so a project file can narrow your list, never widen it). An entry also applies to any configured server with the same launch identity. A value of the wrong type is a policy error and refuses every server spawn until fixed. Edit with `yaw-mcp policy set`, inspect with `yaw-mcp policy show`."
+    },
+    "confirmDestructive": {
+      "type": "boolean",
+      "description": "The `toolPolicy.<namespace>.confirmDestructive` switch for EVERY server: a tool annotated `destructiveHint: true` runs only after the user confirms. On when any scope sets it true."
+    },
+    "confirmTools": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^([A-Za-z0-9_.:-]+\\*?|(package|command|url):\\S.*#[A-Za-z0-9_.:-]+\\*?)$"
+      },
+      "description": "Tools on any server that always ask for confirmation before they run, merged as a union across all scopes. Same grammar as `blockedTools`: the flattened wire name `<namespace>_<tool>`, an optional single trailing `*`, or `<identity>#<tool>`."
     }
   },
   "examples": [
@@ -80,6 +135,24 @@
     {
       "version": 1,
       "installNudge": true
+    },
+    {
+      "version": 1,
+      "toolPolicy": {
+        "postgres": {
+          "readOnly": true
+        },
+        "github": {
+          "allowTools": [
+            "search_*",
+            "get_issue"
+          ],
+          "confirmTools": [
+            "create_issue"
+          ]
+        }
+      },
+      "confirmDestructive": true
     }
   ]
 }

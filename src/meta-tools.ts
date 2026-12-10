@@ -1,4 +1,4 @@
-import { MAX_EXEC_STEPS } from "./exec-engine.js";
+import { MAX_EXEC_CALLS, MAX_EXEC_CONCURRENCY, MAX_EXEC_FANOUT, MAX_EXEC_STEPS } from "./exec-engine.js";
 import { PENALTY_RATE_THRESHOLD } from "./learning.js";
 // Single source of truth for the `${secret:NAME}` reference shape AND for the
 // scan over it is secrets-vault's collectSecretRefNames. This file used to keep
@@ -342,17 +342,20 @@ export const META_TOOLS = {
     // Joined rather than one literal so the step cap can be interpolated from
     // MAX_EXEC_STEPS -- the constant validateExecRequest actually enforces.
     description: [
-      "Run a short DECLARATIVE pipeline of upstream tool calls in one round-trip, when you already know the 2-4 calls and one step's output feeds another's args -- e.g. `a = gh_list_prs(); b = gh_get_pr(a[0].number); return b`. No expressions, loops, branches or arithmetic. Steps run in order; the only data flow is `{\"$ref\": \"<stepId>[.path.to.value]\"}` (dot keys, `[N]`/`.N` indexing), substituting a prior step's output into a later step's args. A `$ref` reads the output as the server sent it, before the pruning and size cap applied to the echoed copy. Each `tool` is a namespaced name, or a bare one only one server has: a loaded server is called directly; a cached unloaded one is loaded on first use (joining this session). A compliance-floor refusal is decided before step 0 runs and refuses the whole pipeline with nothing done, so a re-run repeats no side effect; a server-cap refusal is only knowable when the step is reached and fails it there, with `partial` holding what already ran. A name neither loaded nor cached, or on a disabled/profile-blocked server, fails its step.",
+      'Run a short DECLARATIVE pipeline of upstream tool calls in one round-trip, when you already know the 2-4 calls and one step\'s output feeds another\'s args -- e.g. `a = gh_list_prs(); b = gh_get_pr(a[0].number); return b`. No expressions, branches or arithmetic. Steps run in order; the only data flow is `{"$ref": "<stepId>[.path.to.value]"}` (dot keys, `[N]`/`.N` indexing; `<stepId>[structured].path` reads structuredContent). A `$ref` reads the output as the server sent it, before the pruning and size cap on the echoed copy. Each `tool` is a namespaced name, or a bare one only one server has: a loaded server is called directly, a cached unloaded one loads on first use. A compliance-floor refusal is decided before step 0 runs and refuses the whole pipeline with nothing done, so a re-run repeats no side effect; a server-cap refusal is only knowable when the step is reached, failing it there with `partial` holding what ran. An unknown or disabled-server name fails its step.',
       `Max ${MAX_EXEC_STEPS} steps per exec.`,
-      `Refused before step 0: plain \`exec: ...\` text; a later failure: \`{ ok: false, failedStep, error, partial }\`. Success returns \`{ ok: true, result, steps }\`; with a named \`return\`, \`result\` is that step's output, \`stepKeys\` is added, and \`steps\` holds the others, dropped once they exceed about ${EXEC_ECHO_BUDGET_KB} KB. Name a \`return\` when one value is enough: it keeps a large intermediate out of your context.`,
+      // The fan-out caps, from the constants handleExec enforces. Each option
+      // is described ONCE, on its schema property; this line only says they
+      // exist and what bounds them.
+      `Fan-out: a step's \`forEach\`, or a \`{ parallel: [steps] }\` entry; max ${MAX_EXEC_CONCURRENCY} at once, ${MAX_EXEC_FANOUT} per forEach, ${MAX_EXEC_CALLS} per exec. \`pick\` trims a step's echoed output.`,
+      `Refused before step 0: plain \`exec: ...\` text; a later failure: \`{ ok: false, failedStep, error, partial }\`. Success returns \`{ ok: true, result, steps }\`; with a named \`return\`, \`result\` is that step's output, \`stepKeys\` is added, and \`steps\` holds the others, dropped once they exceed about ${EXEC_ECHO_BUDGET_KB} KB.`,
     ].join(" "),
     inputSchema: {
       type: "object" as const,
       properties: {
         steps: {
           type: "array",
-          description:
-            'Ordered tool calls, each `{ id?: string, tool: string, args?: object }`. `args` values may be `{"$ref": "<stepId>.path"}`.',
+          description: "Ordered entries: a tool call `{ id?, tool, args? }`, or `{ parallel: [...] }`.",
           items: {
             type: "object",
             properties: {
@@ -368,11 +371,30 @@ export const META_TOOLS = {
               args: {
                 type: "object",
                 description:
-                  'Arguments for the tool call. Any value, however nested, may be `{"$ref": "<stepId>[.path]"}` to substitute a prior step\'s output.',
+                  'Arguments for the tool call. Any value, however nested, may be a `{"$ref": "<stepId>[.path]"}`.',
                 additionalProperties: true,
               },
+              pick: {
+                type: "array",
+                items: { type: "string" },
+                description:
+                  'Paths (`$ref` syntax, no step id: "user.login") to keep in the echoed output, per element of an array. `$ref`s still read it all.',
+              },
+              forEach: {
+                type: "object",
+                description:
+                  'A `{"$ref"}` to an array: one call per element (`$item`/`$index` refs in args); outputs an array, in order. Needs `id`.',
+              },
+              parallel: {
+                type: "array",
+                items: { type: "object" },
+                description: "Instead of `tool`: 2+ steps, each with `id`, run concurrently. No `forEach`, no nesting.",
+              },
             },
-            required: ["tool"],
+            // No `required: ["tool"]`: a `{ parallel }` entry has none, and
+            // saying so with oneOf/anyOf costs wire bytes and trips the
+            // clients that reject schema combinators. validateExecRequest
+            // enforces "tool, or parallel alone" at runtime.
             // A misspelled `arguments` / `arg` / `input` key would otherwise
             // read as a legal extension and the step would dispatch with no
             // arguments at all. validateExecRequest rejects the same shape at
@@ -381,6 +403,10 @@ export const META_TOOLS = {
             // away from sending it in the first place.
             additionalProperties: false,
           },
+        },
+        dryRun: {
+          type: "boolean",
+          description: "Run every pre-step-0 check and return the plan; call nothing.",
         },
         return: {
           type: "string",

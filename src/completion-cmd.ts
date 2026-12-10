@@ -284,6 +284,14 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     description: "Approve a project-local bundles.json",
     flags: ["--yes", "--list", "--revoke", "--json", "--help"],
   },
+  // Per-tool policy. Slot 2 is `set`'s rule word; flags mirror
+  // parsePolicyArgs in src/policy-cmd.ts -- keep them in sync.
+  {
+    name: "policy",
+    description: "Show or edit the per-tool policy",
+    positional: [["show", "set"], ["<namespace>"], ["read-only", "allow", "block", "confirm"]],
+    flags: ["--scope", "--remove", "--json", "--help"],
+  },
   {
     name: "try",
     description: "Wire a one-off trial of a catalog server",
@@ -305,6 +313,18 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     name: "status",
     description: "Print a read-only snapshot of servers, vault and learning",
     flags: ["--json", "--help"],
+  },
+  // The call-ledger readers. Flags mirror parseLogsArgs / parseStatsArgs in
+  // src/logs-cmd.ts -- keep them in sync.
+  {
+    name: "logs",
+    description: "Show recorded tool calls from the local call ledger",
+    flags: ["--server", "--tool", "--errors", "--since", "--limit", "--json", "--follow", "--help"],
+  },
+  {
+    name: "stats",
+    description: "Summarize recorded tool calls per server",
+    flags: ["--since", "--json", "--help"],
   },
   { name: "doctor", description: "Print diagnostic of yaw-mcp setup", flags: ["--json", "--help"] },
   {
