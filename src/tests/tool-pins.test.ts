@@ -91,19 +91,6 @@ describe("canonicalJson / hashTool", () => {
     expect(hashTool({ ...bare, description: undefined, annotations: undefined })).toBe(hashTool(bare));
     expect(hashTool({ ...bare, description: "" })).not.toBe(hashTool(bare));
   });
-
-  it("still hashes a schema too deep to walk, without throwing", () => {
-    let deep: Record<string, unknown> = {};
-    const root = deep;
-    for (let i = 0; i < 200_000; i++) {
-      const next: Record<string, unknown> = {};
-      deep.p = next;
-      deep = next;
-    }
-    const h = hashTool({ name: "deep", inputSchema: root });
-    expect(h).toMatch(/^[0-9a-f]{64}$/);
-    expect(hashTool({ name: "deep", inputSchema: root })).toBe(h);
-  });
 });
 
 describe("computeToolSurface / diffSurfaces", () => {
@@ -356,6 +343,39 @@ describe("observeToolSurface", () => {
     expect(Object.keys(pins).sort()).toEqual(keys.slice(1).sort());
   });
 
+  it("evicts a per-config record with a PENDING change only as a last resort", async () => {
+    // Same laundering rule as the namespace bound, one level down: a config
+    // whose pin moved is a finding the user has not seen, so a stale CLEAN
+    // config is dropped ahead of it even when the pending one is older.
+    const store: any = { version: 1, servers: {} };
+    const t0 = Date.parse("2026-01-01T00:00:00.000Z");
+    const keys = Array.from({ length: TOOL_PINS_MAX_CONFIGS_PER_NAMESPACE + 1 }, (_, i) => `${i}`.padStart(16, "0"));
+    const pins: Record<string, unknown> = {};
+    for (const [i, key] of keys.entries()) {
+      const at = new Date(t0 + i * 1000).toISOString();
+      const pinned = surfaceOf(tool("a"));
+      const rec: any = { pinned: { hash: pinned.hash, tools: pinned.tools, at }, lastSeenAt: at };
+      // The OLDEST config is the one carrying the pending change.
+      if (i === 0) {
+        const moved = surfaceOf(tool("a"), tool("b"));
+        rec.observed = { hash: moved.hash, tools: moved.tools, at };
+      }
+      pins[key] = rec;
+    }
+    store.servers.gh = { pins };
+    await mkdir(dirname(toolPinsPath(home)), { recursive: true });
+    writeFileSync(toolPinsPath(home), JSON.stringify(store));
+    // A brand-new config arrives -> one must go.
+    await observeToolSurface("gh", "f".repeat(16), surfaceOf(tool("c")), { home, now: () => t0 + 99_000 });
+    const after = await readToolPins(home);
+    const remaining = after.servers.gh.pins;
+    expect(Object.keys(remaining)).toHaveLength(TOOL_PINS_MAX_CONFIGS_PER_NAMESPACE);
+    // The oldest config survives (it holds the pending change); the next-oldest
+    // clean one is dropped instead.
+    expect(remaining[keys[0]]?.observed).toBeDefined();
+    expect(remaining[keys[1]]).toBeUndefined();
+  });
+
   it("evicts the stalest namespace past the namespace bound, never the one being written", async () => {
     const store: any = { version: 1, servers: {} };
     const s = surfaceOf(tool("a"));
@@ -372,6 +392,35 @@ describe("observeToolSurface", () => {
     expect(findToolPin(after, "ns0", KEY)).toBeUndefined();
     expect(findToolPin(after, "ns1", KEY)).toBeDefined();
   });
+
+  it("evicts a namespace with a PENDING change only as a last resort", async () => {
+    // A pending `observed` is a rug-pull the user has not been shown; evicting
+    // it would silently re-pin the changed surface on the next sighting. The
+    // OLDEST namespace here also carries the only pending change, so a
+    // recency-only eviction would launder it.
+    const store: any = { version: 1, servers: {} };
+    const base = Date.parse("2026-01-01T00:00:00.000Z");
+    for (let i = 0; i < TOOL_PINS_MAX_NAMESPACES; i++) {
+      const ns = `ns${String(i).padStart(3, "0")}`;
+      const at = new Date(base + i * 1000).toISOString();
+      const pinned = surfaceOf(tool("a"));
+      const rec: any = { pinned: { hash: pinned.hash, tools: pinned.tools, at }, lastSeenAt: at };
+      if (ns === "ns000") {
+        const moved = surfaceOf(tool("a"), tool("b"));
+        rec.observed = { hash: moved.hash, tools: moved.tools, at };
+      }
+      store.servers[ns] = { pins: { [KEY]: rec } };
+    }
+    await mkdir(dirname(toolPinsPath(home)), { recursive: true });
+    writeFileSync(toolPinsPath(home), JSON.stringify(store));
+    await observeToolSurface("fresh", KEY, surfaceOf(tool("c")), { home });
+    const after = await readToolPins(home);
+    expect(Object.keys(after.servers)).toHaveLength(TOOL_PINS_MAX_NAMESPACES);
+    // ns000 is the oldest, but it holds the pending change: it survives while a
+    // stale, clean namespace is dropped instead.
+    expect(findToolPin(after, "ns000", KEY)?.observed).toBeDefined();
+    expect(listToolDrift(after).map((d) => d.namespace)).toEqual(["ns000"]);
+  });
 });
 
 describe("reading a damaged or foreign store", () => {
@@ -379,6 +428,19 @@ describe("reading a damaged or foreign store", () => {
     await mkdir(dirname(toolPinsPath(home)), { recursive: true });
     writeFileSync(toolPinsPath(home), text);
   };
+
+  it("distinguishes an ABSENT file from one that exists but cannot be read", async () => {
+    // Absent is "nothing recorded yet" -- a plain empty store, no flag. A read
+    // FAILURE (here: a directory squatting on the file path, EISDIR) means a
+    // store may exist and could not be read, so the unlocked path flags it
+    // rather than reporting a blank "all clear". The write path still throws.
+    expect((await readToolPins(home, { quiet: true })).ignored).toBeUndefined();
+    await mkdir(toolPinsPath(home), { recursive: true });
+    const read = await readToolPins(home, { quiet: true });
+    expect(Object.keys(read.servers)).toEqual([]);
+    expect(read.ignored).toMatch(/could not be read/);
+    await expect(acceptToolPins("all", { home })).rejects.toThrow();
+  });
 
   it("reads an absent, unparseable or wrongly-shaped file as empty", async () => {
     expect((await readToolPins(home)).servers).toEqual({});
@@ -427,6 +489,79 @@ describe("reading a damaged or foreign store", () => {
     expect(readFileSync(toolPinsPath(home), "utf8")).toBe(text);
     await expect(acceptToolPins("all", { home })).rejects.toThrow(/newer yaw-mcp/);
     expect(readFileSync(toolPinsPath(home), "utf8")).toBe(text);
+  });
+
+  it("never writes over a file whose version is present but unusable", async () => {
+    // A string "2" (a hand edit, or a build that stringified it) used to slip
+    // past the numeric-only newer-version guard and be reinterpreted -- and
+    // overwritten -- as v1. Same for a version outside 1..CURRENT.
+    for (const version of ["2", 0, -1, 1.5]) {
+      const text = JSON.stringify({
+        version,
+        servers: {
+          gh: {
+            pins: {
+              [KEY]: {
+                pinned: { hash: "a".repeat(64), tools: {}, at: "2026-01-01T00:00:00.000Z" },
+                lastSeenAt: "2026-01-01T00:00:00.000Z",
+              },
+            },
+          },
+        },
+      });
+      await write(text);
+      const read = await readToolPins(home, { quiet: true });
+      expect(Object.keys(read.servers)).toEqual([]);
+      expect(read.ignored).toMatch(/version/);
+      expect(await observeToolSurface("gh", KEY, surfaceOf(tool("a")), { home })).toEqual({
+        kind: "first",
+        persisted: false,
+      });
+      expect(readFileSync(toolPinsPath(home), "utf8")).toBe(text);
+      await expect(acceptToolPins("all", { home })).rejects.toThrow(/not usable|newer yaw-mcp/);
+      expect(readFileSync(toolPinsPath(home), "utf8")).toBe(text);
+    }
+  });
+
+  it("an absent version is still read as current", async () => {
+    await write(JSON.stringify({ servers: {} }));
+    const read = await readToolPins(home, { quiet: true });
+    expect(read.ignored).toBeUndefined();
+  });
+
+  it("flags an ignored store so a reader does not read blank as clean", async () => {
+    await write("{not json");
+    expect((await readToolPins(home, { quiet: true })).ignored).toMatch(/not valid JSON/);
+  });
+});
+
+describe("canonicalJson depth", () => {
+  const deep = (n: number, leaf: string): Record<string, unknown> => {
+    let v: Record<string, unknown> = { leaf };
+    for (let i = 0; i < n; i++) v = { x: v };
+    return v;
+  };
+
+  it("walks a schema too deep for recursion, and distinguishes two of them", () => {
+    // The old recursive form overflowed here and hashTool fell back to a
+    // name+description hash, so two different deep schemas collided and a
+    // rug-pull confined to one was reported as a match forever.
+    const a = deep(6000, "AAA");
+    const b = deep(6000, "BBB");
+    expect(canonicalJson(a)).not.toBe(canonicalJson(b));
+    expect(hashTool({ name: "t", description: "d", inputSchema: a })).not.toBe(
+      hashTool({ name: "t", description: "d", inputSchema: b }),
+    );
+  });
+
+  it("throws on a cycle, which hashTool tags rather than mis-hashing", () => {
+    const cyc: Record<string, unknown> = {};
+    cyc.self = cyc;
+    expect(() => canonicalJson(cyc)).toThrow(/cyclic/);
+    const fallback = hashTool({ name: "deep", description: "d", inputSchema: cyc });
+    expect(fallback).toMatch(/^[0-9a-f]{64}$/);
+    // A real schema of the same name/description must not collide with the tag.
+    expect(hashTool({ name: "deep", description: "d", inputSchema: { type: "object" } })).not.toBe(fallback);
   });
 });
 

@@ -3923,6 +3923,9 @@ export interface ToolPinStatus {
   enabled: boolean;
   path: string;
   changed: Array<{ namespace: string; added: number; removed: number; changed: number }>;
+  /** Set when tool-pins.json was IGNORED (unreadable / corrupt / newer schema),
+   *  so a blank section does not read as "nothing changed". */
+  ignored?: string;
 }
 
 /** Read-only by construction (one quiet read of tool-pins.json, no lock), so
@@ -3947,7 +3950,12 @@ async function collectToolPinStatus(opts: {
       });
     }
   }
-  return { enabled: isToolPinningEnabled(opts.env), path: toolPinsPath(opts.home), changed };
+  return {
+    enabled: isToolPinningEnabled(opts.env),
+    path: toolPinsPath(opts.home),
+    changed,
+    ...(store.ignored !== undefined ? { ignored: store.ignored } : {}),
+  };
 }
 
 /** TOOL SURFACE section. Omitted when no configured server has a pending
@@ -3959,8 +3967,17 @@ async function collectToolPinStatus(opts: {
  *  server that published a new tool. */
 function renderToolPinSection(opts: { status: ToolPinStatus; print: (s?: string) => void }): void {
   const { status, print } = opts;
-  if (status.changed.length === 0) return;
-  print("TOOL SURFACE (changed since pinned)");
+  // An ignored store is reported even with no changes, so a blank result does
+  // not read as "all clear" when the file could not be used at all.
+  if (status.changed.length === 0 && status.ignored === undefined) return;
+  // The header names what is actually wrong: claiming "changed since pinned"
+  // when the store was merely unreadable would be a false statement.
+  print(status.changed.length > 0 ? "TOOL SURFACE (changed since pinned)" : "TOOL SURFACE");
+  if (status.ignored !== undefined) {
+    print(
+      `  ! ${status.path} was ignored (${status.ignored}); its recorded surfaces are not being read until it is fixed.`,
+    );
+  }
   for (const c of status.changed) {
     print(
       `  ! ${c.namespace}: tool surface changed since it was pinned (+${c.added} added, -${c.removed} removed, ~${c.changed} changed) -- review with \`yaw-mcp trust tools ${c.namespace}\``,

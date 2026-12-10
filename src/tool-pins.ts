@@ -123,6 +123,12 @@ export interface ToolPinStore {
   /** Namespace -> its pins, keyed by toolPinConfigKey. Both maps have no
    *  prototype. */
   servers: Record<string, { pins: Record<string, ToolPinRecord> }>;
+  /** Set when the store read as empty because the file on disk was IGNORED --
+   *  unreadable, corrupt, or written by a newer/invalid schema -- rather than
+   *  because there was no file. Distinguishes "nothing recorded yet" from
+   *  "something was there and could not be used", which the CLI surfaces so a
+   *  blank result does not read as "all clear". Absent on a normal read. */
+  ignored?: string;
 }
 
 /** Names only, each list sorted. */
@@ -142,6 +148,13 @@ function emptyMap<T>(): Record<string, T> {
 
 function emptyStore(): ToolPinStore {
   return { version: TOOL_PINS_VERSION, servers: emptyMap() };
+}
+
+/** An empty store that also records WHY the file could not be used, so a CLI
+ *  reader can say "the store was ignored" instead of implying "nothing is
+ *  recorded". Only the unlocked read sets this; the write path throws. */
+function ignoredStore(reason: string): ToolPinStore {
+  return { ...emptyStore(), ignored: reason };
 }
 
 /** Absolute path to tool-pins.json inside the user-global ~/.yaw-mcp/ dir. */
@@ -171,22 +184,77 @@ function byCodeUnit(a: string, b: string): number {
  * JSON.stringify: dropped from an object, `null` inside an array. Built as a
  * string rather than as a re-keyed object so a schema property literally
  * named "__proto__" is a key like any other.
+ *
+ * ITERATIVE, not recursive, and that is load-bearing: a schema nested a few
+ * thousand levels deep overflows the call stack, and the old recursive form
+ * threw into hashTool's fallback -- which hashes only name+description, so two
+ * DIFFERENT deep schemas collided and a rug-pull confined to one was reported
+ * as a match forever. An explicit work stack walks arbitrarily deep, bounded
+ * only by V8's own JSON.parse (which the value came through). The output is
+ * byte-for-byte what the recursive form produced, so existing pins keep their
+ * hash.
+ *
+ * The one input that still cannot be represented is an in-memory cycle, which
+ * JSON.parse can never produce but a caller holding hashTool could build by
+ * hand; the walk detects it (a container already open on the current path) and
+ * throws, and the caller tags it.
  */
 export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return value === undefined || typeof value === "function" || typeof value === "symbol"
-      ? "null"
-      : (JSON.stringify(value) ?? "null");
+  return canonicalJsonUnsafe(value);
+}
+
+/** A unit of work: a literal to emit, or a value to expand. A closing token
+ *  carries its container so the walk can un-mark it when it is done. */
+type CanonItem = { s: string; close?: object } | { v: unknown };
+
+function canonicalJsonUnsafe(root: unknown): string {
+  const scalar = (v: unknown): string =>
+    v === undefined || typeof v === "function" || typeof v === "symbol" ? "null" : (JSON.stringify(v) ?? "null");
+  const out: string[] = [];
+  // Containers currently open on the path being walked, for cycle detection.
+  const open = new Set<object>();
+  const stack: CanonItem[] = [{ v: root }];
+  while (stack.length > 0) {
+    const item = stack.pop() as CanonItem;
+    if ("s" in item) {
+      out.push(item.s);
+      if (item.close !== undefined) open.delete(item.close);
+      continue;
+    }
+    const v = item.v;
+    if (v === null || typeof v !== "object") {
+      out.push(scalar(v));
+      continue;
+    }
+    if (open.has(v)) throw new Error("canonicalJson: cyclic value");
+    open.add(v);
+    // Build this level's tokens in order, then push them REVERSED so the stack
+    // (LIFO) pops them in order. Nothing recurses.
+    const parts: CanonItem[] = [];
+    if (Array.isArray(v)) {
+      parts.push({ s: "[" });
+      for (let i = 0; i < v.length; i++) {
+        if (i > 0) parts.push({ s: "," });
+        parts.push({ v: v[i] });
+      }
+      parts.push({ s: "]", close: v });
+    } else {
+      const obj = v as Record<string, unknown>;
+      parts.push({ s: "{" });
+      let first = true;
+      for (const key of Object.keys(obj).sort(byCodeUnit)) {
+        const child = obj[key];
+        if (child === undefined || typeof child === "function" || typeof child === "symbol") continue;
+        if (!first) parts.push({ s: "," });
+        first = false;
+        parts.push({ s: `${JSON.stringify(key)}:` });
+        parts.push({ v: child });
+      }
+      parts.push({ s: "}", close: v });
+    }
+    for (let i = parts.length - 1; i >= 0; i--) stack.push(parts[i]);
   }
-  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
-  const obj = value as Record<string, unknown>;
-  const parts: string[] = [];
-  for (const key of Object.keys(obj).sort(byCodeUnit)) {
-    const v = obj[key];
-    if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
-    parts.push(`${JSON.stringify(key)}:${canonicalJson(v)}`);
-  }
-  return `{${parts.join(",")}}`;
+  return out.join("");
 }
 
 /**
@@ -204,9 +272,11 @@ export function hashTool(
   try {
     body = `[${JSON.stringify(tool.name)},${JSON.stringify(tool.description ?? null)},${canonicalJson(tool.inputSchema ?? null)},${canonicalJson(tool.annotations ?? null)}]`;
   } catch {
-    // A schema nested deeply enough to overflow the stack (or anything else
-    // canonicalJson cannot walk). Still a stable hash, over what CAN be read,
-    // and tagged so it never collides with a well-formed tool's.
+    // canonicalJson is iterative now, so depth cannot reach this -- the only
+    // remaining throw is an in-memory CYCLE, which JSON.parse (and so a
+    // server's declared schema) can never produce but a caller holding this
+    // function could build by hand. Still a stable hash, over what CAN be
+    // read, tagged so it never collides with a well-formed tool's.
     body = `["unhashable",${JSON.stringify(String(tool.name))},${JSON.stringify(String(tool.description ?? ""))}]`;
   }
   return sha256(body);
@@ -351,6 +421,19 @@ export class ToolPinsNewerVersionError extends Error {
   }
 }
 
+/** Thrown by the WRITE path's read when the store's `version` field is present
+ *  but not a usable schema number (a string, a fraction, 0 or negative). The
+ *  file is corrupt rather than newer, so it is never written over either --
+ *  rebuilding it would drop whatever real pins its records still hold. */
+export class ToolPinsUnusableError extends Error {
+  readonly path: string;
+  constructor(path: string, why: string) {
+    super(`${path} has ${why}, so it is not usable; fix or remove the file (nothing was written)`);
+    this.name = "ToolPinsUnusableError";
+    this.path = path;
+  }
+}
+
 function validTimestamp(v: unknown): v is string {
   return typeof v === "string" && v.length > 0 && v.length <= MAX_TIMESTAMP_CHARS && Number.isFinite(Date.parse(v));
 }
@@ -428,8 +511,14 @@ async function readToolPinsImpl(home: string, opts: { strictRead: boolean; quiet
     raw = await readFile(path, "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (opts.strictRead && code !== "ENOENT" && code !== "ENOTDIR") throw err;
-    return emptyStore();
+    // Absent is genuinely "nothing recorded yet" -- an empty store is the right
+    // answer. Any OTHER read failure (EACCES, a win32 EBUSY held by another
+    // pane or a scanner) means a store may well exist and could not be read, so
+    // the unlocked path flags it rather than reporting "all clear".
+    if (code === "ENOENT" || code === "ENOTDIR") return emptyStore();
+    if (opts.strictRead) throw err;
+    if (!opts.quiet) log("warn", "tool-pins.json could not be read; ignoring", { path, code });
+    return ignoredStore(`it could not be read (${code ?? (err as Error).message}); ignoring it`);
   }
   // Strict JSON.parse, not the JSONC parser, for trust.ts's reason: this file
   // is tool-managed and never hand-edited, so accepting comments would only
@@ -444,19 +533,40 @@ async function readToolPinsImpl(home: string, opts: { strictRead: boolean; quiet
         error: err instanceof Error ? err.message : String(err),
       });
     }
-    return emptyStore();
+    return opts.strictRead ? emptyStore() : ignoredStore("tool-pins.json is not valid JSON; ignoring it");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     if (!opts.quiet) log("warn", "tool-pins.json is not a JSON object; ignoring", { path });
-    return emptyStore();
+    return opts.strictRead ? emptyStore() : ignoredStore("tool-pins.json is not a JSON object; ignoring it");
   }
   const root = parsed as Record<string, unknown>;
+  // Version FIRST, and three checks, mirroring trust.ts:329-345. A PRESENT but
+  // non-numeric version (`"2"`) is a corrupt file, never "assume current" --
+  // the old `typeof version === "number" &&` let a string version walk past
+  // the newer-schema guard and be reinterpreted (and then overwritten) under
+  // v1 semantics, destroying a newer build's real pins. Absent stays "assume
+  // current": v1 stores were written without the field.
+  if (root.version !== undefined && typeof root.version !== "number") {
+    if (opts.strictRead) throw new ToolPinsUnusableError(path, `a non-numeric "version"`);
+    if (!opts.quiet) log("warn", 'tool-pins.json has a non-numeric "version"; ignoring', { path });
+    return ignoredStore('the store has a non-numeric "version"; ignoring it');
+  }
+  // The range check is TWO-sided: above ours is a real store from a newer
+  // build, but 0, a negative or a fraction names a schema that never existed,
+  // so the file is corrupt rather than newer. Either way it is never written
+  // over.
+  if (root.version !== undefined && (!Number.isInteger(root.version) || (root.version as number) < 1)) {
+    if (opts.strictRead) throw new ToolPinsUnusableError(path, `an invalid "version" (${String(root.version)})`);
+    if (!opts.quiet)
+      log("warn", 'tool-pins.json has an out-of-range "version"; ignoring', { path, version: root.version });
+    return ignoredStore(`the store has an invalid "version" (${String(root.version)}); ignoring it`);
+  }
   if (typeof root.version === "number" && root.version > TOOL_PINS_VERSION) {
     if (opts.strictRead) throw new ToolPinsNewerVersionError(path, root.version);
     if (!opts.quiet) {
       log("warn", "tool-pins.json was written by a newer yaw-mcp; ignoring", { path, version: root.version });
     }
-    return emptyStore();
+    return ignoredStore(`the store was written by a newer yaw-mcp (version ${root.version}); ignoring it`);
   }
   const store = emptyStore();
   const servers = root.servers;
@@ -540,9 +650,19 @@ function newestSeen(pins: Record<string, ToolPinRecord>): number {
   return newest;
 }
 
-/** Enforce the bounds, never evicting the record this write is about: the
- *  least recently seen launch config of an over-full namespace, then the
- *  namespace whose newest record is oldest. */
+/** Does any recorded launch config under this namespace carry a pending change
+ *  (`observed`)? Such a record is a finding the user has not seen yet. */
+function hasPendingChange(pins: Record<string, ToolPinRecord>): boolean {
+  for (const key of Object.keys(pins)) if (pins[key].observed !== undefined) return true;
+  return false;
+}
+
+/** Enforce the bounds, never evicting the record this write is about, and
+ *  never laundering a PENDING change: a config or namespace holding an
+ *  `observed` surface is a rug-pull the user has not been shown, and dropping
+ *  it would silently re-pin the changed surface on the next sighting. So
+ *  records with no pending change are evicted first, oldest first; a pending
+ *  one is evicted only when the bound cannot otherwise be met. */
 function enforceBounds(store: ToolPinStore, keepNamespace: string, keepConfigKey: string): void {
   if (Object.hasOwn(store.servers, keepNamespace)) {
     const pins = store.servers[keepNamespace].pins;
@@ -550,7 +670,11 @@ function enforceBounds(store: ToolPinStore, keepNamespace: string, keepConfigKey
     if (keys.length > TOOL_PINS_MAX_CONFIGS_PER_NAMESPACE) {
       const evictable = keys
         .filter((k) => k !== keepConfigKey)
-        .sort((a, b) => (Date.parse(pins[a].lastSeenAt) || 0) - (Date.parse(pins[b].lastSeenAt) || 0));
+        .sort(
+          (a, b) =>
+            Number(pins[a].observed !== undefined) - Number(pins[b].observed !== undefined) ||
+            (Date.parse(pins[a].lastSeenAt) || 0) - (Date.parse(pins[b].lastSeenAt) || 0),
+        );
       for (const k of evictable.slice(0, keys.length - TOOL_PINS_MAX_CONFIGS_PER_NAMESPACE)) delete pins[k];
     }
   }
@@ -558,7 +682,11 @@ function enforceBounds(store: ToolPinStore, keepNamespace: string, keepConfigKey
   if (namespaces.length > TOOL_PINS_MAX_NAMESPACES) {
     const evictable = namespaces
       .filter((ns) => ns !== keepNamespace)
-      .sort((a, b) => newestSeen(store.servers[a].pins) - newestSeen(store.servers[b].pins));
+      .sort(
+        (a, b) =>
+          Number(hasPendingChange(store.servers[a].pins)) - Number(hasPendingChange(store.servers[b].pins)) ||
+          newestSeen(store.servers[a].pins) - newestSeen(store.servers[b].pins),
+      );
     for (const ns of evictable.slice(0, namespaces.length - TOOL_PINS_MAX_NAMESPACES)) delete store.servers[ns];
   }
 }

@@ -8,6 +8,7 @@ import { CONFIG_DIRNAME } from "../paths.js";
 import { STATE_FILENAME, STATE_SCHEMA_VERSION } from "../persistence.js";
 import { SECRETS_FILENAME } from "../secrets-vault.js";
 import { collectStatus, parseStatusArgs, runStatus, STATUS_SCHEMA_VERSION, STATUS_USAGE } from "../status-cmd.js";
+import { TOOL_PINS_FILENAME } from "../tool-pins.js";
 
 // A loader that THROWS has no on-disk shape: every read failure it can meet is
 // caught inside it and reported in `warnings`. The throw is injected at the
@@ -157,6 +158,30 @@ describe("status", () => {
     expect(payload.vault.locked).toBe(false);
     expect(payload.learning.readable).toBe(true);
     expect(payload.learning.namespaces).toBe(0);
+  });
+
+  // --- tool pins ----------------------------------------------------------
+
+  it("reports the tool-pins store as readable when it is absent or valid", async () => {
+    const fresh = await collect();
+    expect(fresh.toolPins).toEqual({ path: join(yawMcpDir, TOOL_PINS_FILENAME), enabled: true, readable: true });
+  });
+
+  it("reports readable false for an ignored store, and says so in the text view", async () => {
+    // An ignored store makes every per-server toolsChanged:false meaningless;
+    // a panel must be able to tell "checked and clean" from "could not read".
+    mkdirSync(yawMcpDir, { recursive: true });
+    writeFileSync(join(yawMcpDir, TOOL_PINS_FILENAME), "{ not json");
+    const payload = await collect();
+    expect(payload.toolPins.readable).toBe(false);
+    const io = captureIO();
+    await runStatus({ home, cwd: home, env: {}, out: io.push, err: io.pushErr });
+    expect(io.out.join("")).toContain("could not be used");
+  });
+
+  it("reports enabled false when pinning is turned off", async () => {
+    const payload = await collect({ YAW_MCP_TOOL_PINS: "0" });
+    expect(payload.toolPins.enabled).toBe(false);
   });
 
   // --- servers ------------------------------------------------------------

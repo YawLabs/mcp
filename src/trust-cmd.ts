@@ -1392,6 +1392,17 @@ async function runTrustTools(opts: TrustCommandOptions): Promise<TrustCommandRes
   }
 
   const store = await readToolPins(home, { quiet: true });
+  // A store read as empty because the FILE was ignored is not "nothing
+  // recorded": say so, or "no pin recorded for gh" reads as a clean bill for a
+  // server a corrupt store may well have a real (ignored) pin for. stderr only
+  // (stdout is the --json document); the reason is also carried in the JSON
+  // payloads below.
+  if (store.ignored !== undefined) {
+    printErr(
+      `yaw-mcp trust tools: warning -- ${storePath} was ignored (${store.ignored}); no pins are being read or reported until it is fixed.`,
+    );
+  }
+  const ignored = store.ignored;
   const accepting = opts.all === true || opts.accept !== undefined;
   const namespace = accepting ? opts.accept : opts.namespace;
   if (namespace !== undefined && !Object.hasOwn(store.servers, namespace)) {
@@ -1408,6 +1419,7 @@ async function runTrustTools(opts: TrustCommandOptions): Promise<TrustCommandRes
         `${JSON.stringify({
           storePath,
           enabled,
+          ...(ignored !== undefined ? { ignored } : {}),
           drift: drift.map((d) => ({
             namespace: d.namespace,
             configKey: d.configKey,

@@ -62,7 +62,7 @@ import { collectSecretRefNames, loadVault, vaultPath } from "./secrets-vault.js"
 // The text table renders NAME straight out of bundles.json, a file a repo can
 // ship and a badge can write. IMPORTED, never re-spelled: a second hand-rolled
 // copy of the escape logic would drift from the one trust-cmd's tests cover.
-import { pendingToolDrift, readToolPins, toolPinConfigKey } from "./tool-pins.js";
+import { isToolPinningEnabled, pendingToolDrift, readToolPins, toolPinConfigKey, toolPinsPath } from "./tool-pins.js";
 import { displaySafe } from "./trust-cmd.js";
 import { selectFlakyNamespaces } from "./usage-hints.js";
 import { rememberDays, rememberedUnlockLooksUsable, vaultUnlockPath } from "./vault-remember.js";
@@ -240,6 +240,18 @@ export interface StatusPayload {
      *  rest, so an expired failure is not counted. */
     prewarmFailures: number;
     savedAt: number | null;
+  };
+  /** The tool-surface pin store (tool-pins.ts). Additive. `readable` is false
+   *  when tool-pins.json exists but was IGNORED (corrupt, or a newer/invalid
+   *  schema), so a per-server `toolsChanged: false` does not read as "checked
+   *  and clean" when nothing could be read at all. */
+  toolPins: {
+    path: string;
+    /** False when YAW_MCP_TOOL_PINS is off: sessions neither record nor report. */
+    enabled: boolean;
+    /** False when the store exists but could not be used. Absent file reads
+     *  as true: an empty store IS what is there. */
+    readable: boolean;
   };
 }
 
@@ -492,6 +504,11 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
       prewarmFailures: Object.keys(state.state.prewarmFailures ?? {}).length,
       savedAt: state.state.savedAt > 0 ? state.state.savedAt : null,
     },
+    toolPins: {
+      path: toolPinsPath(home),
+      enabled: isToolPinningEnabled(env),
+      readable: toolPins.ignored === undefined,
+    },
   };
 }
 
@@ -550,6 +567,12 @@ export async function runStatus(opts: StatusCommandOptions = {}): Promise<Status
     ? `${payload.learning.namespaces} namespace${payload.learning.namespaces === 1 ? "" : "s"}, ${payload.learning.calls} calls`
     : "unreadable";
   print(`learning: ${learningState}${payload.learning.enabled ? "" : " (persistence disabled)"}`);
+  // A store that was IGNORED makes every per-server `toolsChanged: false`
+  // meaningless, so say so rather than imply each was checked and clean. Its
+  // own line, beside learning, so it prints even with no servers configured.
+  if (!payload.toolPins.readable) {
+    print(`tool pins: unreadable (${payload.toolPins.path} could not be used)`);
+  }
 
   if (payload.servers.length > 0) {
     print();

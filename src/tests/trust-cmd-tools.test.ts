@@ -199,6 +199,21 @@ describe("yaw-mcp trust tools (show)", () => {
     expect(json.err).toBe("");
     expect(JSON.parse(json.out).enabled).toBe(false);
   });
+
+  it("says the store was ignored, so an empty list does not read as clean", async () => {
+    // A corrupt / newer-schema file reads as an empty store everywhere; without
+    // this, "No tool-surface changes pending" would claim a clean bill for a
+    // store that may hold a real (unreadable) change.
+    mkdirSync(dirname(toolPinsPath(home)), { recursive: true });
+    writeFileSync(toolPinsPath(home), "{ not json");
+    const text = await run({ mode: "tools" });
+    expect(text.err).toContain("was ignored");
+    expect(text.out).toBe("No tool-surface changes pending.\n");
+    // Diagnostics stay on stderr; stdout is still ONE parseable document.
+    const json = await run({ mode: "tools", json: true });
+    expect(json.out.trim().split("\n")).toHaveLength(1);
+    expect(JSON.parse(json.out).ignored).toMatch(/not valid JSON/);
+  });
 });
 
 describe("yaw-mcp trust tools --accept", () => {

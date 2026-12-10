@@ -67,6 +67,7 @@ import {
   unlock,
   type VaultFile,
 } from "../secrets-vault.js";
+import { TOOL_PINS_FILENAME } from "../tool-pins.js";
 
 // An UNREADABLE project bundles.json is a doctor branch of its own (the
 // "could not be read" line, and the approved-but-unreadable "loads NO
@@ -1239,6 +1240,29 @@ describe("runDoctor — RELIABILITY section", () => {
       skipRegistryCheck: true,
     });
     expect(cap.text()).not.toMatch(/RELIABILITY/);
+  });
+});
+
+describe("runDoctor — TOOL SURFACE section", () => {
+  it("omits the section when the store is readable and nothing changed", async () => {
+    const cap = captureOut();
+    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, skipRegistryCheck: true });
+    expect(cap.text()).not.toMatch(/TOOL SURFACE/);
+  });
+
+  it("reports an IGNORED store even with no configured servers, so blank is not clean", async () => {
+    // The section used to return early when no server had a pending change.
+    // A store that could not be read is exactly the case where "no changes"
+    // would be a lie, so it prints on its own.
+    mkdirSync(join(synthHome, ".yaw-mcp"), { recursive: true });
+    writeFileSync(join(synthHome, ".yaw-mcp", TOOL_PINS_FILENAME), "{ not json");
+    const cap = captureOut();
+    await runDoctor({ cwd: synthCwd, home: synthHome, env: {}, os: "linux", out: cap.out, skipRegistryCheck: true });
+    const text = cap.text();
+    expect(text).toMatch(/TOOL SURFACE/);
+    expect(text).toMatch(/was ignored/);
+    // The header must not claim a change when the store was merely unreadable.
+    expect(text).not.toMatch(/TOOL SURFACE \(changed since pinned\)/);
   });
 });
 
