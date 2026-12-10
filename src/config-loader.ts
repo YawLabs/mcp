@@ -25,11 +25,13 @@
 //
 // servers/blocked merging: local beats project for the allow-list, and the
 // result can only NARROW a global allow-list (entries outside it are dropped
-// with a warning). The deny-lists union across all scopes.
+// with a warning). The deny-lists union across all scopes, and the per-tool
+// policy (toolPolicy / confirmDestructive / confirmTools) merges tighten-only:
+// see mergeToolPolicy.
 //
 // POLICY FILES FAIL CLOSED. A missing file means "no policy from this file". A
 // file that exists but cannot be read or parsed, or whose servers / blocked /
-// blockedTools have the wrong type, is a policy error: every server spawn is
+// blockedTools / toolPolicy have the wrong type, is a policy error: every server spawn is
 // refused until it is fixed (see policyErrors). The meta-tools keep working so
 // the problem can be diagnosed.
 
@@ -54,6 +56,58 @@ export const CURRENT_SCHEMA_VERSION = 1;
 
 export type ConfigScope = "local" | "project" | "global";
 
+/** One server's tool policy as ONE config file writes it, under
+ *  `toolPolicy.<namespace>`. Lists hold BARE upstream tool names (what the
+ *  server itself calls the tool, not the `<namespace>_<tool>` wire name), with
+ *  an optional single trailing `*`. */
+export interface FileNsToolPolicy {
+  /** Allow-list: when present, only these tools are listed and callable. An
+   *  empty list allows nothing. */
+  allowTools?: string[];
+  /** Refuse every tool the upstream does not annotate `readOnlyHint: true`. */
+  readOnly?: boolean;
+  /** Ask the user before a tool annotated `destructiveHint: true` runs. */
+  confirmDestructive?: boolean;
+  /** Tools that always ask first, whatever their annotations say. */
+  confirmTools?: string[];
+}
+
+/** One server's tool policy as ENFORCED: every scope's file folded together,
+ *  tighten-only (see mergeToolPolicy). */
+export interface NsToolPolicy {
+  /** One list per file that declares `allowTools`. A tool must match EVERY
+   *  list, so a project file can narrow the user's list and never widen it. */
+  allowLists?: string[][];
+  readOnly?: boolean;
+  confirmDestructive?: boolean;
+  confirmTools?: string[];
+}
+
+/** The keys a `toolPolicy.<namespace>` object may hold. Exported for the
+ *  schema drift test and the `policy` CLI. */
+export const TOOL_POLICY_KEYS = ["allowTools", "readOnly", "confirmDestructive", "confirmTools"] as const;
+export type ToolPolicyKey = (typeof TOOL_POLICY_KEYS)[number];
+
+/** Fold `add` into `base`, tightening only: flags OR, confirmTools unions, and
+ *  allow-lists accumulate (each one is a further restriction). Shared by the
+ *  cross-scope merge below and the launch-identity propagation in
+ *  spawn-gate.ts effectiveProfile. */
+export function tightenNsToolPolicy(base: NsToolPolicy | undefined, add: NsToolPolicy): NsToolPolicy {
+  const out: NsToolPolicy = { ...(base ?? {}) };
+  if (add.allowLists) {
+    const lists = [...(out.allowLists ?? [])];
+    const keyOf = (l: readonly string[]): string => JSON.stringify([...l].sort());
+    for (const list of add.allowLists) {
+      if (!lists.some((l) => keyOf(l) === keyOf(list))) lists.push(list);
+    }
+    out.allowLists = lists;
+  }
+  if (add.readOnly) out.readOnly = true;
+  if (add.confirmDestructive) out.confirmDestructive = true;
+  if (add.confirmTools?.length) out.confirmTools = [...new Set([...(out.confirmTools ?? []), ...add.confirmTools])];
+  return out;
+}
+
 export interface LoadedConfigFile {
   path: string;
   scope: ConfigScope;
@@ -65,6 +119,13 @@ export interface LoadedConfigFile {
    *  which names whole servers and is evaluated at SPAWN; these are evaluated
    *  at CALL. */
   blockedTools?: string[];
+  /** Per-server tool policy this file declares, keyed by namespace. Evaluated
+   *  at CALL, like `blockedTools`. */
+  toolPolicy?: Record<string, FileNsToolPolicy>;
+  /** Global confirm tier: every server's `destructiveHint: true` tools ask. */
+  confirmDestructive?: boolean;
+  /** Global confirm list, in the `blockedTools` grammar (wire names). */
+  confirmTools?: string[];
   /** Opt-in flag for the shadow-driven install nudge. Off (undefined)
    *  by default; only `true` enables it. See install-nudge.ts. */
   installNudge?: boolean;
@@ -72,6 +133,8 @@ export interface LoadedConfigFile {
    *  read, when there are any. Kept per file so the policy surfaces can repeat
    *  it: a misspelled `blocked` enforces nothing. */
   unknownKeysWarning?: string;
+  /** The same, for unknown keys inside a `toolPolicy.<namespace>` object. */
+  toolPolicyWarning?: string;
 }
 
 /** A policy file that exists but could not be honored. */
@@ -93,6 +156,14 @@ export interface ResolvedConfig {
    *  merge as `blocked`, and for the same reason: a project config may ADD a
    *  deny, never subtract one. Undefined when no scope sets it. */
   blockedTools?: string[];
+  /** Per-server tool policy, folded across every scope and tighten-only: a
+   *  scope may add a restriction, never lift one. Undefined when no scope
+   *  sets it. */
+  toolPolicy?: Record<string, NsToolPolicy>;
+  /** Global confirm tier: true when ANY scope turns it on. */
+  confirmDestructive?: boolean;
+  /** Global confirm list (wire names), union across scopes. */
+  confirmTools?: string[];
   /** Opt-in: enable the shadow-driven install nudge in discover. Resolved
    *  most-specific-scope-wins (local > project > global). Undefined when no
    *  scope sets it (treated as off). The env var YAW_MCP_INSTALL_NUDGE=1
@@ -207,6 +278,9 @@ export const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "servers",
   "blocked",
   "blockedTools",
+  "toolPolicy",
+  "confirmDestructive",
+  "confirmTools",
   "installNudge",
 ]);
 
@@ -290,6 +364,20 @@ const toolEntry: EntryValidator = (entry, field, path) => {
   return null;
 };
 
+/** A BARE upstream tool name inside `toolPolicy.<namespace>`, optionally ending
+ *  in a single `*`. Bare because the namespace is already the key it sits
+ *  under; a bare `*` is refused for the same reason as in `blockedTools`. */
+const bareToolEntry: EntryValidator = (entry, field, path) =>
+  TOOL_ENTRY_RE.test(entry)
+    ? null
+    : `${path}: '${field}' entry '${entry}' is not a valid tool name (letters, digits, '_', '.', ':', '-', with an optional single trailing '*') -- it can never match a tool.`;
+
+/** Is this a tool name `toolPolicy.<ns>.allowTools` / `confirmTools` accepts?
+ *  The `policy` CLI checks its arguments with the loader's own rule. */
+export function isBareToolEntry(entry: string): boolean {
+  return TOOL_ENTRY_RE.test(entry);
+}
+
 const POLICY_FIX =
   "No MCP server will start until this is fixed: correct the file (or delete it, since a missing file sets no policy), restart your MCP client, and run `yaw-mcp doctor` to confirm.";
 
@@ -320,7 +408,7 @@ function filterStringArray(
   dropInvalid = false,
 ): string[] | undefined {
   // What the field holds, for the two messages that are not the validator's.
-  const noun = validate === toolEntry ? "tool-name" : "namespace";
+  const noun = validate === toolEntry || validate === bareToolEntry ? "tool-name" : "namespace";
   if (!Array.isArray(raw)) {
     // Absence is the normal case for every scope the user hasn't configured.
     if (raw !== undefined) {
@@ -361,6 +449,113 @@ function filterStringArray(
   return kept;
 }
 
+const foundType = (v: unknown): string => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
+
+/** A policy boolean (`readOnly`, `confirmDestructive`). Wrong-typed is a policy
+ *  error rather than a warning: `"readOnly": "true"` read as "off" would leave
+ *  every write tool callable on a server the user meant to lock. */
+function policyBoolean(
+  raw: unknown,
+  field: string,
+  path: string,
+  warnings: string[],
+  errors: PolicyError[],
+): boolean | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "boolean") return raw;
+  policyProblem(
+    path,
+    `'${field}' must be true or false (found ${foundType(raw)}), for example "${field.split(".").pop()}": true.`,
+    warnings,
+    errors,
+  );
+  return undefined;
+}
+
+/** Parse one file's `toolPolicy`. Fails closed like the lists beside it: a
+ *  value of the wrong shape is a policy error, since a damaged allow-list or
+ *  read-only flag silently enforcing nothing is the failure this key exists to
+ *  prevent. An unknown MEMBER key only warns (it may be a newer release's),
+ *  and that warning is returned so the policy surfaces can repeat it. */
+function parseToolPolicy(
+  raw: unknown,
+  path: string,
+  warnings: string[],
+  errors: PolicyError[],
+): { policy?: Record<string, FileNsToolPolicy>; memberWarning?: string } {
+  if (raw === undefined) return {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    policyProblem(
+      path,
+      `'toolPolicy' must be an object keyed by server namespace (found ${foundType(raw)}), for example "toolPolicy": { "github": { "readOnly": true } }.`,
+      warnings,
+      errors,
+    );
+    return {};
+  }
+  const policy: Record<string, FileNsToolPolicy> = {};
+  const unknownMembers: string[] = [];
+  for (const [namespace, value] of Object.entries(raw as Record<string, unknown>)) {
+    const field = `toolPolicy.${namespace}`;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      policyProblem(
+        path,
+        `'${field}' must be an object (found ${foundType(value)}), for example "${namespace}": { "readOnly": true }.`,
+        warnings,
+        errors,
+      );
+      continue;
+    }
+    const nsProblem = namespaceEntry(namespace, "toolPolicy", path);
+    if (nsProblem) warnings.push(nsProblem.replace("' entry '", "' key '"));
+    const members = value as Record<string, unknown>;
+    for (const key of Object.keys(members)) {
+      if ((TOOL_POLICY_KEYS as readonly string[]).includes(key)) continue;
+      const guess = closestNames(key, [...TOOL_POLICY_KEYS], 1)[0];
+      unknownMembers.push(`'${field}.${key}'${guess ? ` (did you mean '${guess}'?)` : ""}`);
+    }
+    const entry: FileNsToolPolicy = {};
+    const allowTools = filterStringArray(
+      members.allowTools,
+      `${field}.allowTools`,
+      path,
+      warnings,
+      errors,
+      bareToolEntry,
+      true,
+    );
+    if (allowTools) entry.allowTools = allowTools;
+    const confirmTools = filterStringArray(
+      members.confirmTools,
+      `${field}.confirmTools`,
+      path,
+      warnings,
+      errors,
+      bareToolEntry,
+      true,
+    );
+    if (confirmTools) entry.confirmTools = confirmTools;
+    const readOnly = policyBoolean(members.readOnly, `${field}.readOnly`, path, warnings, errors);
+    if (readOnly !== undefined) entry.readOnly = readOnly;
+    const confirmDestructive = policyBoolean(
+      members.confirmDestructive,
+      `${field}.confirmDestructive`,
+      path,
+      warnings,
+      errors,
+    );
+    if (confirmDestructive !== undefined) entry.confirmDestructive = confirmDestructive;
+    policy[namespace] = entry;
+  }
+  let memberWarning: string | undefined;
+  if (unknownMembers.length > 0) {
+    const one = unknownMembers.length === 1;
+    memberWarning = `${path}: unknown ${one ? "key" : "keys"} ${unknownMembers.join(", ")} ignored, so nothing in ${one ? "it is" : "them is"} enforced -- a server's tool policy takes: ${TOOL_POLICY_KEYS.join(", ")}. Full schema: ${CONFIG_SCHEMA_URL}`;
+    warnings.push(memberWarning);
+  }
+  return { policy, ...(memberWarning ? { memberWarning } : {}) };
+}
+
 /** One-time heal for the token-era installer scaffold. Pre-1.0
  *  `yaw-mcp install` seeded `~/.yaw-mcp/config.json` with
  *  `{ version, token }` (composeYawMcpConfig, retired in d0a68d1) --
@@ -379,7 +574,8 @@ function filterStringArray(
  *    and keeps its fail-closed meaning.
  *  - file must be otherwise bare: `version` and the retired `token`/
  *    `apiBase` are the scaffold's own keys and do not count. ANY other key
- *    (`$schema`, `blocked`, `blockedTools`, `installNudge`, an unknown one)
+ *    (`$schema`, `blocked`, `blockedTools`, `toolPolicy`, `confirmTools`,
+ *    `confirmDestructive`, `installNudge`, an unknown one)
  *    shows the user edited the file, so the empty list may be their
  *    deliberate choice too and is left alone.
  *  - not under a read-only load (readConfigAt): diagnostics report the
@@ -571,6 +767,10 @@ async function readConfigAt(
   const servers = filterStringArray(obj.servers, "servers", path, warnings, errors);
   const blocked = filterStringArray(obj.blocked, "blocked", path, warnings, errors, blockedEntry);
   const blockedTools = filterStringArray(obj.blockedTools, "blockedTools", path, warnings, errors, toolEntry, true);
+  const toolPolicy = parseToolPolicy(obj.toolPolicy, path, warnings, errors);
+  const confirmDestructive = policyBoolean(obj.confirmDestructive, "confirmDestructive", path, warnings, errors);
+  // Wire names, like blockedTools, and validated by the same rule.
+  const confirmTools = filterStringArray(obj.confirmTools, "confirmTools", path, warnings, errors, toolEntry, true);
   // Only a literal boolean is honored — a non-boolean (string "true",
   // number 1) is ignored rather than coerced, so a typo can't silently
   // flip on a privacy-sensitive nudge.
@@ -592,9 +792,59 @@ async function readConfigAt(
     servers,
     blocked,
     blockedTools,
+    ...(toolPolicy.policy ? { toolPolicy: toolPolicy.policy } : {}),
+    ...(confirmDestructive !== undefined ? { confirmDestructive } : {}),
+    ...(confirmTools ? { confirmTools } : {}),
     installNudge,
     ...(unknownKeysWarning ? { unknownKeysWarning } : {}),
+    ...(toolPolicy.memberWarning ? { toolPolicyWarning: toolPolicy.memberWarning } : {}),
   };
+}
+
+/** Fold every scope's `toolPolicy` into the one the gates enforce. Tighten
+ *  only, the same rule `blocked` and `blockedTools` follow and for the same
+ *  reason: a config that arrives with a cloned repository may ADD a
+ *  restriction and must never lift one the user set. So the flags OR, the
+ *  confirm lists union, and each file's `allowTools` is kept as its own list
+ *  that a tool has to match (see NsToolPolicy.allowLists). */
+function mergeToolPolicy(files: LoadedConfigFile[]): Record<string, NsToolPolicy> | undefined {
+  let merged: Record<string, NsToolPolicy> | undefined;
+  for (const f of files) {
+    if (!f.toolPolicy) continue;
+    merged ??= {};
+    for (const [namespace, p] of Object.entries(f.toolPolicy)) {
+      merged[namespace] = tightenNsToolPolicy(merged[namespace], {
+        ...(p.allowTools ? { allowLists: [p.allowTools] } : {}),
+        ...(p.readOnly ? { readOnly: true } : {}),
+        ...(p.confirmDestructive ? { confirmDestructive: true } : {}),
+        ...(p.confirmTools ? { confirmTools: p.confirmTools } : {}),
+      });
+    }
+  }
+  return merged;
+}
+
+/** Which loaded files turn each tool-policy rule ON, highest precedence first.
+ *  Keys: `<namespace>.<key>` for a per-server rule, and the bare
+ *  `confirmDestructive` / `confirmTools` for the global ones. A refusal names
+ *  the file to edit from this; a `false` flag is not a source. */
+function toolPolicySources(files: LoadedConfigFile[]): Record<string, string[]> | undefined {
+  const sources: Record<string, string[]> = {};
+  const add = (key: string, path: string): void => {
+    sources[key] ??= [];
+    sources[key].push(path);
+  };
+  for (const f of files) {
+    if (f.confirmDestructive) add("confirmDestructive", f.path);
+    if (f.confirmTools?.length) add("confirmTools", f.path);
+    for (const [namespace, p] of Object.entries(f.toolPolicy ?? {})) {
+      if (p.allowTools) add(`${namespace}.allowTools`, f.path);
+      if (p.readOnly) add(`${namespace}.readOnly`, f.path);
+      if (p.confirmDestructive) add(`${namespace}.confirmDestructive`, f.path);
+      if (p.confirmTools?.length) add(`${namespace}.confirmTools`, f.path);
+    }
+  }
+  return Object.keys(sources).length > 0 ? sources : undefined;
 }
 
 /** Merge servers (allow-list). config.local.json beats the project file, and
@@ -630,7 +880,10 @@ function pickInstallNudge(files: LoadedConfigFile[]): boolean | undefined {
 }
 
 /** Merge blocked (deny-list): union across all scopes that declare it. */
-function unionStringField(files: LoadedConfigFile[], field: "blocked" | "blockedTools"): string[] | undefined {
+function unionStringField(
+  files: LoadedConfigFile[],
+  field: "blocked" | "blockedTools" | "confirmTools",
+): string[] | undefined {
   const set = new Set<string>();
   let touched = false;
   for (const f of files) {
@@ -734,12 +987,20 @@ export async function loadYawMcpConfig(opts: LoadConfigOptions = {}): Promise<Re
   const global = await readConfigAt(globalPath, "global", warnings, policyErrors, opts.readOnly === true);
   if (global) loadedFiles.push(global);
 
-  const policyWarnings = loadedFiles.flatMap((f) => (f.unknownKeysWarning ? [f.unknownKeysWarning] : []));
+  const policyWarnings = loadedFiles.flatMap((f) => [
+    ...(f.unknownKeysWarning ? [f.unknownKeysWarning] : []),
+    ...(f.toolPolicyWarning ? [f.toolPolicyWarning] : []),
+  ]);
+  const toolPolicy = mergeToolPolicy(loadedFiles);
+  const confirmTools = unionStringField(loadedFiles, "confirmTools");
 
   return {
     servers: pickServers(loadedFiles, warnings),
     blocked: unionStringField(loadedFiles, "blocked"),
     blockedTools: unionStringField(loadedFiles, "blockedTools"),
+    ...(toolPolicy ? { toolPolicy } : {}),
+    ...(loadedFiles.some((f) => f.confirmDestructive === true) ? { confirmDestructive: true } : {}),
+    ...(confirmTools ? { confirmTools } : {}),
     installNudge: pickInstallNudge(loadedFiles),
     projectConfigDir,
     loadedFiles,
@@ -774,6 +1035,16 @@ export interface Profile {
    *  config.local.json loaded, a project config.json carrying the deny is
    *  neither of them. Absent when no file declares the key. */
   blockedToolsPaths?: string[];
+  /** Per-server tool policy (allow-list, read-only, confirm), folded across
+   *  scopes. Keyed by namespace; spawn-gate.ts effectiveProfile extends each
+   *  entry to every server sharing that one's launch identity. */
+  toolPolicy?: Record<string, NsToolPolicy>;
+  /** Global confirm tier: `destructiveHint: true` tools on any server ask. */
+  confirmDestructive?: boolean;
+  /** Global confirm list, wire names in the `blockedTools` grammar. */
+  confirmTools?: string[];
+  /** Which files turn each tool-policy rule on (see toolPolicySources). */
+  toolPolicySources?: Record<string, string[]>;
   /** Broken policy files. While present, every server is refused. */
   policyErrors?: PolicyError[];
   /** Unknown top-level keys and wrong-typed values that are not policy lists
@@ -795,6 +1066,9 @@ export function toProfile(config: ResolvedConfig): Profile | null {
     config.servers === undefined &&
     config.blocked === undefined &&
     config.blockedTools === undefined &&
+    config.toolPolicy === undefined &&
+    config.confirmDestructive === undefined &&
+    config.confirmTools === undefined &&
     !policyErrors &&
     !config.policyWarnings?.length
   ) {
@@ -829,6 +1103,11 @@ export function toProfile(config: ResolvedConfig): Profile | null {
   // order. `f.blockedTools` is set only when the file's own key parsed.
   const declaring = config.loadedFiles.filter((f) => f.blockedTools !== undefined).map((f) => f.path);
   if (declaring.length > 0) result.blockedToolsPaths = declaring;
+  if (config.toolPolicy) result.toolPolicy = config.toolPolicy;
+  if (config.confirmDestructive) result.confirmDestructive = true;
+  if (config.confirmTools) result.confirmTools = config.confirmTools;
+  const sources = toolPolicySources(config.loadedFiles);
+  if (sources) result.toolPolicySources = sources;
   return result;
 }
 

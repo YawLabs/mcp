@@ -67,6 +67,7 @@ export const KNOWN_SUBCOMMANDS = [
   "try-cleanup",
   "secrets",
   "trust",
+  "policy",
   "help",
   ...FLAG_ALIASES,
 ] as const;

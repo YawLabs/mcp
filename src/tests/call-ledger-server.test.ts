@@ -243,6 +243,38 @@ describe("the broker's call ledger", () => {
       ]);
     });
 
+    it("names the tool-policy tier that refused: allow-list and read-only", async () => {
+      // The ledger records the tier, not just "blocked": an allow-list miss
+      // and a read-only server's write tool are their own reasons, so `logs
+      // --errors` says which rule to change. Both are refusals the pre-step-0
+      // exec preflight also knows, and both must land there too.
+      load(GH, ["create_issue", "list_issues"]);
+      priv.profile = { path: "/cfg/config.json", toolPolicy: { gh: { allowLists: [["list_issues"]] } } };
+      const direct = await priv.handleToolCall("gh_create_issue", {});
+      expect(direct.isError).toBe(true);
+      const exec = await priv.handleToolCall("mcp_connect_exec", {
+        steps: [{ id: "a", tool: "gh_create_issue", args: {} }],
+      });
+      expect(exec.isError).toBe(true);
+      const read = await priv.handleToolCall("mcp_connect_read_tool", { server: "gh", tool: "create_issue" });
+      expect(read.isError).toBe(true);
+      expect(events.map((e) => [e.kind, e.ns, e.tool, e.via, e.reason])).toEqual([
+        ["refusal", "gh", "create_issue", "direct", "not-allowed"],
+        ["refusal", "gh", "create_issue", "exec", "not-allowed"],
+        ["refusal", "gh", "create_issue", "read_tool", "not-allowed"],
+      ]);
+    });
+
+    it("records a read-only server's unannotated tool as the read-only tier", async () => {
+      load(GH, ["create_issue"]);
+      priv.profile = { path: "/cfg/config.json", toolPolicy: { gh: { readOnly: true } } };
+      const result = await priv.handleToolCall("gh_create_issue", {});
+      expect(result.isError).toBe(true);
+      expect(events.map((e) => [e.kind, e.tool, e.via, e.reason])).toEqual([
+        ["refusal", "create_issue", "direct", "read-only"],
+      ]);
+    });
+
     describe("a server the profile blocks", () => {
       let handlers: Map<string, (r: unknown, c?: unknown) => Promise<any>>;
 

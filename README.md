@@ -213,6 +213,8 @@ yaw-mcp list [--json]                              # list configured servers wit
 yaw-mcp try <slug> [--client <name>] [--ttl 1h]    # wire a one-off trial straight into your client (expires)
 yaw-mcp try-cleanup <slug>                          # remove a trial early (doctor GCs expired ones)
 yaw-mcp trust [--yes|--list|--revoke [<path>]]     # approve the project-local .yaw-mcp/bundles.json found from cwd so yaw-mcp loads it (pinned to its exact contents)
+yaw-mcp policy show [<namespace>] [--json]         # each server's effective tool policy, with the scope and file every rule comes from
+yaw-mcp policy set <namespace> read-only|allow <tool..>|block <tool..>|confirm on|off   # edit it (see Tool policy)
 ```
 
 `add` is not `install`: `install <client>` connects an AI client to yaw-mcp; `add <slug>` adds an MCP server to yaw-mcp itself. `try` points the client directly at the upstream server, bypassing yaw-mcp, so you can evaluate it in isolation. `try-cleanup`, and `doctor` for an expired trial, take the entry back out of the client's config, Codex CLI's `config.toml` included; when `try-cleanup` cannot, it keeps the trial and exits 1 rather than report a cleanup that did not happen. A `--env` value lands in your shell history and process argv like any argument. With `add` it is stored in plain text in `bundles.json` (written owner-only, mode `0600`, on macOS and Linux; on Windows that mode is not applied -- Node maps it to the read-only attribute only -- so the file is protected by the NTFS permissions it inherits from your user profile) -- keep real credentials in the [local secret vault](#local-secret-vault) and pass `--env KEY='${secret:NAME}'` instead (the single quotes are for bash, zsh and PowerShell; in cmd.exe pass it unquoted, since `$` is not special there and cmd.exe would keep the quotes as part of the value). A `missing` row in `yaw-mcp secrets audit` whose name starts with `<malformed ref>` is a reference that did not parse -- fix the typo in `bundles.json`. With `try` the value is written inline, in plain text, into the client's own config for the trial's lifetime, and is not vault-resolved (the client spawns the server, not yaw-mcp).
@@ -404,7 +406,7 @@ Settable: `isActive`, `pinned`, `runtime`, `connectTimeoutMs`, `description`, an
 
 Entries are the flattened `<namespace>_<tool>` names that appear in the tool list, matched literally and case-sensitively, with an optional single trailing `*` for a prefix match. `<identity>#<tool>` (below) names a server's own tool under whatever namespace it has. A bare `*` is refused, and a bare tool name does not match across servers -- `<namespace>_<tool>` cannot be split back apart reliably, because a namespace may itself contain `_`. The broker's own `mcp_connect_*` tools cannot be blocked.
 
-The two keys act on different events. `blocked` is checked when a server would start; `blockedTools` is checked when a tool would be called, which is also what makes it cover a tool reached inside an `mcp_connect_exec` pipeline. A pipeline naming a blocked tool is refused before any step runs, rather than failing partway through. Denies merge across config scopes, so a project config can add one but never remove one, and there is no allow-list counterpart.
+The two keys act on different events. `blocked` is checked when a server would start; `blockedTools` is checked when a tool would be called, which is also what makes it cover a tool reached inside an `mcp_connect_exec` pipeline. A pipeline naming a blocked tool is refused before any step runs, rather than failing partway through. Denies merge across config scopes, so a project config can add one but never remove one. The allow-list counterpart, and the tiers between "callable" and "blocked", are per server: see [Tool policy](#tool-policy-allow-lists-read-only-and-confirmation) below.
 
 A blocked tool is withheld from the tool list, so the model does not see it as an option, but it keeps its route: calling it by name returns an explicit refusal rather than an unknown-tool error that reads like a typo. `discover` still shows it in a server's known-tools line, marked `[blocked]`, since that line describes what the server offers.
 
@@ -424,6 +426,55 @@ A namespace is only a label, so a deny also applies to the server behind it. Wit
 `package:` is the package a runner launches (`npx`, `bunx`, `pnpm dlx`, `uvx`, `uv tool run`, `pipx run`, `python -m`, or a `docker run` image), ignoring the version, whether written `@1.2`, `==1.2`, `:1.2` or as a digest. `command:` is the executable or the script an interpreter runs, under any arguments: a bare name matches it at any path, and a path matches only that path. `command:java` therefore blocks every `java` server. `url:` is a remote endpoint or git source, ignoring credentials, query string and fragment.
 
 These checks catch the same package, command or URL registered again. They do not establish what a program does: a wrapper script, a renamed copy of a binary, a fork under another package name, a launch through a shell string (`bash -c`, `npx -c`), or a server binary given different arguments has a different identity or none, and a namespace deny does not extend to it. Use a `command:` entry for the last case. The `servers` allow-list matches namespaces only.
+
+### Tool policy: allow-lists, read-only and confirmation
+
+`blockedTools` names what is off. `toolPolicy` says, per server, what is on and what has to ask first:
+
+```jsonc
+// ~/.yaw-mcp/config.json
+{
+  "toolPolicy": {
+    "postgres": { "readOnly": true },                       // only tools annotated readOnlyHint=true
+    "github": {
+      "allowTools": ["search_*", "get_issue", "create_issue"], // nothing else is listed or callable
+      "confirmTools": ["create_issue"]                         // ...and this one asks first
+    },
+    "filesystem": { "confirmDestructive": true }            // destructiveHint=true tools ask first
+  },
+  "confirmDestructive": true,                               // the same switch, for every server
+  "confirmTools": ["k8s_delete_*"]                          // wire names, like blockedTools
+}
+```
+
+| Key | Effect |
+|---|---|
+| `allowTools` | Once a server has one, only the listed tools are in the tool list and callable. `[]` allows nothing. |
+| `readOnly` | Refuses every tool the server does not annotate `readOnlyHint: true`. A tool with no annotations is refused too. |
+| `confirmDestructive` | A tool annotated `destructiveHint: true` runs only after you say yes. Per server, or top-level for all of them. |
+| `confirmTools` | Tools that always ask, whatever their annotations say. |
+
+Inside `toolPolicy.<namespace>`, tools are named as the server names them (`search`, not `github_search`), with an optional single trailing `*`. The top-level `confirmTools` takes wire names in the `blockedTools` grammar.
+
+The tiers are checked in a fixed order -- `blockedTools`, then the allow-list, then read-only, then confirmation -- so a refusal always wins: no prompt can make a blocked tool callable. They are enforced at the same places the deny-list is: a `tools/call`, every `mcp_connect_exec` step (a pipeline naming a refused tool is refused before any step runs), `mcp_connect_read_tool` (a refused tool's schema is withheld), the tool list, `mcp_connect_find_tool`, and `yaw-mcp call`. `discover` and `mcp_connect_health` mark a refused tool `[blocked]` and a confirm-tier tool `[confirm]`. Like `blockedTools`, the policy covers tools only, not a server's resources or prompts.
+
+**Confirmation** uses MCP elicitation: the client shows a yes/no dialog naming the tool and its arguments. On the 2026-07-28 protocol the question rides on the tool call as `input_required` (see [docs/protocol-eras.md](docs/protocol-eras.md)). An `mcp_connect_exec` pipeline asks once, before its first step, for every step that needs it. If the client cannot be asked -- it declares no form elicitation, or the dialog fails or times out -- the call is refused with a message naming the setting to change; a missing answer is never a yes. `yaw-mcp call` asks `[y/N]` on the terminal instead and refuses when there is no terminal, and has no `--yes`: the script or agent that would pass it is who the question is for.
+
+**Annotations are the server's own word.** `readOnlyHint` and `destructiveHint` are what an MCP server says about its tools, and nothing verifies them. `readOnly` fails closed on a missing hint, which makes it a guard against accidents on an honest server, not a sandbox for a hostile one -- `allowTools` and `blockedTools` do not depend on the server's claims. `confirmDestructive` asks only for an explicit `destructiveHint: true`; most servers annotate nothing, so put an unannotated tool in `confirmTools`. A server that is not loaded yet has no annotations to read (only tool names are cached), so a read-only server's tools are left out of the tool list until it loads, and the call itself is checked against the live annotations.
+
+**Scopes only tighten.** As with `blocked`, a project config can add a restriction but never lift one: `readOnly` and `confirmDestructive` are on if any scope turns them on, `confirmTools` is a union, and each scope's `allowTools` is its own list that a tool has to be on. A policy also follows the server's launch identity (above), so registering the same package under a second namespace does not step out from under it. A value of the wrong type (`"readOnly": "yes"`) is a policy error and stops every server until fixed.
+
+```bash
+yaw-mcp policy show                          # every server, each rule with its scope and file
+yaw-mcp policy show github --json
+yaw-mcp policy set postgres read-only        # or: read-only off
+yaw-mcp policy set github allow search_* get_issue
+yaw-mcp policy set github allow get_issue --remove   # take one off; `allow --remove` alone deletes the list
+yaw-mcp policy set github block delete_repo  # adds github_delete_repo to blockedTools
+yaw-mcp policy set filesystem confirm on --scope project
+```
+
+`policy set` edits one file -- `~/.yaw-mcp/config.json` unless `--scope project` or `--scope local` names the project's -- under a lock, keeping its comments, and then prints the merged result; if another scope still turns a rule on, it says so. To let one write tool through on a read-only server, switch that server from `readOnly` to an `allowTools` list naming the tools to keep. Restart your MCP client after a change: a running session keeps the policy it started with.
 
 ## Local secret vault
 

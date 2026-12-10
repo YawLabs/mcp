@@ -15,6 +15,7 @@ import { parseAddArgs, parseListArgs, parseRemoveArgs, runAdd, runList, runRemov
 import { parseSetArgs, parseToggleArgs, runEnableDisable, runSet } from "./local-set-cmd.js";
 import { log, setLogSurface } from "./logger.js";
 import { parseLogsArgs, parseStatsArgs, runLogs, runStats } from "./logs-cmd.js";
+import { parsePolicyArgs, runPolicy } from "./policy-cmd.js";
 import { parseResetLearningArgs, RESET_LEARNING_USAGE, runResetLearning } from "./reset-learning-cmd.js";
 import { parseSearchArgs, runSearch } from "./search-cmd.js";
 import { parseSecretsArgs, runSecrets } from "./secrets-cmd.js";
@@ -309,6 +310,8 @@ if (subcommand === "compliance") {
   run("secrets", parseSecretsArgs(process.argv.slice(3)), runSecrets, "compact");
 } else if (subcommand === "trust") {
   run("trust", parseTrustArgs(process.argv.slice(3)), runTrust);
+} else if (subcommand === "policy") {
+  run("policy", parsePolicyArgs(process.argv.slice(3)), runPolicy);
 } else if (subcommand === "--help" || subcommand === "-h" || subcommand === "help") {
   process.stdout.write(`
   yaw-mcp -- one install, every MCP server, managed from one place.
@@ -414,8 +417,10 @@ if (subcommand === "compliance") {
                              speaking MCP. The server is spawned for the call
                              and torn down again. Honours the same policy a
                              proxied call gets: a disabled server, a profile
-                             block, the compliance floor and \`blockedTools\`
-                             all refuse it. --args, --args-stdin, --json.
+                             block, the compliance floor, \`blockedTools\` and
+                             the server's tool policy all refuse it, and a
+                             confirm-tier tool asks [y/N] on the terminal.
+                             --args, --args-stdin, --json.
     trust                    Approve this project's .yaw-mcp/bundles.json so
                              yaw-mcp loads it. A project file is usually
                              committed to the repo and every server in it is
@@ -423,6 +428,15 @@ if (subcommand === "compliance") {
                              one is ignored (your user-global bundles.json
                              still loads). Shows the exact commands before
                              asking. \`--list\` / \`--revoke\` manage approvals.
+    policy show [<ns>]       Show each server's effective tool policy -- the
+                             blocked tools, allow-list, read-only mode and
+                             confirm tier -- with the scope and file every
+                             rule comes from. --json for JSON.
+    policy set <ns> <rule>   Edit it: \`read-only [on|off]\`, \`allow <tool..>\`,
+                             \`block <tool..>\` or \`confirm on|off\`. --scope
+                             global|project|local picks the config.json
+                             (global by default), --remove takes tools back
+                             off a list. Restart your MCP client afterwards.
     try <slug>               Wire a one-off trial of a catalog MCP server
                              directly into your AI client (bypassing yaw-mcp).
                              No account needed; expires after --ttl (default
@@ -889,8 +903,10 @@ if (subcommand === "compliance") {
     2. <project>/.yaw-mcp/config.json         project-shared (checked in)
     3. ~/.yaw-mcp/config.json                 user-global default
   \`servers\`: the first project file setting it, narrowing the global list.
-  \`blocked\`, \`blockedTools\`: the union of all files. A broken file stops
-  every server; \`yaw-mcp doctor\` names it.
+  \`blocked\`, \`blockedTools\`: the union of all files. \`toolPolicy\`,
+  \`confirmDestructive\`, \`confirmTools\`: every file's restrictions apply
+  (\`yaw-mcp policy show\`). A broken file stops every server;
+  \`yaw-mcp doctor\` names it.
 
   yaw-mcp reads these config.json files ONCE, at startup. Restart the MCP
   client (or kill yaw-mcp; the client will respawn it) after editing one.
