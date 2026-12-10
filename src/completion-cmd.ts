@@ -217,7 +217,7 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     name: "remove",
     description: "Remove a local server",
     positional: [["<slug-or-namespace>"]],
-    flags: ["--force", "--yes", "--keep-checkout", "--help"],
+    flags: ["--force", "--yes", "--keep-checkout", "--project", "--help"],
   },
   // The shell door onto a configured server. Its flags are the only way to
   // pass a JSON argument object without fighting shell quoting, so hiding them
@@ -252,6 +252,7 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
       "--scheme",
       "--stdin",
       "--no-recovery",
+      "--project",
       "--help",
     ],
   },
@@ -259,13 +260,13 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     name: "enable",
     description: "Mark a server loadable -- isActive true",
     positional: [["<slug-or-namespace>"]],
-    flags: ["--json", "--help"],
+    flags: ["--json", "--project", "--help"],
   },
   {
     name: "disable",
     description: "Keep a server out of the loaded set -- isActive false",
     positional: [["<slug-or-namespace>"]],
-    flags: ["--json", "--help"],
+    flags: ["--json", "--project", "--help"],
   },
   { name: "list", description: "List the servers yaw-mcp loads locally", flags: ["--json", "--help"] },
   // Positional is the literal subcommand, not a placeholder -- `install` is

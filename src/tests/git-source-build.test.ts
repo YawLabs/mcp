@@ -1255,7 +1255,7 @@ describe("add collisions and project trust", () => {
     expect(existsSync(join(home, ".yaw-mcp", "bundles.json"))).toBe(false);
   }, 180_000);
 
-  it("--project collisions give remedies for the project file, not `remove` on the user's own", async () => {
+  it("--project collisions give remedies for the project file: every `remove` carries --project", async () => {
     cwd = join(home, "proj");
     const dir = join(cwd, CONFIG_DIRNAME);
     mkdirSync(dir, { recursive: true });
@@ -1272,7 +1272,7 @@ describe("add collisions and project trust", () => {
     const named = await add(["fx", "--git", repo.url, "--yes", "--no-start-check", "--project"]);
     expect(named.exitCode, named.err).toBe(1);
     expect(named.err).toContain(
-      `Remove that one first (delete its entry from ${path} by hand), or pick another name: yaw-mcp add <name> --git ${repo.url} --project`,
+      `Remove that one first (yaw-mcp remove legacy_fx --project), or pick another name: yaw-mcp add <name> --git ${repo.url} --project`,
     );
 
     // A repo-chosen name that is not slug-shaped, so "remove it first".
@@ -1282,10 +1282,11 @@ describe("add collisions and project trust", () => {
     const nameless = await add(["--git", own.url, "--yes", "--no-start-check", "--project"]);
     expect(nameless.exitCode, nameless.err).toBe(1);
     expect(nameless.err).toContain(
-      `To replace it, remove it first: delete its entry from ${path} by hand. To keep both, pick another name: yaw-mcp add <name> --git ${own.url} --project`,
+      `To replace it, remove it first: yaw-mcp remove fx_crm --project. To keep both, pick another name: yaw-mcp add <name> --git ${own.url} --project`,
     );
 
-    expect(`${named.err}${nameless.err}`).not.toContain("yaw-mcp remove");
+    // A bare `remove` would edit the user's own file.
+    expect(`${named.err}${nameless.err}`).not.toMatch(/yaw-mcp remove \w+(?! --project)[. )]/);
     expect(readFileSync(path, "utf8")).toBe(text);
   }, 180_000);
 });

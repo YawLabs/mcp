@@ -56,6 +56,7 @@ import { CURRENT_OS, resolveAppDataDir } from "./install-targets.js";
 import { parseJsonc } from "./jsonc.js";
 import {
   BundleCollisionError,
+  bytesAreTrusted,
   deriveNamespace,
   findShadowingProjectBundles,
   formatBundleCollision,
@@ -66,11 +67,15 @@ import {
   loadLocalBundles,
   localBundlesPath,
   namespacesForStoredIdentity,
+  ProjectRegrantError,
   previewUpsertUserBundle,
+  projectShadowFor,
   RESERVED_HEADER_NAMES,
   rawEntryLoads,
+  readBundlesServersSync,
   relativeSegments,
   removeUserBundle,
+  resolveProjectBundlesTarget,
   STORED_TARGET_RE,
   type UpsertOrigin,
   unsafeRelativePathReason,
@@ -149,7 +154,6 @@ export const ADD_USAGE = `Usage: yaw-mcp add <slug> [flags]
                     allowed here. Recorded per repo in
                     ~/.yaw-mcp/git/consent.json. Ctrl+C at that question
                     exits 130 with nothing built or written.
-  --project         Write <project>/.yaw-mcp/bundles.json instead.
   --no-start-check  Skip the one real handshake after the build.
   --no-recovery     When storing a secret the repo needs creates your vault
                     (the offer at a terminal): create it WITHOUT a recovery
@@ -175,6 +179,13 @@ export const ADD_USAGE = `Usage: yaw-mcp add <slug> [flags]
                     server would receive a quoted token). Or leave it
                     out to keep a shell-resident secret off disk entirely --
                     the server inherits it at launch.
+  --project         Write the project's .yaw-mcp/bundles.json instead of
+                    yours: the nearest .yaw-mcp/ at or above the current
+                    directory, else a new one here. Works with every form of
+                    add. A file that was trusted before the edit stays
+                    trusted; one that was not still needs \`yaw-mcp trust\`.
+                    That file is usually committed, so prefer a
+                    \${secret:NAME} reference to a literal --env value.
   --dry-run         Print what would be written without writing.
   --json            Emit the written entry as JSON.
                     Env vars appear as \`envKeys\` -- key NAMES only, never the
@@ -342,7 +353,6 @@ export function parseAddArgs(
         break;
       case "--project":
         opts.project = true;
-        gitOnly.push(a);
         break;
       case "--no-start-check":
         opts.noStartCheck = true;
@@ -659,6 +669,9 @@ async function printPostWriteNotes(
     env: NodeJS.ProcessEnv;
     dryRun: boolean;
     dangling: { missing: string[]; malformed: string[] };
+    /** The write went to the project file (--project): no user-global entry
+     *  was touched, so there is nothing for a project file to shadow. */
+    project?: boolean;
   },
 ): Promise<void> {
   const { ambientOnly, dryRun } = opts;
@@ -734,12 +747,27 @@ async function printPostWriteNotes(
   // process.env read a DIFFERENT environment than the one this command was
   // told to run under, so an embedded/test caller that injected the bypass got
   // the un-bypassed answer.
-  const shadow = await findShadowingProjectBundles(opts.cwd, opts.home, opts.env).catch(() => null);
-  if (shadow) {
+  //
+  // Per NAMESPACE (projectShadowFor): a project file that says `"extends":
+  // "user"` shadows only the namespaces it names, so most user-global adds
+  // made beside one load as written and get no note at all.
+  const ns = opts.optional.namespace;
+  const shadow = opts.project ? null : await projectShadowFor(ns, opts.cwd, opts.home, opts.env).catch(() => null);
+  if (shadow?.kind === "replace") {
     printErr(
-      `Note: ${displaySafe(shadow)} overrides your user-global bundles.json, so this entry ${
+      `Note: ${displaySafe(shadow.path)} overrides your user-global bundles.json, so this entry ${
         dryRun ? "would not" : "won't"
-      } load until you add it there or remove that file.`,
+      } load until you add it there (--project) or remove that file.`,
+    );
+  } else if (shadow?.kind === "override") {
+    printErr(
+      `Note: ${displaySafe(shadow.path)} defines its own "${ns}", which replaces this entry while you work in that project. Change that one with --project.`,
+    );
+  } else if (shadow?.kind === "tombstone") {
+    printErr(
+      `Note: ${displaySafe(shadow.path)} turns "${ns}" off ("disabled": true), so this entry ${
+        dryRun ? "would not" : "won't"
+      } load in that project.`,
     );
   }
   // The other half of the setup, and the one `add` alone never mentions: a
@@ -922,6 +950,14 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
   // redirected away from <home>\AppData\Roaming), while a synthetic home
   // must keep the probe inside itself. Same call `install` and `try` make.
   const appData = resolveAppDataDir({ home: opts.home, env });
+
+  // The file this add writes: the user's, or under --project the project's
+  // (created beside cwd when the walk finds none, as `add --git --project`).
+  const target = await resolveProjectBundlesTarget(opts.project === true, home, cwd, env, { create: true });
+  if ("error" in target) return refuse(1, `yaw-mcp add: ${displaySafe(target.error)}`);
+  const bundlesPath = target.path;
+  const project = target.configDir !== undefined;
+  const projectFlag = project ? " --project" : "";
 
   // Resolve the launch shape -- from the flags when the user supplied one, and
   // from the catalog otherwise.
@@ -1123,6 +1159,27 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
     complianceGrade: server.complianceGrade,
   };
 
+  const upsertOpts = { home, origin, ...(target.configDir !== undefined ? { configDir: target.configDir } : {}) };
+  // Under --project the values typed here land in a file that is usually
+  // committed. Names only, and only the ones that are not vault references.
+  const literal = (bag: Record<string, string> | undefined): string[] =>
+    Object.entries(bag ?? {})
+      .filter(([, v]) => v.trim() !== "" && !v.includes("${secret:"))
+      .map(([k]) => k);
+  const committedNote = (dryRun: boolean): void => {
+    const names = [...literal(opts.envOverrides), ...literal(opts.headers)];
+    if (!project || names.length === 0) return;
+    printErr(
+      `Note: ${displaySafe(bundlesPath)} is usually committed with the repo, and ${names.join(", ")} ${
+        dryRun ? "would be" : names.length === 1 ? "was" : "were"
+      } written to it in plain text. For a credential, store it with \`yaw-mcp secrets set NAME\` and pass '\${secret:NAME}' instead.`,
+    );
+  };
+  const tombstoneNote = (dryRun: boolean, ns: string): string =>
+    `Note: "${ns}" was turned off in ${displaySafe(bundlesPath)} ("disabled": true); this add ${
+      dryRun ? "would turn" : "turned"
+    } it back into a server.`;
+
   if (opts.dryRun) {
     // The preview must describe the run it previews: the real run can
     // REFUSE (a namespace collision with a different server) or KEEP an
@@ -1131,14 +1188,11 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
     // the real write path's resolution logic, so the two cannot drift.
     let preview: Awaited<ReturnType<typeof previewUpsertUserBundle>>;
     try {
-      preview = await previewUpsertUserBundle(entry, { home, origin });
+      preview = await previewUpsertUserBundle(entry, upsertOpts);
     } catch (e) {
       // Same unreadable-file failure the real run surfaces -- including its
       // de-duplicated path (see nameBundlesFileOnce).
-      return refuse(
-        1,
-        `yaw-mcp add: ${nameBundlesFileOnce((e as Error).message, localBundlesPath(userConfigDir(home)))}`,
-      );
+      return refuse(1, `yaw-mcp add: ${nameBundlesFileOnce((e as Error).message, bundlesPath)}`);
     }
     // The same read diagnostics the real run prints (see readRawUserBundles):
     // a preview that hid them described a quieter run than the real one.
@@ -1159,7 +1213,8 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
     // explicit `"isActive": false` the add does NOT re-enable. Previewing the
     // input described a file the run would never produce.
     const previewEntry = preview.entry;
-    const previewPath = localBundlesPath(userConfigDir(home));
+    const previewPath = bundlesPath;
+    if (preview.tombstoneCleared) printErr(tombstoneNote(true, previewNamespace));
     if (preview.launchChanged) {
       printErr(
         `Note: this would CHANGE the entry's launch command:\n${renderLaunchChange(preview.launchChanged)}\nIf the existing entry is a different server you meant to keep, remove/re-add via the app or edit bundles.json instead.`,
@@ -1213,11 +1268,22 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
       // would make the server loadable when it would not.
       if (previewEntry.isActive === false) {
         print(
-          `Note: this entry is "isActive": false, so it would stay disabled and NOT load. Run \`yaw-mcp enable ${previewEntry.namespace}\` to turn it on.`,
+          `Note: this entry is "isActive": false, so it would stay disabled and NOT load. Run \`yaw-mcp enable ${previewEntry.namespace}${projectFlag}\` to turn it on.`,
         );
       }
     }
+    if (project) {
+      // The trust outcome the real run would report, from the bytes on disk
+      // now: the write re-grants only a file that is trusted as it stands.
+      printErr(
+        (await bytesAreTrusted(bundlesPath, home))
+          ? `Note: ${displaySafe(bundlesPath)} is trusted, so the new contents would be trusted too.`
+          : `Note: ${displaySafe(bundlesPath)} is not trusted on this machine, so it would not load until you run yaw-mcp trust.`,
+      );
+      committedNote(true);
+    }
     await printPostWriteNotes(printErr, {
+      project,
       ambientOnly: ambientOnlyKeys(server.requiredEnvKeys, previewEntry, env),
       optional: {
         ambient: ambientOnlyKeys(server.optionalEnvKeys, previewEntry, env),
@@ -1238,8 +1304,17 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
 
   let res: Awaited<ReturnType<typeof upsertUserBundle>>;
   try {
-    res = await upsertUserBundle(entry, { home, origin });
+    res = await upsertUserBundle(entry, upsertOpts);
   } catch (e) {
+    // The one rejection that comes AFTER the write (a --project add whose
+    // re-grant failed): its message says the file was written and is
+    // untrusted now, and the result names the file as written.
+    if (e instanceof ProjectRegrantError) {
+      const message = `yaw-mcp add: ${displaySafe(e.message)}`;
+      printErr(message);
+      if (opts.json) print(addJsonFailure(message, 1));
+      return { exitCode: 1, written: [e.path] };
+    }
     // The collision refusal quotes the STORED entry's name and slug -- fields
     // out of bundles.json -- so it is re-rendered through displaySafe rather
     // than printed as the Error's verbatim message.
@@ -1251,7 +1326,7 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
     const msg =
       e instanceof BundleCollisionError
         ? formatBundleCollision(e.collision, displaySafe)
-        : nameBundlesFileOnce((e as Error).message, localBundlesPath(userConfigDir(home)));
+        : nameBundlesFileOnce((e as Error).message, bundlesPath);
     return refuse(1, `yaw-mcp add: ${msg}`);
   }
   // Read diagnostics first, before the success line they qualify -- an
@@ -1277,11 +1352,19 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
     );
   }
   if (res.droppedEnvKeys) printErr(droppedEnvNote(res.droppedEnvKeys, false));
+  if (res.tombstoneCleared) printErr(tombstoneNote(false, finalNamespace));
 
   if (opts.json) {
     print(
       JSON.stringify(
-        { ok: true, namespace: finalNamespace, path: res.path, replaced: res.replaced, entry: jsonEntry(written) },
+        {
+          ok: true,
+          namespace: finalNamespace,
+          path: res.path,
+          replaced: res.replaced,
+          ...(res.projectTrust ? { projectTrust: res.projectTrust } : {}),
+          entry: jsonEntry(written),
+        },
         null,
         2,
       ),
@@ -1300,12 +1383,20 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
     // suspect the file. Name the verb that turns it on.
     if (written.isActive === false) {
       print(
-        `Note: this entry is "isActive": false, so it stays disabled and will NOT load. Run \`yaw-mcp enable ${finalNamespace}\` to turn it on.`,
+        `Note: this entry is "isActive": false, so it stays disabled and will NOT load. Run \`yaw-mcp enable ${finalNamespace}${projectFlag}\` to turn it on.`,
       );
-    } else {
+    } else if (res.projectTrust !== "untrusted") {
       print("A running yaw-mcp picks it up on its next mcp_connect_* call -- no client restart.");
     }
   }
+  // The same two lines `add --git --project` prints: a project write never
+  // widens trust, so it says which side of the gate the new bytes are on.
+  if (res.projectTrust === "regranted") {
+    printErr(`Note: ${res.path} was trusted before this edit, so the new contents are trusted too.`);
+  } else if (res.projectTrust === "untrusted") {
+    printErr(`Note: ${res.path} is not trusted on this machine, so it does not load until you run yaw-mcp trust.`);
+  }
+  committedNote(false);
 
   // Required keys that passed the gate but landed on disk EMPTY (the value
   // came from the ambient shell, not --env), the optional keys seeded empty,
@@ -1327,6 +1418,7 @@ async function runAddDirect(opts: AddCommandOptions): Promise<AddCommandResult> 
     appData,
     env,
     dryRun: false,
+    project,
   });
   return { exitCode: 0, written: [res.path] };
 }
@@ -1402,13 +1494,13 @@ function secretsSetRemedy(names: string[]): string {
 }
 
 /** What to do about a start check that failed. A locked or missing vault is
- *  fixed in the vault, not in the entry's env. `projectFile`: the entry went
- *  into that project bundles.json, which `yaw-mcp set` never edits. */
+ *  fixed in the vault, not in the entry's env. `project`: the entry went
+ *  into the project bundles.json, which `yaw-mcp set` edits with --project. */
 function startRemedy(
   started: { ok: false; error: string } | { ok: true } | null,
   namespace: string,
   missingSecrets: string[],
-  projectFile?: string,
+  project = false,
 ): string {
   if (missingSecrets.length > 0) {
     return `Store ${missingSecrets.length === 1 ? "its secret" : "its secrets"} with ${secretsSetRemedy(missingSecrets)}, then check with yaw-mcp doctor.`;
@@ -1416,8 +1508,7 @@ function startRemedy(
   if (started !== null && !started.ok && started.error.startsWith("vault locked:")) {
     return `${lockedVaultRemedy("where yaw-mcp runs (the passphrase that unlocks your vault)")}, then check with yaw-mcp doctor.`;
   }
-  const how = projectFile !== undefined ? `edit ${projectFile} by hand` : `yaw-mcp set ${namespace} env.KEY ...`;
-  return `Set its env (${how}) and check with yaw-mcp doctor.`;
+  return `Set its env (yaw-mcp set ${namespace} env.KEY ...${project ? " --project" : ""}) and check with yaw-mcp doctor.`;
 }
 
 /** A start-check failure cut to the part a reader acts on, safe to print. */
@@ -1595,12 +1686,10 @@ async function runAddGit(opts: AddCommandOptions, spec: GitSpec): Promise<AddCom
   }
   const upsertOpts = { home, origin: "custom" as const, ...(configDir ? { configDir } : {}) };
   const bundlesPath = localBundlesPath(configDir ?? userConfigDir(home));
-  // The remedies below name the file this add writes. `remove` and `set` only
-  // ever edit the user's own file, so for the project file the removal is a
-  // hand edit, and `add` and `update` reach it with --project.
+  // The remedies below name the file this add writes: every verb that edits
+  // one reaches the project file with --project.
   const projectFlag = opts.project ? " --project" : "";
-  const removeRemedy = (ns: string): string =>
-    opts.project ? `delete its entry from ${bundlesPath} by hand` : `yaw-mcp remove ${ns}`;
+  const removeRemedy = (ns: string): string => `yaw-mcp remove ${ns}${projectFlag}`;
   // A refusal past this point comes AFTER the build, and the entry that would
   // have pinned it is not written. A build this add made is deleted again
   // unless some file pins it; one that was already there is not this add's to
@@ -1777,7 +1866,7 @@ async function runAddGit(opts: AddCommandOptions, spec: GitSpec): Promise<AddCom
   } else {
     if (startError !== null) {
       print(
-        `Added, but it did not start: ${startError}. ${startRemedy(started, namespace, dangling.missing, opts.project ? res.path : undefined)}`,
+        `Added, but it did not start: ${startError}. ${startRemedy(started, namespace, dangling.missing, opts.project === true)}`,
       );
     } else {
       print(`${res.replaced ? "Updated" : "Added"} "${namespace}" in ${res.path}`);
@@ -1807,7 +1896,7 @@ async function runAddGit(opts: AddCommandOptions, spec: GitSpec): Promise<AddCom
 
 // --- remove -----------------------------------------------------------------
 
-export const REMOVE_USAGE = `Usage: yaw-mcp remove <slug-or-namespace> [--force] [--keep-checkout]
+export const REMOVE_USAGE = `Usage: yaw-mcp remove <slug-or-namespace> [--force] [--keep-checkout] [--project]
 
   Remove a server from your local ~/.yaw-mcp/bundles.json. Accepts the catalog
   slug it was added with (e.g. "brave-search"), its namespace as shown by
@@ -1828,7 +1917,13 @@ export const REMOVE_USAGE = `Usage: yaw-mcp remove <slug-or-namespace> [--force]
 
   --force, -y, --yes  Skip the confirmation. Required when stdin or stdout
                       is not a TTY (there is nothing to ask on).
-  --keep-checkout     Keep a git server's builds on disk.`;
+  --keep-checkout     Keep a git server's builds on disk.
+  --project           Remove it from the project's .yaw-mcp/bundles.json (the
+                      nearest one at or above the current directory) instead
+                      of yours. A file that was trusted before the edit stays
+                      trusted. In a file that says "extends": "user" this also
+                      removes a "disabled": true entry, so your own server of
+                      that name loads again.`;
 
 export interface RemoveCommandOptions {
   target?: string;
@@ -1836,6 +1931,8 @@ export interface RemoveCommandOptions {
   force?: boolean;
   /** Leave a git server's ~/.yaw-mcp/git/<ns> in place. */
   keepCheckout?: boolean;
+  /** `--project`: edit the project's .yaw-mcp/bundles.json. */
+  project?: boolean;
   home?: string;
   cwd?: string;
   /** Environment the command runs under. Only the project-shadow check reads
@@ -1873,6 +1970,10 @@ export function parseRemoveArgs(
     }
     if (a === "--keep-checkout") {
       opts.keepCheckout = true;
+      continue;
+    }
+    if (a === "--project") {
+      opts.project = true;
       continue;
     }
     // Single dash included, not just "--": now that -y is a real flag, a
@@ -1979,7 +2080,7 @@ async function findRemovalTarget(
   candidates: string[],
   servers: unknown[] | null,
   home: string,
-  where: { cwd: string; env: NodeJS.ProcessEnv },
+  where: { cwd: string; env: NodeJS.ProcessEnv; path: string },
 ): Promise<RemovalTarget | null> {
   if (servers === null) return null;
   for (const ns of candidates) {
@@ -2015,9 +2116,10 @@ async function findRemovalTarget(
 async function checkoutPlan(
   ns: string,
   home: string,
-  where: { cwd: string; env: NodeJS.ProcessEnv },
+  where: { cwd: string; env: NodeJS.ProcessEnv; path: string },
 ): Promise<NonNullable<RemovalTarget["checkout"]>> {
-  const plan = await planGitRemoval(ns, home, localBundlesPath(userConfigDir(home)), where);
+  // `where.path` is the file losing its entry: the user's, or the project's.
+  const plan = await planGitRemoval(ns, home, where.path, { cwd: where.cwd, env: where.env });
   return {
     dir: gitCheckoutDir(ns, home),
     deletes: plan.deletes.map((d) => d.sha12),
@@ -2112,6 +2214,19 @@ function printRemovalPreview(print: (s?: string) => void, path: string, t: Remov
   print("");
 }
 
+/** The namespace of the entry in the project bundles.json at `path` that
+ *  one of `candidates` (or a stored slug / name equal to `target`) names, or
+ *  null. Read raw: it only words a hint, and the caller neuters what it
+ *  prints. */
+async function projectFileDefining(path: string, candidates: string[], target: string): Promise<string | null> {
+  const servers = await readRawServers(path);
+  if (servers === null) return null;
+  for (const ns of new Set([...candidates, ...namespacesForStoredIdentity(target, servers)])) {
+    if (servers.some((s) => (s as { namespace?: unknown } | null)?.namespace === ns)) return ns;
+  }
+  return null;
+}
+
 export async function runRemove(opts: RemoveCommandOptions): Promise<AddCommandResult> {
   const out = opts.out ?? createStreamWriter(process.stdout);
   const err = opts.err ?? createStreamWriter(process.stderr);
@@ -2144,7 +2259,13 @@ export async function runRemove(opts: RemoveCommandOptions): Promise<AddCommandR
   // between this read and the write, which is why the write path re-reads and
   // re-matches; this snapshot only decides what to SHOW and which namespaces
   // to try.
-  const path = localBundlesPath(userConfigDir(home));
+  const target = await resolveProjectBundlesTarget(opts.project === true, home, cwd, env);
+  if ("error" in target) {
+    printErr(`yaw-mcp remove: ${displaySafe(target.error)}`);
+    return { exitCode: 1, written: [] };
+  }
+  const path = target.path;
+  const project = target.configDir !== undefined;
   const rawServers = await readRawServers(path);
   const byIdentity = namespacesForStoredIdentity(opts.target, rawServers);
   const candidates = [...new Set([opts.target, ...byIdentity, deriveNamespace(opts.target)])];
@@ -2178,7 +2299,7 @@ export async function runRemove(opts: RemoveCommandOptions): Promise<AddCommandR
   // user's own, the write below re-reads it anyway, and the worst case of a
   // concurrent edit is an entry `yaw-mcp add` puts straight back.
   if (!opts.force) {
-    const doomed = await findRemovalTarget(candidates, rawServers, home, { cwd, env });
+    const doomed = await findRemovalTarget(candidates, rawServers, home, { cwd, env, path });
     if (doomed) {
       printRemovalPreview(print, path, doomed, opts.keepCheckout === true);
       if (!isInteractivePrompt(opts)) {
@@ -2212,7 +2333,7 @@ export async function runRemove(opts: RemoveCommandOptions): Promise<AddCommandR
   const warnings = new Set<string>();
   try {
     for (const ns of candidates) {
-      res = await removeUserBundle(ns, { home });
+      res = await removeUserBundle(ns, { home, ...(project ? { configDir: target.configDir } : {}) });
       for (const w of res.warnings) warnings.add(w);
       if (res.removed) {
         matched = ns;
@@ -2220,6 +2341,12 @@ export async function runRemove(opts: RemoveCommandOptions): Promise<AddCommandR
       }
     }
   } catch (e) {
+    // The one rejection that comes after the write: the entry is gone and
+    // the project file is untrusted now, which the message says.
+    if (e instanceof ProjectRegrantError) {
+      printErr(`yaw-mcp remove: ${displaySafe(e.message)}`);
+      return { exitCode: 1, written: [e.path] };
+    }
     // Same writer, same message, same de-duplication -- `remove` reaches
     // readRawUserBundles through removeUserBundle.
     printErr(`yaw-mcp remove: ${nameBundlesFileOnce((e as Error).message, path)}`);
@@ -2235,13 +2362,18 @@ export async function runRemove(opts: RemoveCommandOptions): Promise<AddCommandR
     // so a `res?.path ?? "bundles.json"` fallback could never fire and only
     // documented an outcome that does not exist.
     print(`yaw-mcp remove: no server matching "${opts.target}" in ${path} (nothing to do).`);
-    // `list` reads the project-local bundles.json when present (it overrides
-    // user-global), but `remove` only manages user-global -- so a server the
-    // user just saw in `list` can be "not found" here. Explain when that's why.
-    const shadow = await findShadowingProjectBundles(cwd, home, env).catch(() => null);
-    if (shadow) {
+    // `list` reads the project-local bundles.json when present, but a bare
+    // `remove` edits the user-global file -- so a server the user just saw in
+    // `list` can be "not found" here. Say which flag reaches it.
+    // Trust-aware, like every shadow note: a project file the loader ignores
+    // is not what `list` showed, so it gets no mention.
+    const inEffect = project ? null : await findShadowingProjectBundles(cwd, home, env).catch(() => null);
+    if (inEffect) {
+      const there = await projectFileDefining(inEffect, candidates, opts.target).catch(() => null);
       printErr(
-        `Note: a project-local ${displaySafe(shadow)} is in effect; \`remove\` only manages your user-global bundles.json, so a server defined there must be removed from that file directly.`,
+        there
+          ? `Note: "${displaySafe(there)}" is defined in the project-local ${displaySafe(inEffect)}; re-run with --project to remove it there.`
+          : `Note: a project-local ${displaySafe(inEffect)} is in effect; \`remove\` edits your user-global bundles.json unless you pass --project.`,
       );
     }
     return { exitCode: 0, written: [] };
@@ -2295,12 +2427,39 @@ export async function runRemove(opts: RemoveCommandOptions): Promise<AddCommandR
     }
   }
 
+  if (project) {
+    if (res.projectTrust === "regranted") {
+      printErr(`Note: ${res.path} was trusted before this edit, so the new contents are trusted too.`);
+    } else if (res.projectTrust === "untrusted") {
+      printErr(`Note: ${res.path} is not trusted on this machine, so it does not load until you run yaw-mcp trust.`);
+    }
+    // Under `"extends": "user"` the entry just removed was the only thing
+    // standing in front of the user's own server of that name -- whether it
+    // replaced it or turned it off.
+    const after = readBundlesServersSync(res.path);
+    const stillNamed =
+      after.kind === "ok" && after.servers.some((s) => (s as { namespace?: unknown } | null)?.namespace === matched);
+    if (after.kind === "ok" && after.extends === "user" && !stillNamed) {
+      const mine = await readRawServers(localBundlesPath(userConfigDir(home)));
+      if (mine?.some((s) => (s as { namespace?: unknown } | null)?.namespace === matched)) {
+        printErr(
+          `Note: your user-global "${matched}" now loads in this project (${displaySafe(res.path)} extends your user-global bundles.json).`,
+        );
+      }
+    }
+    return { exitCode: 0, written: [res.path] };
+  }
+
   // Honest warning: a project-local bundles.json shadows the user-global file,
   // so the server may keep loading from there even after this removal.
-  const shadow = await findShadowingProjectBundles(cwd, home, env).catch(() => null);
-  if (shadow) {
+  const shadow = await projectShadowFor(matched, cwd, home, env).catch(() => null);
+  if (shadow?.kind === "replace") {
     printErr(
-      `Note: ${displaySafe(shadow)} shadows your user-global bundles.json; a server defined there is unaffected by this removal.`,
+      `Note: ${displaySafe(shadow.path)} shadows your user-global bundles.json; a server defined there is unaffected by this removal.`,
+    );
+  } else if (shadow?.kind === "override") {
+    printErr(
+      `Note: ${displaySafe(shadow.path)} defines its own "${matched}", which keeps loading in that project. Remove it there with \`yaw-mcp remove ${matched} --project\`.`,
     );
   }
   return { exitCode: 0, written: [res.path] };
@@ -2313,6 +2472,9 @@ export const LIST_USAGE = `Usage: yaw-mcp list [--json]
   List the MCP servers yaw-mcp loads locally from bundles.json (the
   project-local file wins over user-global), with the compliance grade
   \`yaw-mcp audit\` last cached for each. --json for machine output.
+  When the project file says "extends": "user" the two files are merged,
+  and a SOURCE column (\`source\` in --json) says which file each server
+  came from.
   Env vars appear as \`envKeys\` -- key NAMES only, never the stored
   values (same posture as \`add --json\`).
 
@@ -2474,11 +2636,16 @@ export async function runList(opts: ListCommandOptions): Promise<AddCommandResul
     // a current one; entries audited before suiteVersion existed surface
     // timestamp only.
     const rawEnvKeys = await rawEnvKeysByNamespace(loaded.path, home);
+    // Under `"extends": "user"` an inherited server's raw entry is in the
+    // user-global file, so its keys are read from there.
+    const userEnvKeys = loaded.extends ? await rawEnvKeysByNamespace(loaded.userPath ?? null, home) : rawEnvKeys;
     const jsonServers = graded.map((s) => {
       const entry = jsonEntry(s);
+      const source = loaded.sources?.[s.namespace];
+      if (source !== undefined) entry.source = source;
       // `graded` is the validated list in file order, so shifting pairs each
       // entry with its own raw keys even when the namespace is duplicated.
-      const keys = rawEnvKeys.get(s.namespace)?.shift();
+      const keys = (source === "user" ? userEnvKeys : rawEnvKeys).get(s.namespace)?.shift();
       if (keys !== undefined && keys.length > 0) entry.envKeys = keys;
       const cached = cachedGrade(s.namespace);
       if (cached) {
@@ -2487,7 +2654,19 @@ export async function runList(opts: ListCommandOptions): Promise<AddCommandResul
       }
       return entry;
     });
-    print(JSON.stringify({ path: loaded.path, servers: jsonServers, warnings: loaded.warnings }, null, 2));
+    print(
+      JSON.stringify(
+        {
+          path: loaded.path,
+          // Only for a layered load: the flag, and the second file merged in.
+          ...(loaded.extends ? { extends: loaded.extends, userPath: loaded.userPath } : {}),
+          servers: jsonServers,
+          warnings: loaded.warnings,
+        },
+        null,
+        2,
+      ),
+    );
     // Same code the text path returns below. The document is still emitted --
     // `warnings` is where a --json consumer reads what is wrong -- but the two
     // surfaces must not disagree about whether this run succeeded.
@@ -2526,6 +2705,9 @@ export async function runList(opts: ListCommandOptions): Promise<AddCommandResul
   // grade instead of silently treating it as ungraded. bundles.json is a file
   // a repo can ship, so that cell carries the same untrusted-string risk as
   // NAME.
+  const sourceCol: Array<[string, (s: UpstreamServerConfig) => string]> = loaded.sources
+    ? [["SOURCE", (s) => loaded.sources?.[s.namespace] ?? "-"]]
+    : [];
   const cols: Array<[string, (s: UpstreamServerConfig) => string]> = [
     ["NAMESPACE", (s) => s.namespace],
     ["NAME", (s) => displaySafe(s.name)],
@@ -2536,6 +2718,9 @@ export async function runList(opts: ListCommandOptions): Promise<AddCommandResul
     // pin on a server the user later disabled) and showing both is what makes
     // it findable -- the pin does nothing at all until the server is enabled.
     ["STATUS", (s) => (s.isActive ? "active" : "disabled") + (s.pinned ? ", pinned" : "")],
+    // Only for a layered load ("extends": "user"), where the rows come from
+    // two files: which one this row is from.
+    ...sourceCol,
     // "-" for never-audited, matching the GRADE column this ported from.
     // LAUNCH stays last: it's the only variable-width cell, so anything after
     // it would be ragged.
@@ -2557,6 +2742,11 @@ export async function runList(opts: ListCommandOptions): Promise<AddCommandResul
       .trimEnd();
   print(fmt(cols.map(([h]) => h)));
   for (const r of rows) print(fmt(cols.map(([, get]) => get(r))));
-  if (loaded.path) print(`\n${servers.length} server${servers.length === 1 ? "" : "s"} in ${loaded.path}`);
+  if (loaded.path && loaded.sources) {
+    const mine = servers.filter((s) => loaded.sources?.[s.namespace] === "user").length;
+    print(
+      `\n${servers.length} server${servers.length === 1 ? "" : "s"}: ${servers.length - mine} from ${loaded.path}, ${mine} inherited from ${loaded.userPath} ("extends": "user")`,
+    );
+  } else if (loaded.path) print(`\n${servers.length} server${servers.length === 1 ? "" : "s"} in ${loaded.path}`);
   return { exitCode: 0, written: [] };
 }

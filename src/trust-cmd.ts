@@ -42,7 +42,7 @@ import {
   parseGitSpec,
   recordGitPin,
 } from "./git-source.js";
-import { localBundlesPath, previewBundlesContent, probeProjectTrust } from "./local-bundles.js";
+import { localBundlesPath, previewEffectiveBundles, probeProjectTrust } from "./local-bundles.js";
 import { createStreamWriter } from "./logger.js";
 import { isRegistrySpec, launcherBasename, specConstraint } from "./oam-spawn.js";
 import { CONFIG_DIRNAME, findProjectConfigDir, untrustedProjectDirReason } from "./paths.js";
@@ -87,6 +87,11 @@ export const TRUST_USAGE = `Usage: yaw-mcp trust [--yes]
   unversioned package can change without any edit to bundles.json.
 
   Your own ~/.yaw-mcp/bundles.json is never gated by this command.
+
+  A project file that says "extends": "user" is layered over your own file
+  instead of replacing it. The review then shows the merged set: each row is
+  marked [project] or [user], and every server of yours the file replaces or
+  removes ("disabled": true) is named. Only the [project] rows are approved.
 
   When the approved file pins a git server that is not built on this
   machine, a terminal run offers to build it. With --yes (which a run with
@@ -316,7 +321,11 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
   // DOES commit the loader to the project location and shadow the
   // user-global file (see loadLocalBundles), so it silently deletes the
   // user's real server list.
-  const preview = previewBundlesContent(path, raw, home);
+  //
+  // The EFFECTIVE set: for a file that says `"extends": "user"` this is the
+  // loader's own merge with the user-global file, so the review shows what
+  // would load -- including which of the user's servers it replaces or drops.
+  const preview = await previewEffectiveBundles(path, raw, home);
   if (!preview.ok) {
     printErr(`yaw-mcp trust: ${displaySafe(path)} is not a usable bundles.json, so there is nothing to review:`);
     for (const w of preview.warnings) printErr(`  ! ${displaySafe(w)}`);
@@ -331,14 +340,26 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
   // there was more to read. Same defence as the control-byte neutering
   // further down: whatever the user is attesting to has to be legible AT the
   // decision point.
-  const serverCount = preview.servers.length;
+  //
+  // Under `extends` it counts the PROJECT's rows only: those are what this
+  // approval covers. Inherited rows are the user's own file, never pinned.
+  const own = preview.projectServers;
+  const serverCount = own.length;
+  const inherited = preview.extends ? preview.servers.filter((s) => preview.sources?.[s.namespace] === "user") : [];
+  const replacedByNs = new Map(preview.overridden.map((u) => [u.namespace, u]));
+  const removedByNs = new Map(preview.tombstoned.map((u) => [u.namespace, u]));
   print("");
   print(`  Project file: ${displaySafe(path)}`);
   print(`  SHA-256:      ${probe.sha256}`);
   print(
     `  Status:       ${probe.status === "changed" ? "CHANGED since you approved it" : probe.status === "store-unreadable" ? `trust store unreadable (${displaySafe(probe.storePath)})` : "never approved"}`,
   );
-  print(`  Servers:      ${serverCount}`);
+  if (preview.extends) {
+    print(`  Extends:      user (merged with your ${displaySafe(preview.userPath ?? "")})`);
+    print(`  Servers:      ${serverCount} in this file, plus ${inherited.length} inherited from your own file`);
+  } else {
+    print(`  Servers:      ${serverCount}`);
+  }
   if (probe.bypassed) {
     // The user reviewing argv deserves to know the gate they are feeding is
     // currently switched off -- what they approve here only starts to matter
@@ -348,7 +369,10 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
     );
   }
   print("");
-  if (serverCount === 0) {
+  if (serverCount === 0 && preview.extends) {
+    print("  This file defines no servers of its own, so approving it adds nothing;");
+    print("  your user-global servers keep loading.");
+  } else if (serverCount === 0) {
     print("  This file defines no servers, so approving it spawns nothing. It");
     print("  WILL still take precedence over your user-global bundles.json,");
     print("  which means yaw-mcp would load no servers at all in this project.");
@@ -357,9 +381,17 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
     print("  time an MCP client starts in this project:");
     print("");
     let n = 0;
-    for (const s of preview.servers) {
+    for (const s of own) {
       n += 1;
-      print(`    ${n}. ${s.namespace}${s.isActive ? "" : "  (inactive)"}`);
+      // The tag says which file the row is from; a row that takes over one of
+      // the user's own servers says so, with the launch it displaces.
+      const replaced = replacedByNs.get(s.namespace);
+      const tag = !preview.extends
+        ? ""
+        : replaced
+          ? `  [project] REPLACES your user-global "${s.namespace}" (was: ${renderLaunch(replaced, home)})`
+          : "  [project]";
+      print(`    ${n}. ${s.namespace}${s.isActive ? "" : "  (inactive)"}${tag}`);
       const launch = renderLaunch(s, home);
       print(`       ${launch}`);
       const envKeys = Object.keys(s.env ?? {});
@@ -381,6 +413,31 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
       for (const gap of pinGaps(s)) print(`       ! ${gap}`);
     }
   }
+  if (preview.extends) {
+    if (preview.tombstones.length > 0) {
+      print("");
+      print("  It also turns these servers of yours OFF while you work in this project:");
+      print("");
+      for (const ns of preview.tombstones) {
+        const gone = removedByNs.get(ns);
+        print(
+          gone
+            ? `    - ${ns}  [project] REMOVES your user-global "${ns}" (was: ${renderLaunch(gone, home)})`
+            : `    - ${ns}  [project] would remove a user-global "${ns}" (you have none)`,
+        );
+      }
+    }
+    if (inherited.length > 0) {
+      print("");
+      print("  Your own servers keep loading beside them. Inherited rows come from your");
+      print("  own file, which is not pinned.");
+      print("");
+      for (const s of inherited) {
+        print(`    - ${s.namespace}${s.isActive ? "" : "  (inactive)"}  [user] inherited, not part of this approval`);
+        print(`       ${renderLaunch(s, home)}`);
+      }
+    }
+  }
   for (const w of preview.warnings) print(`    ! ${displaySafe(w)}`);
   print("");
 
@@ -394,9 +451,10 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
     // Repeat the count in the question itself: this line is the one thing
     // guaranteed to be on screen, so it is where "there were N of them"
     // has to appear.
+    const removes = preview.tombstoned.length;
     const question =
       serverCount === 0
-        ? "  Approve this file? It defines no servers. [y/N] "
+        ? `  Approve this file? It defines no servers${removes > 0 ? ` and turns off ${removes} of yours` : ""}. [y/N] `
         : `  Read ${serverCount === 1 ? "the 1 command" : `all ${serverCount} commands`} above. Approve this file? [y/N] `;
     const answer = await askYesNo(opts, question, readTrustAnswer);
     if (answer === QUESTION_CANCELLED) {
@@ -474,7 +532,9 @@ async function runTrustGrant(opts: TrustCommandOptions): Promise<TrustCommandRes
   } else {
     print("Restart your MCP client (or yaw-mcp) to load it.");
   }
-  return { exitCode: await offerGitBuild(opts, preview.servers, path, home, print, printErr) };
+  // The project's own rows only: an inherited git server is the user's, and
+  // was not part of this approval.
+  return { exitCode: await offerGitBuild(opts, own, path, home, print, printErr) };
 }
 
 /** After a grant, build the file's git entries that have no build here yet,
