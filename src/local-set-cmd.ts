@@ -30,10 +30,12 @@ import { editJsoncPath, parseJsonc } from "./jsonc.js";
 import {
   deriveNamespace,
   findShadowingProjectBundles,
+  HTTP_HEADER_NAME_RE,
   isRemoteEntry,
   jsonErrorLocation,
   localBundlesPath,
   namespacesForStoredIdentity,
+  RESERVED_HEADER_NAMES,
   STORED_TARGET_RE,
   serializeBundleWrite,
   withBundlesLock,
@@ -51,6 +53,7 @@ import type { UpstreamServerConfig } from "./types.js";
 
 export const SET_USAGE = `Usage: yaw-mcp set <slug-or-namespace> <key=value> [<key=value> ...] [flags]
        yaw-mcp set <slug-or-namespace> env.KEY --secret [--secret-name NAME] [--stdin] [--no-recovery] [flags]
+       yaw-mcp set <slug-or-namespace> headers.NAME --secret [--scheme WORD] [--secret-name NAME] [--stdin] [flags]
 
   Change per-server fields in your local ~/.yaw-mcp/bundles.json without
   hand-editing it. Only the entry you name is rewritten -- comments,
@@ -91,7 +94,20 @@ Settable keys:
                         only the reference is written.
                         Local (stdio) servers only -- a remote server spawns no
                         process, so its credentials live in "headers" and this
-                        key is refused on one.
+                        key is refused on one: use headers.NAME there.
+  headers.NAME=<value>  Set ONE HTTP header on a REMOTE server, leaving its
+                        other headers alone. \`headers.NAME=\` REMOVES that
+                        header. Replacing or clearing a stored value is
+                        confirmed exactly as for env.KEY. The name is matched
+                        without regard to case against the headers already
+                        stored, so \`headers.authorization=\` edits a stored
+                        "Authorization" rather than adding a second one. The
+                        name and value take the rules \`add --header\` applies
+                        (a header-name token, not one the MCP transport sets,
+                        no newline or NUL in the value). Remote servers only --
+                        a local server sends no headers, and this key is
+                        refused on one. For a real credential, use
+                        \`headers.NAME --secret\` below.
   env.KEY --secret      Store a credential in the encrypted vault and point
                         env.KEY at it, in one step. The value is read the way
                         \`yaw-mcp secrets set\` reads it: a no-echo prompt at
@@ -114,6 +130,19 @@ Settable keys:
                         A vault name that already exists is REPLACED
                         (confirmed on a TTY; scripted runs proceed and say
                         "Replaced"). Takes exactly this one argument.
+  headers.NAME --secret The same one step for a remote server's header: the
+                        value goes to the vault (never argv) and the header
+                        is written as the reference. Only the credential is
+                        stored, never the scheme in front of it: with
+                        --scheme Bearer the header becomes
+                        'Bearer \${secret:NAME}'; without --scheme a stored
+                        value that already starts "Bearer ", "Basic " or
+                        "Token " keeps that scheme, and anything else gets
+                        the bare '\${secret:NAME}' (right for X-Api-Key and
+                        its kind). So type the token alone at the prompt.
+                        The vault entry is named by the same three rules,
+                        e.g. \`set linear headers.Authorization --secret\`
+                        stores "linear_authorization".
 
   Every other key is refused, including namespace, command, args, url,
   transport and type: those decide which program yaw-mcp spawns as you, and
@@ -123,19 +152,22 @@ Settable keys:
 
 Flags:
   --force, -y, --yes  Skip the confirmation for an edit that destroys a stored
-                      env value -- a clear, or an overwrite. Required when
+                      env or header value -- a clear, or an overwrite. Required when
                       stdin or stdout is not a TTY. With --secret it also
                       skips the vault's replace confirmation, never the
                       vault passphrase.
-  --secret            See env.KEY --secret above.
+  --secret            See env.KEY --secret and headers.NAME --secret above.
   --secret-name NAME  The vault entry name for --secret (letters, digits,
                       "_", "." or "-").
+  --scheme WORD       With headers.NAME --secret: the auth scheme written in
+                      front of the reference (Bearer, Basic, Token, ...).
   --stdin             With --secret: read the value from stdin whole even at
                       a terminal, instead of the no-echo prompt.
   --no-recovery       With --secret, when the store creates the vault:
                       create it WITHOUT a recovery code (yaw-mcp secrets set
                       --no-recovery). Ignored when the vault exists.
-  --json              Emit the result as JSON. env values are never printed.
+  --json              Emit the result as JSON. env and header values are never
+                      printed.
                       A refused or declined confirmation emits an
                       {"ok":false,...} envelope on stderr, so a script never
                       has to read prose to tell why nothing was written.
@@ -177,6 +209,9 @@ export interface SetCommandOptions {
   secret?: boolean;
   /** `--secret-name NAME`; derived when absent (see secretNameFor). */
   secretName?: string;
+  /** `--scheme WORD`, only with `headers.NAME --secret`: the auth scheme
+   *  written in front of the `${secret:NAME}` reference. */
+  scheme?: string;
   /** `--stdin`: runSecrets's `fromStdin` -- read the value from stdin whole
    *  even at a terminal. Only with --secret. */
   fromStdin?: boolean;
@@ -223,11 +258,45 @@ export interface SetCommandResult {
   written: string[];
 }
 
+/** The two per-server fields that are a map of name -> string: a local
+ *  server's `env`, a remote server's `headers`. One assignment edits ONE key
+ *  of one of them, and every step below (the shape guards, the projection,
+ *  the destroy confirmation, the splice) is the same code for both. */
+type MapField = "env" | "headers";
+
+function isMapField(field: string): field is MapField {
+  return field === "env" || field === "headers";
+}
+
+/** `env.KEY` -> ["env", "KEY"], `headers.NAME` -> ["headers", "NAME"], else
+ *  null. The text after the prefix is returned as written, unvalidated. */
+function splitMapKey(raw: string): [MapField, string] | null {
+  if (raw.startsWith("env.")) return ["env", raw.slice(4)];
+  if (raw.startsWith("headers.")) return ["headers", raw.slice(8)];
+  return null;
+}
+
+/** Why a header name (and value, when one is given) cannot be stored, or
+ *  null. The loader's own name rule and reserved set (local-bundles.ts) and
+ *  the value rule `add --header` applies (parseHeaderFlag in
+ *  local-add-cmd.ts): a name the loader drops on every load, or a value
+ *  Node's Headers throws on, is refused while the user is still looking at
+ *  the command. */
+function headerProblem(name: string, value: string | undefined): string | null {
+  if (!HTTP_HEADER_NAME_RE.test(name)) return `${JSON.stringify(name)} is not a valid HTTP header name.`;
+  if (RESERVED_HEADER_NAMES.has(name.toLowerCase())) {
+    return `${name} is set by the MCP transport and cannot be overridden.`;
+  }
+  if (value !== undefined && /[\r\n\0]/.test(value)) return `the ${name} value contains a newline or NUL.`;
+  return null;
+}
+
 /** One requested edit, parsed but not yet applied. */
 interface Assignment {
-  /** "isActive" | "pinned" | "runtime" | "connectTimeoutMs" | "description" | "env" */
+  /** "isActive" | "pinned" | "runtime" | "connectTimeoutMs" | "description" | "env" | "headers" */
   field: string;
-  /** Present only for env: the variable name. */
+  /** Present only for env / headers: the variable or header name. For a
+   *  header it is re-spelled to the STORED name's case by locateEntry. */
   key?: string;
   /** The value to write, or undefined to CLEAR the field. */
   value?: string | number | boolean;
@@ -247,7 +316,13 @@ export function parseSetArgs(
     else if (a === "--secret") opts.secret = true;
     else if (a === "--stdin") opts.fromStdin = true;
     else if (a === "--no-recovery") opts.noRecovery = true;
-    else if (a === "--secret-name") {
+    else if (a === "--scheme") {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith("-")) {
+        return { ok: false, error: `yaw-mcp set: --scheme requires a word (Bearer, Basic, Token, ...).\n${SET_USAGE}` };
+      }
+      opts.scheme = v;
+    } else if (a === "--secret-name") {
       const v = argv[++i];
       // A following flag is a MISSING name, not a vault entry called "--json"
       // -- the rule `secrets --value` applies to the same mistake.
@@ -269,7 +344,7 @@ export function parseSetArgs(
   if (opts.assignments.length === 0) {
     return {
       ok: false,
-      error: `yaw-mcp set: nothing to set -- pass at least one key=value${opts.secret ? " (or env.KEY with --secret)" : ""}.\n${SET_USAGE}`,
+      error: `yaw-mcp set: nothing to set -- pass at least one key=value${opts.secret ? " (or env.KEY / headers.NAME with --secret)" : ""}.\n${SET_USAGE}`,
     };
   }
   // Checked HERE, before any prompt, as well as in runSet (the backstop for
@@ -294,24 +369,39 @@ function checkSecretArgs(opts: SetCommandOptions): string | null {
   if (opts.noRecovery && !opts.secret) {
     return "yaw-mcp set: --no-recovery only applies with --secret (it is about the vault the secret is stored in).";
   }
+  if (opts.scheme !== undefined && !opts.secret) {
+    return "yaw-mcp set: --scheme only applies with headers.NAME --secret -- a plain header takes its scheme in the value (headers.NAME='Bearer <value>').";
+  }
   if (!opts.secret) return null;
   const assignments = opts.assignments ?? [];
   if (assignments.length !== 1) {
-    return `yaw-mcp set: --secret takes exactly one env.KEY (got ${assignments.length} ${assignments.length === 1 ? "argument" : "arguments"}) -- set other fields in a separate run.`;
+    return `yaw-mcp set: --secret takes exactly one env.KEY or headers.NAME (got ${assignments.length} ${assignments.length === 1 ? "argument" : "arguments"}) -- set other fields in a separate run.`;
   }
   const raw = assignments[0];
-  if (!raw.startsWith("env.")) {
-    // header.NAME is not offered: `set` has no header path at all (a remote
-    // server's headers go through `add --header`), see the remote refusal in
-    // runSet.
-    return `yaw-mcp set: --secret applies to an env.KEY only (got "${raw}").`;
+  const split = splitMapKey(raw);
+  if (split === null) {
+    return `yaw-mcp set: --secret applies to an env.KEY or a headers.NAME only (got "${raw}").`;
   }
   if (raw.includes("=")) {
     return `yaw-mcp set: --secret reads the value from a prompt or stdin, never from the command line -- pass "${raw.slice(0, raw.indexOf("="))}" without "=<value>".`;
   }
-  const key = raw.slice(4);
-  if (!ENV_KEY_RE.test(key)) {
+  const [field, key] = split;
+  if (field === "env" && !ENV_KEY_RE.test(key)) {
     return `yaw-mcp set: "${key}" is not a valid environment variable name (letters, digits and underscores, not starting with a digit).`;
+  }
+  if (field === "headers") {
+    const problem = headerProblem(key, undefined);
+    if (problem !== null) return `yaw-mcp set: ${problem}`;
+  }
+  if (opts.scheme !== undefined) {
+    if (field !== "headers") {
+      return "yaw-mcp set: --scheme only applies with headers.NAME --secret -- an env value has no auth scheme.";
+    }
+    // One token, as RFC 7235 spells an auth scheme: anything else (a space, a
+    // newline) would be written into the header in front of the reference.
+    if (!/^[A-Za-z][A-Za-z0-9._~+-]*$/.test(opts.scheme)) {
+      return `yaw-mcp set: invalid --scheme "${opts.scheme}" -- one word, such as Bearer, Basic or Token.`;
+    }
   }
   if (opts.secretName !== undefined && !SECRET_NAME_RE.test(opts.secretName)) {
     return `yaw-mcp set: invalid secret name "${opts.secretName}" -- use letters, digits, "_", "." or "-" only.`;
@@ -332,7 +422,12 @@ const WHOLE_SECRET_REF_RE = new RegExp(`^${SECRET_REF_RE.source}$`);
  *  same key differently after a sibling was added. Null when the derived
  *  name is not a valid vault name (a hand-written namespace can carry
  *  anything) -- the caller asks for --secret-name. */
-function secretNameFor(explicit: string | undefined, stored: unknown, namespace: string, key: string): string | null {
+export function secretNameFor(
+  explicit: string | undefined,
+  stored: unknown,
+  namespace: string,
+  key: string,
+): string | null {
   if (explicit !== undefined) return explicit;
   if (typeof stored === "string") {
     const m = WHOLE_SECRET_REF_RE.exec(stored);
@@ -348,7 +443,13 @@ function secretNameFor(explicit: string | undefined, stored: unknown, namespace:
  *  "a_b" + KEY C and "a" + KEY B_C, lowercase to the same name -- and a
  *  scripted replace proceeds without asking, so storing under a derived name
  *  something else points at would silently swap that credential too. */
-function otherReferences(rawText: string, ref: string, namespace: string, key: string): string[] {
+function otherReferences(
+  rawText: string,
+  ref: string,
+  namespace: string,
+  key: string,
+  ownField: MapField = "env",
+): string[] {
   let servers: unknown;
   try {
     servers = (parseJsonc(rawText) as { servers?: unknown } | null)?.servers;
@@ -367,7 +468,9 @@ function otherReferences(rawText: string, ref: string, namespace: string, key: s
       const map = (s as Record<string, unknown>)[field];
       if (!map || typeof map !== "object" || Array.isArray(map)) continue;
       for (const [k, v] of Object.entries(map)) {
-        if (field === "env" && ns === namespace && k === key) continue;
+        // The key being written is not "another" reference -- and it is THIS
+        // field's key: env.TOKEN and a header named TOKEN are two places.
+        if (field === ownField && ns === namespace && k === key) continue;
         if (typeof v === "string" && v.includes(ref)) found.push(`${ns} ${label}${k}`);
       }
     }
@@ -436,10 +539,22 @@ function parseAssignment(raw: string): { ok: true; value: Assignment } | { ok: f
     return { ok: true, value: { field: "env", key: name, value: trimmed === "" ? undefined : trimmed, raw } };
   }
 
+  if (key.startsWith("headers.")) {
+    const name = key.slice(8);
+    if (name === "") return { ok: false, error: `yaw-mcp set: "${raw}" names no header.` };
+    // Trimmed, and a blank CLEARS, as for env: `add --header` refuses a blank
+    // value because it has no other meaning there; here it is the one way to
+    // take a header back out.
+    const trimmed = text.trim();
+    const problem = headerProblem(name, trimmed === "" ? undefined : trimmed);
+    if (problem !== null) return { ok: false, error: `yaw-mcp set: ${problem}` };
+    return { ok: true, value: { field: "headers", key: name, value: trimmed === "" ? undefined : trimmed, raw } };
+  }
+
   if (!SETTABLE_SCALARS.has(key)) {
     return {
       ok: false,
-      error: `yaw-mcp set: "${key}" is not settable. Settable: isActive, pinned, runtime, connectTimeoutMs, description, env.KEY.`,
+      error: `yaw-mcp set: "${key}" is not settable. Settable: isActive, pinned, runtime, connectTimeoutMs, description, env.KEY, headers.NAME.`,
     };
   }
 
@@ -566,7 +681,7 @@ export async function runSet(opts: SetCommandOptions): Promise<SetCommandResult>
   if (!pre.ok) return pre.result;
   const preProjected = projectEnv(ctx, pre, assignments);
   if (!preProjected.ok) return preProjected.result;
-  const refused = await confirmDestructive(opts, ctx, pre, preProjected.env, assignments);
+  const refused = await confirmDestructive(opts, ctx, pre, preProjected.maps, assignments);
   if (refused) return refused;
 
   // Both serializers the write-path header in local-bundles.ts names: the
@@ -584,11 +699,14 @@ export async function runSet(opts: SetCommandOptions): Promise<SetCommandResult>
       // If another writer changed a targeted env value since, refuse rather
       // than overwrite a value this run never looked at -- compared by JSON text, as
       // runSetSecret does, since a non-string value is a fresh object per parse.
-      const changedKeys = [...new Set(assignments.filter((a) => a.field === "env").map((a) => a.key as string))].filter(
-        (key) => JSON.stringify(loc.originalEnv[key]) !== JSON.stringify(pre.originalEnv[key]),
-      );
+      const changedKeys = [
+        ...new Set(assignments.filter((a) => isMapField(a.field)).map((a) => `${a.field}.${a.key as string}`)),
+      ].filter((label) => {
+        const [field, key] = splitMapKey(label) as [MapField, string];
+        return JSON.stringify(storedMap(loc, field)[key]) !== JSON.stringify(storedMap(pre, field)[key]);
+      });
       if (changedKeys.length > 0) {
-        const what = changedKeys.map((k) => `env.${k}`).join(", ");
+        const what = changedKeys.join(", ");
         const error = `${what} on "${pre.namespace}" changed in ${path} since it was read -- nothing was written; re-run to apply.`;
         if (opts.json) printErr(JSON.stringify({ ok: false, error, path, namespace: pre.namespace }));
         else printErr(`yaw-mcp ${verb}: ${error}`);
@@ -623,6 +741,13 @@ interface LocatedEntry {
   namespace: string;
   /** PROTOTYPE-LESS copy of the entry's env -- see the note where it is built. */
   originalEnv: Record<string, unknown>;
+  /** The same for the entry's headers, prototype-less for the same reason. */
+  originalHeaders: Record<string, unknown>;
+}
+
+/** The stored map an env / headers assignment edits. */
+function storedMap(loc: LocatedEntry, field: MapField): Record<string, unknown> {
+  return field === "env" ? loc.originalEnv : loc.originalHeaders;
 }
 
 type Refused = { ok: false; result: SetCommandResult };
@@ -762,8 +887,32 @@ async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<
     const targeted = envAssignments.map((a) => `env.${a.key}`).join(", ");
     printErr(`yaw-mcp ${verb}: "${namespace}" is a remote server, so ${targeted} would never be read.`);
     printErr(
-      `  A remote server spawns no process: its credentials travel in "headers". Re-add it with \`yaw-mcp add ${namespace} --url <url> --header 'Name: value'\`, or edit "headers" in ${path} by hand.`,
+      `  A remote server spawns no process: its credentials travel in "headers". Set one with \`yaw-mcp set ${namespace} headers.NAME=<value>\`, or keep it in the vault with \`yaw-mcp set ${namespace} headers.NAME --secret\`.`,
     );
+    return refuse(1);
+  }
+
+  // The mirror image: a LOCAL (stdio) entry sends no headers -- upstream.ts
+  // reads `headers` only when it opens a remote transport -- so a header
+  // written onto one would be reported as set and reach nothing.
+  const headerAssignments = assignments.filter((a) => a.field === "headers");
+  if (headerAssignments.length > 0 && !isRemoteEntry(entry as Partial<UpstreamServerConfig>)) {
+    const targeted = headerAssignments.map((a) => `headers.${a.key}`).join(", ");
+    printErr(`yaw-mcp ${verb}: "${namespace}" is a local (stdio) server, so ${targeted} would never be sent.`);
+    printErr(
+      `  A local server takes its credentials from its environment: use \`yaw-mcp set ${namespace} env.KEY=<value>\`, or \`yaw-mcp set ${namespace} env.KEY --secret\` to keep one in the vault.`,
+    );
+    return refuse(1);
+  }
+  const headersIsMap =
+    entry.headers === undefined ||
+    (typeof entry.headers === "object" && entry.headers !== null && !Array.isArray(entry.headers));
+  if (!headersIsMap && headerAssignments.length > 0) {
+    const targeted = headerAssignments.map((a) => `headers.${a.key}`).join(", ");
+    printErr(
+      `yaw-mcp ${verb}: "${namespace}" in ${path} has a "headers" that is ${describeFieldShape(entry.headers)}, not an object of "Name": "value" pairs.`,
+    );
+    printErr(`  Fix that field by hand (or delete it), then re-run to set ${targeted}.`);
     return refuse(1);
   }
 
@@ -800,7 +949,21 @@ async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<
     Object.create(null),
     (entry.env as Record<string, unknown> | undefined) ?? {},
   );
-  return { ok: true, rawText, idx, entry, namespace, originalEnv };
+  const originalHeaders: Record<string, unknown> = Object.assign(
+    Object.create(null),
+    headersIsMap ? ((entry.headers as Record<string, unknown> | undefined) ?? {}) : {},
+  );
+  // A header name is case-insensitive on the wire, and the stored map is not:
+  // `headers.authorization=x` beside a stored "Authorization" would write a
+  // SECOND key, and which of the two the transport sends is its business. So
+  // an assignment is re-spelled to the stored name when one matches without
+  // regard to case. Idempotent, which matters: every run locates twice.
+  for (const a of headerAssignments) {
+    const want = (a.key as string).toLowerCase();
+    const stored = Object.keys(originalHeaders).find((k) => k.toLowerCase() === want);
+    if (stored !== undefined) a.key = stored;
+  }
+  return { ok: true, rawText, idx, entry, namespace, originalEnv, originalHeaders };
 }
 
 /** The entry's env as it will stand once `assignments` are applied in order,
@@ -809,9 +972,9 @@ function projectEnv(
   ctx: SetContext,
   loc: LocatedEntry,
   assignments: Assignment[],
-): { ok: true; env: Record<string, unknown> } | Refused {
+): { ok: true; maps: Record<MapField, Record<string, unknown>> } | Refused {
   const { verb, path, printErr } = ctx;
-  const { namespace, originalEnv } = loc;
+  const { namespace } = loc;
   // A clear whose stored value is NOT a string is refused rather than
   // applied: the key is in the file and this run leaves it there, so
   // reporting success over it would be the CLI claiming an edit it had not
@@ -828,25 +991,30 @@ function projectEnv(
   // Walked in assignment ORDER against a projected map rather than read off
   // the original, so an earlier edit in the SAME run counts: `env.B=x env.B=`
   // clears a value this run wrote, and is fine.
-  const projectedEnv: Record<string, unknown> = Object.assign(Object.create(null), originalEnv);
+  // One projected map per field (env, headers), each prototype-less.
+  const maps: Record<MapField, Record<string, unknown>> = {
+    env: Object.assign(Object.create(null), loc.originalEnv),
+    headers: Object.assign(Object.create(null), loc.originalHeaders),
+  };
   for (const a of assignments) {
-    if (a.field !== "env") continue;
+    if (!isMapField(a.field)) continue;
+    const projected = maps[a.field];
     const key = a.key as string;
     if (a.value !== undefined) {
-      projectedEnv[key] = a.value;
+      projected[key] = a.value;
       continue;
     }
-    const current = projectedEnv[key];
+    const current = projected[key];
     if (current !== undefined && typeof current !== "string") {
       printErr(
-        `yaw-mcp ${verb}: env.${key} on "${namespace}" is ${describeFieldShape(current)} in ${path}, not a string -- remove it by hand.`,
+        `yaw-mcp ${verb}: ${a.field}.${key} on "${namespace}" is ${describeFieldShape(current)} in ${path}, not a string -- remove it by hand.`,
       );
       printErr("  Nothing was written; re-run once that field is a string or gone.");
       return { ok: false, result: { exitCode: 1, written: [] } };
     }
-    delete projectedEnv[key];
+    delete projected[key];
   }
-  return { ok: true, env: projectedEnv };
+  return { ok: true, maps };
 }
 
 /** The confirmation gate for an edit that destroys a stored env value. Null
@@ -855,11 +1023,11 @@ async function confirmDestructive(
   opts: SetCommandOptions,
   ctx: SetContext,
   loc: LocatedEntry,
-  projectedEnv: Record<string, unknown>,
+  projected: Record<MapField, Record<string, unknown>>,
   assignments: Assignment[],
 ): Promise<SetCommandResult | null> {
   const { verb, path, print, printErr } = ctx;
-  const { namespace, originalEnv } = loc;
+  const { namespace } = loc;
   // Any edit that DESTROYS a stored env value is confirmed -- a clear and an
   // overwrite alike. The gate used to cover only the clear, reasoning that
   // "the previous value is shown in the transcript either way" for a set.
@@ -876,18 +1044,20 @@ async function confirmDestructive(
   // nothing at all: the file is unchanged, so nothing is lost.
   const destroyed = new Map<string, "cleared" | "overwritten">();
   for (const a of assignments) {
-    if (a.field !== "env") continue;
+    if (!isMapField(a.field)) continue;
     const key = a.key as string;
-    const stored = originalEnv[key];
+    const stored = storedMap(loc, a.field)[key];
     // Only a stored STRING can be destroyed: an absent key has nothing to
     // lose, and a non-string one was refused by the walk above. A BLANK one
     // is no value either: it is the empty seed `add` writes for every
     // declared key (and tells the user to fill with this very command), and
     // the loader drops it, so filling or removing it loses nothing.
     if (typeof stored !== "string" || stored.trim() === "") continue;
-    const final = projectedEnv[key];
+    const final = projected[a.field][key];
     if (final === stored) continue;
-    destroyed.set(key, final === undefined ? "cleared" : "overwritten");
+    // An env key keeps its bare name, as every line below has always printed
+    // it; a header is qualified, so the two cannot be read as one another.
+    destroyed.set(a.field === "env" ? key : `headers.${key}`, final === undefined ? "cleared" : "overwritten");
   }
   if (destroyed.size > 0 && !opts.force) {
     const clearing = [...destroyed].filter(([, kind]) => kind === "cleared").map(([name]) => name);
@@ -952,9 +1122,15 @@ const RECOVERY_STATES: ReadonlySet<string> = new Set<RecoveryState>(["set", "non
 /** What a --secret run did in the vault, for the summary line and the --json
  *  envelope. Never the value. */
 interface SecretWrite {
+  /** Which map the reference went into. */
+  field: MapField;
   key: string;
   name: string;
+  /** The bare `${secret:NAME}` reference. */
   ref: string;
+  /** What was written to the entry: `ref`, or for a header with an auth
+   *  scheme, `<scheme> ${secret:NAME}`. */
+  written: string;
   replaced: boolean;
   freshVault: boolean;
   /** runSecrets's `recovery` field: the vault-as-saved's recovery-code state,
@@ -974,7 +1150,7 @@ async function applyAssignments(
   secret?: SecretWrite,
 ): Promise<SetCommandResult> {
   const { path, home, print, printErr } = ctx;
-  const { rawText, idx, entry, namespace, originalEnv } = loc;
+  const { rawText, idx, entry, namespace } = loc;
   // Apply one edit at a time against the RUNNING text: editJsoncPath returns
   // the whole text it is handed with its one edit applied, so two edits
   // against one source would each drop the other.
@@ -987,7 +1163,11 @@ async function applyAssignments(
   // the original for every assignment made a run that clears two keys see
   // the pre-run map both times, so the second clear still believed a sibling
   // survived and left an empty `"env": {}` husk behind.
-  const liveEnv: Record<string, unknown> = Object.assign(Object.create(null), originalEnv);
+  // One per map field: `headers` is edited by the same code as `env`.
+  const liveMaps: Record<MapField, Record<string, unknown>> = {
+    env: Object.assign(Object.create(null), loc.originalEnv),
+    headers: Object.assign(Object.create(null), loc.originalHeaders),
+  };
   // Same reason, for the scalars: the loop below used to compare against
   // the pre-run entry while the TEXT it edits accumulates, so `set gh
   // runtime=oam runtime=node` decided the second edit was redundant and
@@ -995,7 +1175,9 @@ async function applyAssignments(
   const liveScalars: Record<string, unknown> = { ...entry };
 
   for (const a of assignments) {
-    if (a.field === "env") {
+    if (isMapField(a.field)) {
+      const field = a.field;
+      const liveEnv = liveMaps[field];
       const current = liveEnv[a.key as string];
       if (a.value === undefined) {
         // Present-but-not-a-string was refused by the pre-flight walk above,
@@ -1003,8 +1185,8 @@ async function applyAssignments(
         // here `current` is a string or absent, and the delete below cannot
         // meet a shape jsonc-parser would throw on.
         if (current === undefined) {
-          applied.push(`env.${a.key}: already unset`);
-          jsonUnchanged.push({ field: "env", key: a.key });
+          applied.push(`${field}.${a.key}: already unset`);
+          jsonUnchanged.push({ field, key: a.key });
           continue;
         }
         // Deleting under a missing container throws rather than no-opping,
@@ -1015,21 +1197,21 @@ async function applyAssignments(
         const remaining = Object.keys(liveEnv);
         text =
           remaining.length === 0
-            ? editJsoncPath(text, ["servers", idx, "env"], undefined)
-            : editJsoncPath(text, ["servers", idx, "env", a.key as string], undefined);
-        applied.push(`env.${a.key}: cleared`);
-        jsonChanges.push({ field: "env", key: a.key, action: "cleared" });
+            ? editJsoncPath(text, ["servers", idx, field], undefined)
+            : editJsoncPath(text, ["servers", idx, field, a.key as string], undefined);
+        applied.push(`${field}.${a.key}: cleared`);
+        jsonChanges.push({ field, key: a.key, action: "cleared" });
         continue;
       }
       if (current === a.value) {
-        applied.push(`env.${a.key}: already set (value not shown)`);
-        jsonUnchanged.push({ field: "env", key: a.key });
+        applied.push(`${field}.${a.key}: already set (value not shown)`);
+        jsonUnchanged.push({ field, key: a.key });
         continue;
       }
-      text = editJsoncPath(text, ["servers", idx, "env", a.key as string], a.value);
+      text = editJsoncPath(text, ["servers", idx, field, a.key as string], a.value);
       liveEnv[a.key as string] = a.value;
-      applied.push(`env.${a.key}: set (value not shown)`);
-      jsonChanges.push({ field: "env", key: a.key, action: "set" });
+      applied.push(`${field}.${a.key}: set (value not shown)`);
+      jsonChanges.push({ field, key: a.key, action: "set" });
       continue;
     }
 
@@ -1107,8 +1289,8 @@ async function applyAssignments(
         : "Stored secret";
     print(
       changed
-        ? `${stored} "${secret.name}" and set env.${secret.key} to ${secret.ref} on "${namespace}" in ${path}`
-        : `${stored} "${secret.name}"; env.${secret.key} on "${namespace}" already references it.`,
+        ? `${stored} "${secret.name}" and set ${secret.field}.${secret.key} to ${secret.written} on "${namespace}" in ${path}`
+        : `${stored} "${secret.name}"; ${secret.field}.${secret.key} on "${namespace}" already references it.`,
     );
   } else {
     print(changed ? `Updated "${namespace}" in ${path}` : `No change to "${namespace}" in ${path}`);
@@ -1176,12 +1358,27 @@ function vaultErr(s: string, verb: string, err: (s: string) => void): void {
 async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<SetCommandResult> {
   const { verb, path, home, printErr, err } = ctx;
   const raw = (opts.assignments ?? [])[0];
-  const key = raw.slice(4);
+  // checkSecretArgs has already established the shape: env.KEY or headers.NAME.
+  const [field, typedKey] = splitMapKey(raw) as [MapField, string];
   // The placeholder value only has to be non-undefined: locateEntry's env
   // refusals look at which keys are assigned, never at the value. It is never
   // written.
-  const pre = await locateEntry(ctx, [{ field: "env", key, value: "", raw }]);
+  const probe: Assignment = { field, key: typedKey, value: "", raw };
+  const pre = await locateEntry(ctx, [probe]);
   if (!pre.ok) return pre.result;
+  // locateEntry re-spells a header name to the stored one's case.
+  const key = probe.key as string;
+  const storedValue = storedMap(pre, field)[key];
+  // A header carries its auth scheme in the VALUE ("Bearer <token>"), and
+  // only the token is a secret: storing the pair would put "Bearer " inside
+  // the vault entry, where the next rotation has to know to type it. So the
+  // scheme stays in the entry, in front of the reference -- the one --scheme
+  // names, else the one already stored.
+  const storedScheme =
+    field === "headers" && typeof storedValue === "string" ? /^(Bearer|Basic|Token)\s+/i.exec(storedValue) : null;
+  const scheme = field === "headers" ? (opts.scheme ?? storedScheme?.[1]) : undefined;
+  /** The stored value less its scheme: what a `${secret:NAME}` test reads. */
+  const storedBare = storedScheme ? (storedValue as string).slice(storedScheme[0].length) : storedValue;
 
   // A refusal before the vault write: prose, or under --json ONE stderr
   // envelope in the shape confirmDestructive's refusal takes, so a script
@@ -1196,7 +1393,7 @@ async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<S
     return { exitCode: 2, written: [] };
   };
 
-  const name = secretNameFor(opts.secretName, pre.originalEnv[key], pre.namespace, key);
+  const name = secretNameFor(opts.secretName, storedBare, pre.namespace, key);
   if (name === null) {
     return refuseEarly(
       `cannot derive a vault name from "${pre.namespace}" and ${key} (letters, digits, "_", "." or "-" only).`,
@@ -1207,19 +1404,20 @@ async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<S
   // Only a DERIVED name is checked: an explicit --secret-name that another
   // key references is a deliberate share, and a name read off env.KEY's own
   // reference is a rotation.
-  const storedRef =
-    typeof pre.originalEnv[key] === "string" ? WHOLE_SECRET_REF_RE.exec(pre.originalEnv[key])?.[1] : undefined;
+  const storedRef = typeof storedBare === "string" ? WHOLE_SECRET_REF_RE.exec(storedBare)?.[1] : undefined;
   if (opts.secretName === undefined && name !== storedRef) {
-    const others = otherReferences(pre.rawText, ref, pre.namespace, key);
+    const others = otherReferences(pre.rawText, ref, pre.namespace, key, field);
     if (others.length > 0) {
       return refuseEarly(
-        `the derived vault name "${name}" is already referenced by ${others.join(", ")} in ${path} -- storing env.${key} under it would replace that credential too.`,
+        `the derived vault name "${name}" is already referenced by ${others.join(", ")} in ${path} -- storing ${field}.${key} under it would replace that credential too.`,
         "Name this one yourself with --secret-name NAME.",
         { referenced_by: others },
       );
     }
   }
-  const assignment: Assignment = { field: "env", key, value: ref, raw };
+  /** What lands in the entry: the reference, behind the scheme when there is one. */
+  const written = scheme !== undefined ? `${scheme} ${ref}` : ref;
+  const assignment: Assignment = { field, key, value: written, raw };
 
   // Overwriting a stored PLAINTEXT value is the same irreversible act a plain
   // `set env.KEY=<v>` confirms, so it takes the same gate -- asked before the
@@ -1227,7 +1425,7 @@ async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<S
   // behind.
   const projected = projectEnv(ctx, pre, [assignment]);
   if (!projected.ok) return projected.result;
-  const refused = await confirmDestructive(opts, ctx, pre, projected.env, [assignment]);
+  const refused = await confirmDestructive(opts, ctx, pre, projected.maps, [assignment]);
   if (refused) return refused;
 
   // runSecrets's prompts read opts.io; its results and refusals go to the
@@ -1292,9 +1490,9 @@ async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<S
       // happened either way, so report it as a plain store.
     }
   }
-  const secret: SecretWrite = { key, name, ref, replaced, freshVault, recovery };
+  const secret: SecretWrite = { field, key, name, ref, written, replaced, freshVault, recovery };
 
-  const finishCmd = `yaw-mcp set ${pre.namespace} env.${key}='${ref}'`;
+  const finishCmd = `yaw-mcp set ${pre.namespace} ${field}.${key}='${written}'`;
   const finishHint = `  The secret "${name}" IS in the vault; finish with \`${finishCmd}\`.`;
   // Every failure past this point leaves the secret stored and the reference
   // unwritten. In prose that is the finish hint; under --json it is ONE stderr
@@ -1340,10 +1538,10 @@ async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<S
         // reported a change that never happened.
         if (
           loc.namespace !== pre.namespace ||
-          JSON.stringify(loc.originalEnv[key]) !== JSON.stringify(pre.originalEnv[key])
+          JSON.stringify(storedMap(loc, field)[key]) !== JSON.stringify(storedMap(pre, field)[key])
         ) {
           return failAfterVault(1, [
-            `yaw-mcp ${verb}: env.${key} on "${pre.namespace}" changed in ${path} while you were entering the secret.`,
+            `yaw-mcp ${verb}: ${field}.${key} on "${pre.namespace}" changed in ${path} while you were entering the secret.`,
           ]);
         }
         return applyAssignments(opts, ctx, loc, [assignment], secret);

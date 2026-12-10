@@ -81,11 +81,31 @@ After it writes, install reports two things it did **not** change. First, how ma
 Or work across every client at once:
 
 ```bash
-yaw-mcp install --list   # detect clients + show install state (read-only)
-yaw-mcp install --all    # install into every client yaw-mcp supports on this OS
+yaw-mcp install --list       # detect clients + show install state (read-only)
+yaw-mcp install --detected   # install into every client --list finds a config file for
+yaw-mcp install --all        # install into every client yaw-mcp supports on this OS
 ```
 
-When a client already has a different `mcp` entry, `install` asks on a terminal before overwriting it. Under `--all`, answering `[a]bort` (exit 1) or pressing Ctrl+C (exit 130) at that question ends the whole run and names the clients it did not attempt.
+`--all` plans from the list of clients yaw-mcp supports on this OS, so it creates a config for a client you may not have. `--detected` is the same run narrowed to the clients this machine actually has: one with a config file at any scope, wired in at its user scope. A client that is installed but has never written its config is not detected -- `install <client>` reaches it -- and with no client detected the run writes nothing and exits 1. Like `--all` it takes no client, `--scope` or `--project-dir`.
+
+When a client already has a different `mcp` entry, `install` asks on a terminal before overwriting it. Under `--all` or `--detected`, answering `[a]bort` (exit 1) or pressing Ctrl+C (exit 130) at that question ends the whole run and names the clients it did not attempt.
+
+### Everything at once: `yaw-mcp init`
+
+If you already use MCP servers in one or more clients, `init` is the whole setup in one run:
+
+```bash
+yaw-mcp init --dry-run            # show the whole plan, write nothing
+yaw-mcp init                      # detect -> import -> vault -> install, then a summary
+yaw-mcp init --remove-originals   # ...and take the imported servers out of each client
+yaw-mcp init --json               # one JSON document on stdout, no questions asked
+```
+
+It detects the clients on this machine (what `install --list` finds), adopts each one's user-scope servers into `bundles.json` as one merged plan ([`import --all`](#cli)), offers to move their inline credentials into the [secret vault](#local-secret-vault) before anything is written, wires yaw-mcp into each detected client (`install --detected`), and ends with a summary: clients wired, servers adopted, conflicts, secrets moved, and an estimate of the tool and token footprint for the servers whose tools yaw-mcp already knows (the rest are measured the first time each is activated; no number is claimed for them).
+
+It is non-destructive by default. Nothing is removed from a client config unless you pass `--remove-originals`, so each client keeps launching its own servers as well -- they would run twice -- and the summary says so and names the flag. With `--remove-originals` the imported entries come out of each client *after* it is wired in, and never from a client that ended up with no yaw-mcp entry. It is also safe to re-run: a server `bundles.json` already holds unchanged is not asked about, a vault reference already stored is kept rather than overwritten with the client's plain value, and install leaves a correct entry alone.
+
+`--yes` moves credentials into the vault without asking and `--no-vault` never does; `--force` answers import's "this would change a stored server" question, and `--repair` / `--skip` answer install's about an existing `mcp` entry. Off a terminal a question with no flag to answer it is refused, not guessed: the import writes nothing and the run exits 2, though the clients are still wired in. Exit 1 means a client config could not be read or written, 130 a Ctrl+C.
 
 > The launch entry is keyed `"mcp"`, so its tools surface under the `mcp__mcp__` namespace. Installs made before the rename used `"mcp.hosting"` / `"yaw-mcp"`; `yaw-mcp install` detects and migrates those.
 
@@ -185,6 +205,7 @@ To override, in `~/.yaw-mcp/bundles.json`:
 **Setup**
 
 ```bash
+yaw-mcp init [--dry-run]       # one-command onboarding: detect clients, import their servers, wire yaw-mcp in
 yaw-mcp install <client>       # connect a client to yaw-mcp (see above)
 yaw-mcp uninstall <client>     # unwire a client; leaves servers in bundles.json untouched
 yaw-mcp doctor [--json]        # diagnose config, clients, learning, reliability, upgrade
@@ -203,6 +224,7 @@ yaw-mcp add [<name>] --git <url>[#ref]             # ...or build one from a git 
 yaw-mcp update [<name>] [--check] [--to <sha>]     # move git servers to their branch's new commit (yaw-mcp itself: upgrade)
 yaw-mcp share <name> [--pin]                       # print the one-line add --git command coworkers paste
 yaw-mcp import <client> [--dry-run]                # adopt the servers a client already has
+yaw-mcp import --all [--dry-run]                   # ...from every detected client, as one merged plan
 yaw-mcp remove <slug-or-namespace-or-name>         # drop a server
 yaw-mcp list [--json]                              # list configured servers with their cached compliance grade
 yaw-mcp try <slug> [--client <name>] [--ttl 1h]    # wire a one-off trial straight into your client (expires)
@@ -213,6 +235,10 @@ yaw-mcp trust [--yes|--list|--revoke [<path>]]     # approve the project-local .
 `add` is not `install`: `install <client>` connects an AI client to yaw-mcp; `add <slug>` adds an MCP server to yaw-mcp itself. `try` points the client directly at the upstream server, bypassing yaw-mcp, so you can evaluate it in isolation. `try-cleanup`, and `doctor` for an expired trial, take the entry back out of the client's config, Codex CLI's `config.toml` included; when `try-cleanup` cannot, it keeps the trial and exits 1 rather than report a cleanup that did not happen. A `--env` value lands in your shell history and process argv like any argument. With `add` it is stored in plain text in `bundles.json` (written owner-only, mode `0600`, on macOS and Linux; on Windows that mode is not applied -- Node maps it to the read-only attribute only -- so the file is protected by the NTFS permissions it inherits from your user profile) -- keep real credentials in the [local secret vault](#local-secret-vault) and pass `--env KEY='${secret:NAME}'` instead (the single quotes are for bash, zsh and PowerShell; in cmd.exe pass it unquoted, since `$` is not special there and cmd.exe would keep the quotes as part of the value). A `missing` row in `yaw-mcp secrets audit` whose name starts with `<malformed ref>` is a reference that did not parse -- fix the typo in `bundles.json`. With `try` the value is written inline, in plain text, into the client's own config for the trial's lifetime, and is not vault-resolved (the client spawns the server, not yaw-mcp).
 
 **Servers you already have.** If a client is already configured with MCP servers, `yaw-mcp import <client>` reads that client's own config and adds every server in it to your `bundles.json` -- command, args, url, headers and env as they stand, so the imported server starts exactly as it did before. yaw-mcp's own entry is never imported, under any key that launches it. One kind of server is skipped, by name and with the reason on stderr: one written with a variable its client expands itself and yaw-mcp cannot -- VS Code's `${input:...}`, `${env:...}` and every other variable except `${workspaceFolder}` and `${workspaceFolderBasename}` in a workspace file; Cline's `${env:...}`; Cursor's `${env:...}`, plus `${workspaceFolder}` and `${workspaceFolderBasename}` in its user-scope file; Claude Code's `${VAR}` and `${VAR:-default}`. (Cursor's `${userHome}`, `${pathSeparator}` and `${/}` are filled in from this machine, and the workspace variables from the project directory.) yaw-mcp expands only `${secret:NAME}`, so such an entry would launch with the literal text; add it by hand with the value -- `yaw-mcp add <name> --command ... --env KEY='${secret:NAME}'` for a local server, `yaw-mcp add <name> --url <url> --header 'Authorization: Bearer ${secret:NAME}'` for a variable in a header. A variable in a url has no `${secret:NAME}` form (yaw-mcp fills those in only in env and headers), so write the value into the url, or send it as a header if the server accepts one. The skip does not change the exit code; when it took every server, the run says `Nothing imported` rather than that the file holds none. A config file that does not exist or is empty is not an error either: `import` says there is nothing to import and exits 0, while a file it cannot read or parse exits 1. A server `bundles.json` already has is merged, the client's copy winning; when that would change the stored entry, `import` shows what differs and asks first on a terminal (`[o]verwrite`, `[s]kip` or `[a]bort`, and a bare Enter skips that server), and off one it writes nothing and exits 2 unless you pass `--force`. `--dry-run` shows what would come across without writing anything, and with `--remove-originals` it also lists the client entries a real run would remove, or says why it would remove none.
+
+**Every client at once.** `yaw-mcp import --all` does the same for every client detected on this machine (the ones `install --list` finds a config file for), each at its user scope, and prints one merged plan. A server two clients define identically is imported once and listed `also in: <client>`. When two clients define the same server with different settings (another `env` key, another argument), or different servers under one namespace, that is a **conflict**: the first client's copy is kept -- clients are read in a fixed order, so "first" is the same on every run -- the other is *not* imported, and both are named on stderr with the fields that differ (names only, never values). Nothing is merged field by field; to take the other copy instead, import that client on its own. "The same server" is judged by what it launches (the package, the script, the URL), not by the key a client filed it under. Servers skipped for a client-side variable are listed under their client, and scopes other than the user scope that hold servers are listed with the `yaw-mcp import <client> --scope ...` line that imports each. One client whose file cannot be read does not stop the others; the run then exits 1. `--all` takes no client, `--scope` or `--project-dir`.
+
+**Credentials on the way in.** An import would otherwise copy every inline credential into `bundles.json` as plain text, so before anything is written it offers to move them into the [secret vault](#local-secret-vault) instead: an `env` value (local server) or header (remote server) whose name reads as a credential -- `GITHUB_TOKEN`, `API_KEY`, `Authorization` -- or whose value has the shape of an API key. Each one moved is stored as `<namespace>_<key>`, lowercased, and the entry gets the `${secret:NAME}` reference; a header keeps its scheme, `Bearer ${secret:NAME}`. On a terminal it asks (a bare Enter is no). `--yes` moves them without asking, `--no-vault` never does, and off a terminal with neither they stay plain and the run says so, naming the flag. The vault passphrase comes from `YAW_MCP_VAULT_PASSPHRASE` or a no-echo prompt, asked once for the whole import. A name the vault already holds is never replaced -- that key stays plain and is named -- and a value whose vault write fails stays plain too, without failing the import. A value that already carries a `${...}` is left alone. Once a reference is in `bundles.json` a later import keeps it rather than writing the client's plain value back over it. A value never appears in the transcript; `--dry-run` names what would be offered.
 
 From Codex CLI, a server stored with `enabled = false` is imported switched off (`"isActive": false`), so it does not load until `yaw-mcp enable <namespace>`; the run says which ones. A Codex key `bundles.json` has no field for (`cwd`, `startup_timeout_sec`, `enabled_tools`, ...) is not carried over, and each one is named in a warning.
 
@@ -382,11 +408,18 @@ yaw-mcp set github runtime=oam              # host it on the oam runtime
 yaw-mcp set github connectTimeoutMs=60000   # slower handshake, this server only
 yaw-mcp set github env.GITHUB_TOKEN='${secret:gh}'   # point at the vault
 yaw-mcp set github env.OLD_VAR=             # remove one variable
+yaw-mcp set github env.GITHUB_TOKEN --secret         # prompt for the value, store it in the vault, write the reference
+yaw-mcp set linear headers.X-Team=platform           # one header on a remote server
+yaw-mcp set linear headers.Authorization --secret    # ...or its credential, into the vault ("Bearer ${secret:...}")
 ```
 
 Only the entry you name is rewritten, so comments and formatting elsewhere in `bundles.json` survive -- unlike `add` and `remove`, which rewrite the whole file. `enable` and `disable` are the same edit as `set <server> isActive=true|false`.
 
-Settable: `isActive`, `pinned`, `runtime`, `connectTimeoutMs`, `description`, and one `env.KEY` at a time. Everything else is refused, including `command`, `args` and `url` -- those decide which program yaw-mcp launches as you, and belong to `add`/`remove` or a deliberate edit. A trailing `=` clears a field; clearing a stored env value asks first, since it does not come back.
+Settable: `isActive`, `pinned`, `runtime`, `connectTimeoutMs`, `description`, and one `env.KEY` (local servers) or `headers.NAME` (remote servers) at a time. Everything else is refused, including `command`, `args` and `url` -- those decide which program yaw-mcp launches as you, and belong to `add`/`remove` or a deliberate edit. A trailing `=` clears a field; clearing or replacing a stored env or header value asks first, since it does not come back.
+
+`env.KEY` is refused on a remote server and `headers.NAME` on a local one, each naming the other: a remote server spawns no process to read an env, and a local one sends no headers. A header name takes the rules `add --header` applies (a valid HTTP header name, not one the MCP transport sets, no newline in the value) and is matched without regard to case against the headers already stored, so `headers.authorization=` edits a stored `Authorization` rather than adding a second one.
+
+`--secret` is the one-step way to put a credential in the [vault](#local-secret-vault): `set <server> env.KEY --secret` (or `headers.NAME --secret`) reads the value from a no-echo prompt or piped stdin -- never from the command line -- stores it, and writes the `${secret:NAME}` reference to the entry. For a header only the credential is stored, never the scheme in front of it: `--scheme Bearer` writes `Bearer ${secret:NAME}`, and without `--scheme` a stored value that already starts `Bearer `, `Basic ` or `Token ` keeps that scheme, so type the token alone at the prompt. The vault entry is named `--secret-name NAME` when given, else the name the key already references (so a second run rotates it), else `<namespace>_<key>` lowercased.
 
 ### Blocking individual tools
 
@@ -458,6 +491,8 @@ A remote (HTTP/SSE) server spawns no process, so it has no env to put a credenti
 ```
 
 Headers are resolved through the same fail-closed path: a missing or malformed reference refuses the **connect**, so no request is made at all rather than one carrying the literal to a third party. They apply to both transports, including the SSE stream.
+
+You do not have to write that by hand: `yaw-mcp set linear headers.Authorization --secret` prompts for the token, stores it, and writes `Bearer ${secret:linear_authorization}` in one step (see [Changing a server without editing JSON](#changing-a-server-without-editing-json)), and `yaw-mcp import` offers the same move for a header credential it finds in a client config.
 
 **Where the passphrase comes from.** Three ways -- items 1, 2 and 4 below, in the order you'll meet them. Item 3 is the same in-session page asking for a different thing: a credential a child server is missing, not the vault passphrase. A passphrase you type is asked for once per device every 7 days, not once per session, where the device has an OS credential store: see **Remembered unlock** below.
 

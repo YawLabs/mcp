@@ -2255,7 +2255,7 @@ const CREDENTIAL_HEADER_NAMES = new Set(["authorization", "proxy-authorization"]
  *  the headers channel doctor flags a superset of what the classifier alone
  *  would. No value sniffing: a credential parked in a key that does not read
  *  as one is a limit here, as it is in the redactor. */
-function isPlaintextCredentialName(name: string, channel: "env" | "headers"): boolean {
+export function isPlaintextCredentialName(name: string, channel: "env" | "headers"): boolean {
   if (channel === "env") return isCredentialEnvName(name);
   return CREDENTIAL_HEADER_NAMES.has(name.toLowerCase()) || isCredentialEnvName(name.replace(/-/g, "_"));
 }
@@ -2861,9 +2861,11 @@ function renderPlaintextCredentials(
           print(`        (or in one step: yaw-mcp set ${p.namespace} env.${key} --secret --secret-name ${name})`);
         }
       } else {
-        // A remote: `set` refuses env there and never edits headers (see
-        // local-set-cmd.ts). A project file: `set` edits the wrong file. Either
-        // way the second step is a hand edit of the file the server loads from.
+        // A remote, or a project file (`set` edits the user-global one, the
+        // wrong file). The step printed is a hand edit of the file the server
+        // loads from, which is right for both. For a user-global remote entry
+        // `yaw-mcp set <server> headers.NAME --secret` now does it in one
+        // step; this block does not offer it yet.
         if (!stored) print(`      yaw-mcp secrets set ${name}`);
         print(`      ${stored ? "make" : "then make"} "${p.channel}"."${key}" in ${fileLabel} reference ${ref}`);
         if (p.channel === "headers") {

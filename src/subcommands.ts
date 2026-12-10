@@ -39,6 +39,7 @@ export const KNOWN_SUBCOMMANDS = [
   "compliance",
   "audit",
   "foundry",
+  "init",
   "install",
   "uninstall",
   "add",

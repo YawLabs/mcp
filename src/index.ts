@@ -10,6 +10,7 @@ import { parseDoctorArgs, runDoctor } from "./doctor-cmd.js";
 import { parseFoundryArgs, runFoundryExport } from "./foundry-cmd.js";
 import { parseHealArgs, runHeal } from "./heal-cmd.js";
 import { parseImportArgs, runImport } from "./import-cmd.js";
+import { parseInitArgs, runInit } from "./init-cmd.js";
 import { parseInstallArgs, parseUninstallArgs, runInstall, runUninstall } from "./install-cmd.js";
 import { parseAddArgs, parseListArgs, parseRemoveArgs, runAdd, runList, runRemove } from "./local-add-cmd.js";
 import { parseSetArgs, parseToggleArgs, runEnableDisable, runSet } from "./local-set-cmd.js";
@@ -269,6 +270,14 @@ if (subcommand === "compliance") {
   run("import", parseImportArgs(process.argv.slice(3)), (options) =>
     runImport({ ...options, claudeConfigDir: clientEnv.claudeConfigDir, clientEnv }),
   );
+} else if (subcommand === "init") {
+  // detect -> import --all -> install --detected in one run, so it reads and
+  // writes the same client files those two verbs do and takes the env from
+  // the same one reader.
+  const clientEnv = clientEnvForVerb();
+  run("init", parseInitArgs(process.argv.slice(3)), (options) =>
+    runInit({ ...options, claudeConfigDir: clientEnv.claudeConfigDir, clientEnv }),
+  );
 } else if (subcommand === "call") {
   // Under --json every failure leaves ONE {ok:false,error,exitCode} document
   // on stdout, in run()'s pretty layout: run() above writes it for an argv
@@ -312,6 +321,14 @@ if (subcommand === "compliance") {
     3. Add a server         yaw-mcp add <slug>   (browse https://yaw.sh/mcp/catalog/)
 
   Setup (connect a client to yaw-mcp):
+    init                     One-command onboarding: detect the clients on this
+                             machine, adopt the servers they already have
+                             (\`import --all\`), offer to move their inline
+                             credentials into the vault, and wire yaw-mcp into
+                             each one (\`install --detected\`). Removes nothing
+                             from a client unless you pass --remove-originals.
+                             --dry-run, --json, --yes, --no-vault, --force,
+                             --repair, --skip.
     install <client>         Connect one MCP client to yaw-mcp. This wires the
                              aggregator into the client; it does NOT add a
                              server (for that, see \`add\` below). <client> is
@@ -360,6 +377,9 @@ if (subcommand === "compliance") {
                              what you have installed (--list is the detecting
                              one), so it may create a config for a client that
                              is not on this machine.
+    install --detected       Install into every client --list finds a config
+                             file for -- --all, narrowed to the clients this
+                             machine actually has.
     uninstall <client>       Unwire a client: removes the yaw-mcp entry (and,
                              for Claude Code and typed, the permissions.allow
                              grant they share -- kept, and named, while the
@@ -382,6 +402,12 @@ if (subcommand === "compliance") {
                              has in another form is asked about first, and
                              off a terminal needs --force. --dry-run, --scope,
                              --remove-originals, --keep-originals, --force.
+                             An inline credential is offered to the vault
+                             before it is written (--yes / --no-vault).
+    import --all             The same, from every detected client at once, as
+                             one merged plan: a server two clients share is
+                             imported once, and one they define differently is
+                             reported as a conflict (first kept, never merged).
     remove <slug>            Remove a server (by slug, namespace or name) from
                              bundles.json. Shows the server and the command it
                              launches, then confirms; --force skips the prompt
@@ -391,7 +417,10 @@ if (subcommand === "compliance") {
                              before you add it. --json, --limit <n>.
     set <target> k=v ...     Change per-server fields in bundles.json without
                              hand-editing it: isActive, pinned, runtime,
-                             connectTimeoutMs, description, env.KEY.
+                             connectTimeoutMs, description, env.KEY, and
+                             headers.NAME on a remote server. \`env.KEY
+                             --secret\` / \`headers.NAME --secret\` stores the
+                             value in the vault and writes the reference.
                              \`pinned=true\` exempts a server from the idle
                              reaper -- worth it when the server is expensive
                              to start and a re-spawn costs more than the
