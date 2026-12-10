@@ -792,6 +792,10 @@ interface LocatedEntry {
   originalEnv: Record<string, unknown>;
   /** The same for the entry's headers, prototype-less for the same reason. */
   originalHeaders: Record<string, unknown>;
+  /** Whether the edited file is a project file that says `"extends": "user"`.
+   *  `disabled` is a tombstone ONLY then (see warnDisabledIgnored); anywhere
+   *  else it is an ordinary key the loader ignores with a warning. */
+  extendsUser: boolean;
 }
 
 /** The stored map an env / headers assignment edits. */
@@ -853,6 +857,10 @@ async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<
     );
     return refuse(1);
   }
+  // `disabled` is a tombstone only in a project file that extends the user one
+  // -- anywhere else the loader ignores the key (warnDisabledIgnored), so the
+  // tombstone gate below uses the same rule, not "is this a project file".
+  const extendsUser = (parsed as { extends?: unknown } | null)?.extends === "user";
 
   // Same resolution order as `remove`, through the SAME identity helper: the
   // literal target, then any entry whose stored slug or display name matches,
@@ -907,8 +915,11 @@ async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<
   // A tombstone (`"disabled": true` in a project file that extends the user
   // one) is not a server: it has no fields to set, and "enabling" it would
   // write isActive onto an entry that still removes the user's own. Refused,
-  // with the verb that undoes it.
-  if (ctx.configDir !== undefined && entry.disabled === true) {
+  // with the verb that undoes it. Gated on the file actually EXTENDING: a
+  // `disabled: true` entry in a project file without `extends` is an ordinary
+  // server the loader only warns about, and refusing to edit it would be a
+  // lie about what it is.
+  if (ctx.configDir !== undefined && entry.disabled === true && extendsUser) {
     printErr(
       `yaw-mcp ${verb}: "${namespace}" in ${path} is a tombstone ("disabled": true), not a server; remove it with \`yaw-mcp remove ${namespace} --project\`.`,
     );
@@ -1028,9 +1039,11 @@ async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<
     const stored = Object.keys(originalHeaders).find((k) => k.toLowerCase() === want);
     if (stored !== undefined) a.key = stored;
   }
-  return { ok: true, rawBytes, rawText, idx, entry, namespace, originalEnv, originalHeaders };
+  // `disabled` is a tombstone only in a project file that extends the user one
+  // -- anywhere else the loader ignores the key (warnDisabledIgnored), so the
+  // tombstone gate above uses the same rule, not "is this a project file".
+  return { ok: true, rawBytes, rawText, idx, entry, namespace, originalEnv, originalHeaders, extendsUser };
 }
-
 /** The entry's env as it will stand once `assignments` are applied in order,
  *  or a refusal for a clear the run could not make. Pure: no I/O. */
 function projectEnv(
@@ -1311,6 +1324,18 @@ async function applyAssignments(
   }
 
   const changed = jsonChanges.length > 0;
+  // The edit is made on `rawText` (loc.rawBytes decoded as utf8), but --project
+  // trust is taken on the raw BYTES (loc.rawBytes). A file with an invalid
+  // utf8 sequence does not round-trip: decoding then re-encoding turns the bad
+  // byte into U+FFFD, so the bytes written would differ from the ones reviewed
+  // and re-granting them would approve content the user never saw. Refuse in
+  // that case rather than corrupt the file; a valid file round-trips exactly.
+  if (changed && !loc.rawBytes.equals(Buffer.from(rawText, "utf8"))) {
+    const msg = `${path} contains bytes that are not valid UTF-8, so editing it would rewrite them; fix or re-save the file, then re-run.`;
+    if (opts.json) printErr(JSON.stringify({ ok: false, error: msg, path, namespace }));
+    else printErr(`yaw-mcp ${ctx.verb}: ${msg}`);
+    return { exitCode: 1, written: [] };
+  }
   // A --project edit never widens trust, exactly as `add --project`: the
   // written bytes are re-granted only when the bytes they replace -- the ones
   // read under the lock -- held a grant.
@@ -1549,12 +1574,31 @@ async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<S
   // reference is a rotation.
   const storedRef = typeof storedBare === "string" ? WHOLE_SECRET_REF_RE.exec(storedBare)?.[1] : undefined;
   if (opts.secretName === undefined && name !== storedRef) {
+    const messages: string[] = [];
     const others = otherReferences(pre.rawText, ref, pre.namespace, key, field);
-    if (others.length > 0) {
+    if (others.length > 0) messages.push(`${others.join(", ")} in ${path}`);
+    // A project file that EXTENDS "user" keeps loading the user-global servers,
+    // so a reference there is just as much a collision -- but `pre.rawText` is
+    // only the project file. Scan the parent too, or `--secret` silently
+    // replaces a credential the merged set still uses.
+    if (pre.extendsUser) {
+      const parent = localBundlesPath(userConfigDir(ctx.home));
+      let parentText: string | null = null;
+      try {
+        parentText = await readFile(parent, "utf8");
+      } catch {
+        parentText = null;
+      }
+      if (parentText !== null) {
+        const parentOthers = otherReferences(parentText, ref, pre.namespace, key, field);
+        if (parentOthers.length > 0) messages.push(`${parentOthers.join(", ")} in ${parent}`);
+      }
+    }
+    if (messages.length > 0) {
       return refuseEarly(
-        `the derived vault name "${name}" is already referenced by ${others.join(", ")} in ${path} -- storing ${field}.${key} under it would replace that credential too.`,
+        `the derived vault name "${name}" is already referenced by ${messages.join(" and ")} -- storing ${field}.${key} under it would replace that credential too.`,
         "Name this one yourself with --secret-name NAME.",
-        { referenced_by: others },
+        { referenced_by: others.length > 0 ? others : undefined },
       );
     }
   }

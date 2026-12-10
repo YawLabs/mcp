@@ -510,6 +510,41 @@ describe("set / enable / disable --project", () => {
     expect(readFileSync(projectPath(), "utf8")).toBe(PROJECT_TEXT);
   });
 
+  it("edits a disabled entry in a project file that does NOT extend", async () => {
+    // `disabled` is a tombstone only under "extends": "user" -- anywhere else
+    // the loader ignores it with a warning, so it is just an entry, and
+    // refusing to edit it as a tombstone would be a lie about what it is.
+    const noExtends = `{
+  "version": 1,
+  "servers": [
+    { "namespace": "team", "name": "Team", "command": "node", "args": ["team.js"], "disabled": true }
+  ]
+}
+`;
+    writeProject(noExtends);
+    await trustProject();
+    const r = await set({ target: "team", assignments: ["pinned=true"], project: true });
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(projectPath(), "utf8")).toContain('"pinned": true');
+  });
+
+  it("refuses to edit a file whose bytes are not valid UTF-8", async () => {
+    // The edit is made on the utf8-decoded text but --project trust is taken
+    // on the raw BYTES. A file that does not round-trip would be rewritten
+    // with U+FFFD where the bad byte was, and re-granted -- approving bytes
+    // the user never reviewed. Refusing is the safe answer.
+    mkdirSync(projectDir(), { recursive: true });
+    const valid = Buffer.from(PROJECT_TEXT, "utf8");
+    // Splice a lone 0xFF into a comment, well before any JSON token.
+    const bad = Buffer.concat([Buffer.from("// bad \xff byte\n", "latin1"), valid]);
+    writeFileSync(projectPath(), bad);
+    await trustProject();
+    const r = await set({ target: "team", assignments: ["pinned=true"], project: true });
+    expect(r.exitCode).toBe(1);
+    expect(r.err).toContain("not valid UTF-8");
+    expect(readFileSync(projectPath()).equals(bad)).toBe(true);
+  });
+
   it("a server only the user file has is not edited, and no tombstone is written for it", async () => {
     writeUser(USER);
     const userBefore = readFileSync(userPath(), "utf8");
@@ -595,6 +630,39 @@ describe("set / enable / disable --project", () => {
       expect(text).toContain("// team servers -- keep this comment");
       expect(await trustStatus()).toBe("trusted");
       expect(existsSync(join(projectDir(), BUNDLES_LOCK_NAME))).toBe(false);
+    });
+
+    it("refuses a derived name already referenced in the user-global parent", async () => {
+      // The project file EXTENDS "user", so the parent's servers keep loading:
+      // a `${secret:team_api_token}` there is a live collision with the name
+      // this --secret run would derive, even though it is not in the project
+      // file the edit reads. Scanning only the edited file missed it.
+      writeUser({
+        ...USER,
+        servers: [
+          ...USER.servers,
+          { namespace: "gh2", name: "GH2", command: "npx", args: ["x"], env: { T: "${secret:team_api_token}" } },
+        ],
+      });
+      writeProject(PROJECT_TEXT);
+      await trustProject();
+      const before = readFileSync(projectPath(), "utf8");
+      const stdin = new PassThrough();
+      stdin.end("tok-never-written\n");
+      const r = await set({
+        target: "team",
+        assignments: ["env.API_TOKEN"],
+        secret: true,
+        project: true,
+        env: { AI_AGENT: "project-extends-cli.test" },
+        passphrase: "correct-horse-battery",
+        isTTY: false,
+        io: { stdin, stdout: new PassThrough() },
+      });
+      expect(r.exitCode).toBe(2);
+      expect(r.err).toContain('"team_api_token" is already referenced by');
+      expect(r.err).toContain("--secret-name NAME");
+      expect(readFileSync(projectPath(), "utf8")).toBe(before);
     });
   });
 });

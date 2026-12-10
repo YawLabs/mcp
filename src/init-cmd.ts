@@ -421,7 +421,11 @@ export async function runInit(opts: InitCommandOptions): Promise<InitCommandResu
   const state = await loadState(statePath(userConfigDir(home))).catch(() => null);
   summary.footprint.total = imported.servers.length;
   for (const s of imported.servers) {
-    const learned = state?.toolCache[s.namespace]?.tools;
+    // Own-property read: a namespace may be "constructor" / "toString"
+    // (NAMESPACE_RE admits them), and a bare index would find
+    // Object.prototype's member and report a bogus measured footprint.
+    const cached = Object.hasOwn(state?.toolCache ?? {}, s.namespace) ? state?.toolCache?.[s.namespace] : undefined;
+    const learned = cached?.tools;
     const tools = learned ?? fallbackToolsFor(imported.launches.get(s.namespace) ?? {});
     if (tools === undefined) continue;
     const sample = estimateFromToolCache([...tools]);
