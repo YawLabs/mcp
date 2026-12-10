@@ -586,6 +586,9 @@ if (subcommand === "compliance") {
                                managed tree; explicit pins and ranges are
                                never moved (default: on).
     YAW_MCP_PRUNE_RESPONSES       Set to \`0\` to disable response pruning.
+    YAW_MCP_EXEC_CONCURRENCY      Calls a mcp_connect_exec \`{parallel}\` or
+                               \`forEach\` step may run at once (default 4;
+                               can only LOWER the built-in cap).
     YAW_MCP_MAX_RESULT_BYTES      Hard ceiling on ONE proxied tool result; over it
                                the reply is CUT and says so (default 100000,
                                \`0\` disables).

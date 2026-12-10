@@ -461,7 +461,8 @@ export function flattenExec(entries: ExecEntry[]): ExecCall[] {
   const calls: ExecCall[] = [];
   entries.forEach((entry, topIndex) => {
     if (isExecGroup(entry)) {
-      for (const step of entry.parallel) calls.push({ step, key: stepBindingKey(step, topIndex), topIndex, group: topIndex });
+      for (const step of entry.parallel)
+        calls.push({ step, key: stepBindingKey(step, topIndex), topIndex, group: topIndex });
     } else {
       calls.push({ step: entry, key: stepBindingKey(entry, topIndex), topIndex });
     }
@@ -638,7 +639,10 @@ export function validateExecRequest(req: unknown): { ok: true } | { ok: false; m
   if (usesForEach) {
     for (const reserved of [FOREACH_ITEM, FOREACH_INDEX]) {
       if (seenIds.has(reserved)) {
-        return { ok: false, message: `step id "${reserved}" is reserved in a pipeline that uses \`forEach\`; rename it` };
+        return {
+          ok: false,
+          message: `step id "${reserved}" is reserved in a pipeline that uses \`forEach\`; rename it`,
+        };
       }
     }
   }
@@ -674,7 +678,13 @@ export function stepBindingKey(step: ExecStepInput, index: number): string {
 //
 // `inForEach` is true for the args of a forEach step, the one place the
 // `$item` / `$index` heads are bound.
-function checkRefsAt(node: unknown, bound: Set<string>, label: string, depth: number, inForEach: boolean): string | null {
+function checkRefsAt(
+  node: unknown,
+  bound: Set<string>,
+  label: string,
+  depth: number,
+  inForEach: boolean,
+): string | null {
   if (depth > MAX_REF_DEPTH) throw new ExecDepthError(MAX_REF_DEPTH);
   if (isRefNode(node)) {
     const raw = node.$ref;
@@ -688,7 +698,8 @@ function checkRefsAt(node: unknown, bound: Set<string>, label: string, depth: nu
     }
     if (inForEach && (head === FOREACH_ITEM || head === FOREACH_INDEX)) {
       // The element is a plain value, not a tool result: it has no second view.
-      if (parsed.view === "structured") return `${label}: $ref "${raw}": [structured] applies to a step id, not ${head}`;
+      if (parsed.view === "structured")
+        return `${label}: $ref "${raw}": [structured] applies to a step id, not ${head}`;
       return null;
     }
     if (!bound.has(head)) {

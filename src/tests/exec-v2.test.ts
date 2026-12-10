@@ -29,7 +29,15 @@ import { connectToUpstream } from "../upstream.js";
 function makeServerConfig(namespace: string): UpstreamServerConfig {
   // Distinct args per namespace: a profile block applies to every server with
   // the same launch identity, and these fixtures must not be one identity.
-  return { id: namespace, name: namespace, namespace, type: "local", command: "echo", args: [namespace], isActive: true };
+  return {
+    id: namespace,
+    name: namespace,
+    namespace,
+    type: "local",
+    command: "echo",
+    args: [namespace],
+    isActive: true,
+  };
 }
 
 type Reply = { content: Array<{ type: string; text: string }>; isError?: boolean; structuredContent?: unknown };
@@ -115,7 +123,11 @@ describe("mcp_connect_exec v2", () => {
       const plain = await exec({ steps });
       expect(plain.isError).toBeUndefined();
       expect(plain.content[0].text).toBe(
-        JSON.stringify({ ok: true, result: { title: "t" }, steps: { a: [{ number: 7 }], "1": { title: "t" } } }, null, 2),
+        JSON.stringify(
+          { ok: true, result: { title: "t" }, steps: { a: [{ number: 7 }], "1": { title: "t" } } },
+          null,
+          2,
+        ),
       );
       const named = await exec({ steps, return: "a" });
       expect(named.content[0].text).toBe(
@@ -301,7 +313,12 @@ describe("mcp_connect_exec v2", () => {
         dryRun: true,
         steps: [
           { id: "l", tool: "gh_list", pick: ["items"] },
-          { parallel: [{ id: "x", tool: "gh_a" }, { id: "y", tool: "gh_b", args: { v: { $ref: "l.items" } } }] },
+          {
+            parallel: [
+              { id: "x", tool: "gh_a" },
+              { id: "y", tool: "gh_b", args: { v: { $ref: "l.items" } } },
+            ],
+          },
           { id: "each", tool: "gh_get", forEach: { $ref: "l[structured].items" }, args: { n: { $ref: "$item" } } },
           { tool: "nowhere_tool" },
         ],
@@ -366,7 +383,10 @@ describe("mcp_connect_exec v2", () => {
         ['Server "ssh" is not allowed by the project profile', { steps: [first, { id: "s", tool: "ssh_run" }] }],
         ['names step "zz" which has not run', { steps: [first, { tool: "gh_list", args: { x: { $ref: "zz" } } }] }],
         ['do not fit "gh_strict"', { steps: [first, { tool: "gh_strict", args: { nme: "x" } }] }],
-        ["is not in \"gh_list\"'s output schema", { steps: [first, { tool: "gh_list", args: { x: { $ref: "a[structured].q" } } }] }],
+        [
+          'is not in "gh_list"\'s output schema',
+          { steps: [first, { tool: "gh_list", args: { x: { $ref: "a[structured].q" } } }] },
+        ],
       ];
       for (const [needle, request] of arms) {
         const dry = await exec({ ...request, dryRun: true });
@@ -413,7 +433,12 @@ describe("mcp_connect_exec v2", () => {
       });
       const result = await exec({
         steps: [
-          { parallel: [{ id: "s", tool: "gh_slow" }, { id: "f", tool: "gh_fast" }] },
+          {
+            parallel: [
+              { id: "s", tool: "gh_slow" },
+              { id: "f", tool: "gh_fast" },
+            ],
+          },
           { id: "j", tool: "gh_join", args: { a: { $ref: "s" }, b: { $ref: "f" } } },
         ],
         return: "j",
@@ -489,7 +514,15 @@ describe("mcp_connect_exec v2", () => {
         ok: () => text("x"),
       });
       const result = await exec({
-        steps: [{ parallel: [{ id: "a", tool: "gh_bad" }, { id: "b", tool: "gh_ok" }, { id: "c", tool: "gh_ok" }] }],
+        steps: [
+          {
+            parallel: [
+              { id: "a", tool: "gh_bad" },
+              { id: "b", tool: "gh_ok" },
+              { id: "c", tool: "gh_ok" },
+            ],
+          },
+        ],
       });
       expect(body(result)).toEqual({ ok: false, failedStep: "a", error: "boom", partial: {}, notRun: ["b", "c"] });
       expect(stats.calls).toHaveLength(1);

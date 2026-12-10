@@ -342,21 +342,20 @@ export const META_TOOLS = {
     // Joined rather than one literal so the step cap can be interpolated from
     // MAX_EXEC_STEPS -- the constant validateExecRequest actually enforces.
     description: [
-      "Run a short DECLARATIVE pipeline of upstream tool calls in one round-trip, when you already know the 2-4 calls and one step's output feeds another's args -- e.g. `a = gh_list_prs(); b = gh_get_pr(a[0].number); return b`. No expressions, branches or arithmetic. Steps run in order; the only data flow is `{\"$ref\": \"<stepId>[.path.to.value]\"}` (dot keys, `[N]`/`.N` indexing; `<stepId>[structured].path` reads structuredContent), substituting a prior step's output into a later step's args. A `$ref` reads the output as the server sent it, before the pruning and size cap applied to the echoed copy. Each `tool` is a namespaced name, or a bare one only one server has: a loaded server is called directly; a cached unloaded one is loaded on first use (joining this session). A compliance-floor refusal is decided before step 0 runs and refuses the whole pipeline with nothing done, so a re-run repeats no side effect; a server-cap refusal is only knowable when the step is reached and fails it there, with `partial` holding what already ran. A name neither loaded nor cached, or on a disabled/profile-blocked server, fails its step.",
+      'Run a short DECLARATIVE pipeline of upstream tool calls in one round-trip, when you already know the 2-4 calls and one step\'s output feeds another\'s args -- e.g. `a = gh_list_prs(); b = gh_get_pr(a[0].number); return b`. No expressions, branches or arithmetic. Steps run in order; the only data flow is `{"$ref": "<stepId>[.path.to.value]"}` (dot keys, `[N]`/`.N` indexing; `<stepId>[structured].path` reads structuredContent). A `$ref` reads the output as the server sent it, before the pruning and size cap on the echoed copy. Each `tool` is a namespaced name, or a bare one only one server has: a loaded server is called directly, a cached unloaded one loads on first use. A compliance-floor refusal is decided before step 0 runs and refuses the whole pipeline with nothing done, so a re-run repeats no side effect; a server-cap refusal is only knowable when the step is reached, failing it there with `partial` holding what ran. An unknown or disabled-server name fails its step.',
       `Max ${MAX_EXEC_STEPS} steps per exec.`,
       // The fan-out caps, from the constants handleExec enforces. Each option
       // is described ONCE, on its schema property; this line only says they
       // exist and what bounds them.
-      `Fan-out: a step's \`forEach\`, or a \`{ parallel: [steps] }\` entry; max ${MAX_EXEC_CONCURRENCY} calls at once, ${MAX_EXEC_FANOUT} per forEach, ${MAX_EXEC_CALLS} per exec. \`pick\` trims a step's echoed output.`,
-      `Refused before step 0: plain \`exec: ...\` text; a later failure: \`{ ok: false, failedStep, error, partial }\`. Success returns \`{ ok: true, result, steps }\`; with a named \`return\`, \`result\` is that step's output, \`stepKeys\` is added, and \`steps\` holds the others, dropped once they exceed about ${EXEC_ECHO_BUDGET_KB} KB. Name a \`return\` when one value is enough: it keeps a large intermediate out of your context.`,
+      `Fan-out: a step's \`forEach\`, or a \`{ parallel: [steps] }\` entry; max ${MAX_EXEC_CONCURRENCY} at once, ${MAX_EXEC_FANOUT} per forEach, ${MAX_EXEC_CALLS} per exec. \`pick\` trims a step's echoed output.`,
+      `Refused before step 0: plain \`exec: ...\` text; a later failure: \`{ ok: false, failedStep, error, partial }\`. Success returns \`{ ok: true, result, steps }\`; with a named \`return\`, \`result\` is that step's output, \`stepKeys\` is added, and \`steps\` holds the others, dropped once they exceed about ${EXEC_ECHO_BUDGET_KB} KB.`,
     ].join(" "),
     inputSchema: {
       type: "object" as const,
       properties: {
         steps: {
           type: "array",
-          description:
-            "Ordered entries: a tool call `{ id?, tool, args? }`, or `{ parallel: [...] }`.",
+          description: "Ordered entries: a tool call `{ id?, tool, args? }`, or `{ parallel: [...] }`.",
           items: {
             type: "object",
             properties: {

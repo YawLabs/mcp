@@ -9924,7 +9924,7 @@ export class ConnectServer {
         const route = this.toolRoutes.get(step.tool);
         if (!route || route.deferred) continue;
         const serverRefusal = this.toolRouteRefusal(step.tool);
-        if (serverRefusal) continue;
+        if (!serverRefusal) continue;
         return {
           content: [{ type: "text", text: `exec: step "${stepBindingKey(step, i)}": ${serverRefusal} No step ran.` }],
           isError: true,
@@ -10173,7 +10173,11 @@ export class ConnectServer {
         plan,
         // `static` counts the calls known now; each forEach adds up to
         // MAX_EXEC_FANOUT more, decided when its array resolves.
-        calls: { static: steps.filter((s) => !s.forEach).length, forEach: steps.filter((s) => s.forEach).length, max: MAX_EXEC_CALLS },
+        calls: {
+          static: steps.filter((s) => !s.forEach).length,
+          forEach: steps.filter((s) => s.forEach).length,
+          max: MAX_EXEC_CALLS,
+        },
       };
       return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
     }
@@ -10256,7 +10260,10 @@ export class ConnectServer {
       await settleIdleTracking();
       return {
         content: [
-          { type: "text", text: JSON.stringify({ ok: false, failedStep: key, error, partial: echoed, ...extra }, null, 2) },
+          {
+            type: "text",
+            text: JSON.stringify({ ok: false, failedStep: key, error, partial: echoed, ...extra }, null, 2),
+          },
         ],
         isError: true as const,
       };
@@ -10270,7 +10277,7 @@ export class ConnectServer {
       if (!step.pick) return outcome.echo;
       const picked = projectPick(outcome.payload, step.pick, outcome.structured);
       const cap = resolveMaxResultBytes();
-      return cap < 0 && serializedBytes(picked) > cap ? outcome.echo : picked;
+      return cap > 0 && serializedBytes(picked) > cap ? outcome.echo : picked;
     };
 
     // Resolve one call's args. `scope` is the bindings map, plus `$item` /
@@ -10301,7 +10308,11 @@ export class ConnectServer {
     // One upstream call, with its learning booked. Every call exec makes goes
     // through here, sequential or fanned out. A throw from handleToolCall
     // propagates; the caller settles idle tracking before rethrowing.
-    const dispatchCall = async (step: Step, key: string, resolvedArgs: Record<string, unknown>): Promise<CallOutcome> => {
+    const dispatchCall = async (
+      step: Step,
+      key: string,
+      resolvedArgs: Record<string, unknown>,
+    ): Promise<CallOutcome> => {
       callsMade++;
 
       // Dispatch through the same handleToolCall path that normal
@@ -10424,7 +10435,12 @@ export class ConnectServer {
     // failure reply uses. `threw` never reaches here (it is rethrown).
     const CANCELLED = "exec: cancelled before this call ran";
     const runCalls = async (tasks: Array<() => Promise<CallOutcome>>) => {
-      const results = await runPool(tasks, concurrency, (r) => !r.ok, () => signal?.aborted === true);
+      const results = await runPool(
+        tasks,
+        concurrency,
+        (r) => !r.ok,
+        () => signal?.aborted === true,
+      );
       const thrown = results.find((r) => r.state === "threw");
       if (thrown?.state === "threw") {
         // Every ordinary exit from this method settles idle tracking (and
@@ -10459,7 +10475,9 @@ export class ConnectServer {
           return failure(key, `step "${key}": the group would pass the ${MAX_EXEC_CALLS}-call limit of one exec`);
         }
         const outcomes = await runCalls(
-          members.map((m, n) => () => dispatchCall(m.step, m.key, (resolved[n] as { args: Record<string, unknown> }).args)),
+          members.map(
+            (m, n) => () => dispatchCall(m.step, m.key, (resolved[n] as { args: Record<string, unknown> }).args),
+          ),
         );
         const failed: Array<{ step: string; error: string }> = [];
         const notRun: string[] = [];
@@ -10505,13 +10523,22 @@ export class ConnectServer {
           return failure(key, `step "${key}": ${err instanceof Error ? err.message : String(err)}`);
         }
         if (!Array.isArray(items)) {
-          return failure(key, `step "${key}": forEach $ref "${ref}" is not an array (${items === null ? "null" : typeof items})`);
+          return failure(
+            key,
+            `step "${key}": forEach $ref "${ref}" is not an array (${items === null ? "null" : typeof items})`,
+          );
         }
         if (items.length > MAX_EXEC_FANOUT) {
-          return failure(key, `step "${key}": forEach over ${items.length} items; max is ${MAX_EXEC_FANOUT}. No call of this step ran.`);
+          return failure(
+            key,
+            `step "${key}": forEach over ${items.length} items; max is ${MAX_EXEC_FANOUT}. No call of this step ran.`,
+          );
         }
         if (callsMade + items.length > MAX_EXEC_CALLS) {
-          return failure(key, `step "${key}": forEach over ${items.length} items would pass the ${MAX_EXEC_CALLS}-call limit of one exec. No call of this step ran.`);
+          return failure(
+            key,
+            `step "${key}": forEach over ${items.length} items would pass the ${MAX_EXEC_CALLS}-call limit of one exec. No call of this step ran.`,
+          );
         }
         const resolved = items.map((item, n) =>
           resolveStepArgs(step, key, { ...bindings, [FOREACH_ITEM]: item, [FOREACH_INDEX]: n }),
