@@ -31,9 +31,15 @@ import {
   deriveNamespace,
   findShadowingProjectBundles,
   isRemoteEntry,
+  isUserGlobalBundlesPath,
   jsonErrorLocation,
   localBundlesPath,
   namespacesForStoredIdentity,
+  ProjectRegrantError,
+  projectShadowFor,
+  rawIsTrusted,
+  regrantWritten,
+  resolveProjectBundlesTarget,
   STORED_TARGET_RE,
   serializeBundleWrite,
   withBundlesLock,
@@ -139,21 +145,32 @@ Flags:
                       A refused or declined confirmation emits an
                       {"ok":false,...} envelope on stderr, so a script never
                       has to read prose to tell why nothing was written.
+  --project           Edit the project's .yaw-mcp/bundles.json (the nearest
+                      one at or above the current directory) instead of
+                      yours. A file that was trusted before the edit stays
+                      trusted; one that was not still needs \`yaw-mcp trust\`.
+                      That file is usually committed: use --secret, not a
+                      literal value, for a credential.
 `;
 
-export const ENABLE_USAGE = `Usage: yaw-mcp enable <slug-or-namespace> [--json]
+export const ENABLE_USAGE = `Usage: yaw-mcp enable <slug-or-namespace> [--json] [--project]
 
   Mark a server in ~/.yaw-mcp/bundles.json loadable ("isActive": true).
   Exactly \`yaw-mcp set <slug-or-namespace> isActive=true\`, and it takes the
   same target \`yaw-mcp remove\` does. Comments in the file survive.
+  --project edits the project's .yaw-mcp/bundles.json instead of yours.
 `;
 
-export const DISABLE_USAGE = `Usage: yaw-mcp disable <slug-or-namespace> [--json]
+export const DISABLE_USAGE = `Usage: yaw-mcp disable <slug-or-namespace> [--json] [--project]
 
   Keep a server in ~/.yaw-mcp/bundles.json out of the loaded set
   ("isActive": false) without removing it -- the entry, and any env value
   stored on it, stay put. Exactly \`yaw-mcp set <slug-or-namespace>
   isActive=false\`. Re-enable with \`yaw-mcp enable\`. Comments survive.
+  --project edits the project's .yaw-mcp/bundles.json instead of yours. It
+  disables an entry that file has; it does not turn off one of your own
+  servers for the project (that is a {"namespace": ..., "disabled": true}
+  entry in a project file that says "extends": "user").
 `;
 
 // The target shape is STORED_TARGET_RE (local-bundles.ts), the same constant
@@ -186,10 +203,14 @@ export interface SetCommandOptions {
   /** The vault passphrase, handed to runSecrets as its embedder/test hook.
    *  The CLI parser never sets it: the env var or the TTY prompt does. */
   passphrase?: string;
+  /** `--project`: edit the project's .yaw-mcp/bundles.json instead of the
+   *  user-global file, re-granting its trust as `add --project` does. */
+  project?: boolean;
   home?: string;
-  /** For the shadow check only -- `set` always writes the user-global file.
-   *  A project bundles.json fully REPLACES that file on load, so an edit made
-   *  while one is in effect is real on disk and invisible in the session. */
+  /** Where the project file is looked for: under --project the file to edit,
+   *  otherwise the one a user-global edit may be shadowed by (a project
+   *  bundles.json replaces the user file on load -- wholly, or per namespace
+   *  under "extends": "user"). */
   cwd?: string;
   /** Passed explicitly to the shadow check rather than defaulted inside it:
    *  the verdict is trust-aware and YAW_MCP_TRUST_PROJECT is the documented
@@ -247,6 +268,7 @@ export function parseSetArgs(
     else if (a === "--secret") opts.secret = true;
     else if (a === "--stdin") opts.fromStdin = true;
     else if (a === "--no-recovery") opts.noRecovery = true;
+    else if (a === "--project") opts.project = true;
     else if (a === "--secret-name") {
       const v = argv[++i];
       // A following flag is a MISSING name, not a vault entry called "--json"
@@ -390,6 +412,7 @@ export function parseToggleArgs(
   const positional: string[] = [];
   for (const a of argv) {
     if (a === "--json") opts.json = true;
+    else if (a === "--project") opts.project = true;
     else if (a === "--help" || a === "-h") return { ok: false, error: usage, help: true };
     else if (a.startsWith("-")) return { ok: false, error: `Unknown flag: ${a}\n${usage}` };
     else positional.push(a);
@@ -546,15 +569,26 @@ export async function runSet(opts: SetCommandOptions): Promise<SetCommandResult>
   }
 
   const home = opts.home ?? homedir();
-  const path = localBundlesPath(userConfigDir(home));
+  const cwd = opts.cwd ?? process.cwd();
+  const env = opts.env ?? process.env;
+  // The file this run edits: the user's, or under --project the project's.
+  // Never created here -- `set` changes entries, `add` makes them.
+  const file = await resolveProjectBundlesTarget(opts.project === true, home, cwd, env);
+  if ("error" in file) {
+    printErr(`yaw-mcp ${verb}: ${displaySafe(file.error)}`);
+    return { exitCode: 1, written: [] };
+  }
+  const path = file.path;
   if (!existsSync(path)) {
     printErr(
-      `yaw-mcp ${verb}: no servers configured yet (${path} does not exist). Add one with \`yaw-mcp add <slug>\`.`,
+      file.configDir !== undefined
+        ? `yaw-mcp ${verb}: ${path} does not exist. Add a server to it with \`yaw-mcp add <slug> --project\`.`
+        : `yaw-mcp ${verb}: no servers configured yet (${path} does not exist). Add one with \`yaw-mcp add <slug>\`.`,
     );
     return { exitCode: 1, written: [] };
   }
 
-  const ctx: SetContext = { verb, target, path, home, print, printErr, err };
+  const ctx: SetContext = { verb, target, path, home, cwd, env, configDir: file.configDir, print, printErr, err };
   if (opts.secret) return runSetSecret(opts, ctx);
 
   // The refusals and the [y/N] confirmation run OUTSIDE the lock, the order
@@ -574,30 +608,36 @@ export async function runSet(opts: SetCommandOptions): Promise<SetCommandResult>
   // lock alone left `set` able to interleave with an in-process upsert --
   // real for an embedded caller or a test that runs the verbs back to back.
   return serializeBundleWrite(() =>
-    withBundlesLock(home, async () => {
-      // Re-read under the lock: the write splices into THIS text, never the
-      // pre-prompt one, so another writer's update cannot be lost.
-      const loc = await locateEntry(ctx, assignments);
-      if (!loc.ok) return loc.result;
-      // Compare against the pre-lock read, which the [y/N] prompt (when one
-      // ran -- not under --force, nor when nothing is destroyed) was based on.
-      // If another writer changed a targeted env value since, refuse rather
-      // than overwrite a value this run never looked at -- compared by JSON text, as
-      // runSetSecret does, since a non-string value is a fresh object per parse.
-      const changedKeys = [...new Set(assignments.filter((a) => a.field === "env").map((a) => a.key as string))].filter(
-        (key) => JSON.stringify(loc.originalEnv[key]) !== JSON.stringify(pre.originalEnv[key]),
-      );
-      if (changedKeys.length > 0) {
-        const what = changedKeys.map((k) => `env.${k}`).join(", ");
-        const error = `${what} on "${pre.namespace}" changed in ${path} since it was read -- nothing was written; re-run to apply.`;
-        if (opts.json) printErr(JSON.stringify({ ok: false, error, path, namespace: pre.namespace }));
-        else printErr(`yaw-mcp ${verb}: ${error}`);
-        return { exitCode: 1, written: [] };
-      }
-      const projected = projectEnv(ctx, loc, assignments);
-      if (!projected.ok) return projected.result;
-      return applyAssignments(opts, ctx, loc, assignments);
-    }),
+    withBundlesLock(
+      home,
+      async () => {
+        // Re-read under the lock: the write splices into THIS text, never the
+        // pre-prompt one, so another writer's update cannot be lost.
+        const loc = await locateEntry(ctx, assignments);
+        if (!loc.ok) return loc.result;
+        // Compare against the pre-lock read, which the [y/N] prompt (when one
+        // ran -- not under --force, nor when nothing is destroyed) was based on.
+        // If another writer changed a targeted env value since, refuse rather
+        // than overwrite a value this run never looked at -- compared by JSON text, as
+        // runSetSecret does, since a non-string value is a fresh object per parse.
+        const changedKeys = [
+          ...new Set(assignments.filter((a) => a.field === "env").map((a) => a.key as string)),
+        ].filter((key) => JSON.stringify(loc.originalEnv[key]) !== JSON.stringify(pre.originalEnv[key]));
+        if (changedKeys.length > 0) {
+          const what = changedKeys.map((k) => `env.${k}`).join(", ");
+          const error = `${what} on "${pre.namespace}" changed in ${path} since it was read -- nothing was written; re-run to apply.`;
+          if (opts.json) printErr(JSON.stringify({ ok: false, error, path, namespace: pre.namespace }));
+          else printErr(`yaw-mcp ${verb}: ${error}`);
+          return { exitCode: 1, written: [] };
+        }
+        const projected = projectEnv(ctx, loc, assignments);
+        if (!projected.ok) return projected.result;
+        return applyAssignments(opts, ctx, loc, assignments);
+      },
+      // The lock beside the file being edited: the project's under --project,
+      // never nested with the user-global one.
+      ctx.configDir,
+    ),
   );
 }
 
@@ -608,6 +648,11 @@ interface SetContext {
   target: string;
   path: string;
   home: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  /** Set under --project: the project's `.yaw-mcp/`, whose bundles.json is
+   *  `path`. It is the lock directory and what makes the write re-grant. */
+  configDir?: string;
   print: (s?: string) => void;
   printErr: (s: string) => void;
   /** The raw stderr sink, for runSecrets, whose lines carry their own newline. */
@@ -617,6 +662,10 @@ interface SetContext {
 /** The entry a run resolved to, read straight off the file. */
 interface LocatedEntry {
   ok: true;
+  /** The exact bytes read. The trust verdict of a --project edit is taken on
+   *  these, never on `rawText` re-encoded: a utf8 round trip is lossy for
+   *  invalid sequences, and the pin is over bytes. */
+  rawBytes: Buffer;
   rawText: string;
   idx: number;
   entry: Record<string, unknown>;
@@ -634,9 +683,9 @@ type Refused = { ok: false; result: SetCommandResult };
 async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<LocatedEntry | Refused> {
   const { verb, target, path, printErr } = ctx;
   const refuse = (exitCode: number): Refused => ({ ok: false, result: { exitCode, written: [] } });
-  let rawText: string;
+  let rawBytes: Buffer;
   try {
-    rawText = await readFile(path, "utf8");
+    rawBytes = await readFile(path);
   } catch (e) {
     // A DIRECTORY at the bundles.json path is not a permissions problem, and
     // the raw errno ("EISDIR: illegal operation on a directory, read") reads
@@ -652,6 +701,7 @@ async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<
     printErr(`yaw-mcp ${verb}: ${path} could not be read (${(e as Error).message}).`);
     return refuse(1);
   }
+  const rawText = rawBytes.toString("utf8");
   let parsed: unknown;
   try {
     parsed = parseJsonc(rawText);
@@ -719,11 +769,26 @@ async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<
     printErr(
       `yaw-mcp ${verb}: no server named "${target}" in ${path}. Run \`yaw-mcp list\` to see what is configured.`,
     );
+    // The other file may be the one that has it: name the flag that reaches
+    // it rather than leaving the user to guess which file `list` showed.
+    const hint = await otherFileHint(ctx, candidates).catch(() => null);
+    if (hint) printErr(hint);
     return refuse(1);
   }
 
   const entry = servers[idx] as Record<string, unknown>;
   const namespace = String(entry.namespace);
+
+  // A tombstone (`"disabled": true` in a project file that extends the user
+  // one) is not a server: it has no fields to set, and "enabling" it would
+  // write isActive onto an entry that still removes the user's own. Refused,
+  // with the verb that undoes it.
+  if (ctx.configDir !== undefined && entry.disabled === true) {
+    printErr(
+      `yaw-mcp ${verb}: "${namespace}" in ${path} is a tombstone ("disabled": true), not a server; remove it with \`yaw-mcp remove ${namespace} --project\`.`,
+    );
+    return refuse(1);
+  }
 
   // A hand-edited or foreign-written entry can carry an "env" that is not a
   // map -- `null`, an array, a bare string. The LOADER tolerates it (a
@@ -762,7 +827,7 @@ async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<
     const targeted = envAssignments.map((a) => `env.${a.key}`).join(", ");
     printErr(`yaw-mcp ${verb}: "${namespace}" is a remote server, so ${targeted} would never be read.`);
     printErr(
-      `  A remote server spawns no process: its credentials travel in "headers". Re-add it with \`yaw-mcp add ${namespace} --url <url> --header 'Name: value'\`, or edit "headers" in ${path} by hand.`,
+      `  A remote server spawns no process: its credentials travel in "headers". Re-add it with \`yaw-mcp add ${namespace} --url <url> --header 'Name: value'${ctx.configDir !== undefined ? " --project" : ""}\`, or edit "headers" in ${path} by hand.`,
     );
     return refuse(1);
   }
@@ -800,7 +865,7 @@ async function locateEntry(ctx: SetContext, assignments: Assignment[]): Promise<
     Object.create(null),
     (entry.env as Record<string, unknown> | undefined) ?? {},
   );
-  return { ok: true, rawText, idx, entry, namespace, originalEnv };
+  return { ok: true, rawBytes, rawText, idx, entry, namespace, originalEnv };
 }
 
 /** The entry's env as it will stand once `assignments` are applied in order,
@@ -1064,9 +1129,30 @@ async function applyAssignments(
   }
 
   const changed = jsonChanges.length > 0;
+  // A --project edit never widens trust, exactly as `add --project`: the
+  // written bytes are re-granted only when the bytes they replace -- the ones
+  // read under the lock -- held a grant.
+  let projectTrust: "regranted" | "untrusted" | undefined;
   if (changed) {
+    const trustedBefore = ctx.configDir !== undefined && (await rawIsTrusted(path, loc.rawBytes, home));
     await atomicWriteFile(path, text, "utf8", 0o600, 0o700);
+    if (ctx.configDir !== undefined) {
+      projectTrust = "untrusted";
+      if (trustedBefore) {
+        try {
+          await regrantWritten(path, text, home);
+          projectTrust = "regranted";
+        } catch (e) {
+          if (!(e instanceof ProjectRegrantError)) throw e;
+          // Written, and no longer trusted: the message says both.
+          if (opts.json) printErr(JSON.stringify({ ok: false, error: e.message, path, namespace, written: true }));
+          else printErr(`yaw-mcp ${ctx.verb}: ${displaySafe(e.message)}`);
+          return { exitCode: 1, written: [path] };
+        }
+      }
+    }
   }
+  const projectFlag = ctx.configDir !== undefined ? " --project" : "";
 
   if (opts.json) {
     print(
@@ -1075,6 +1161,7 @@ async function applyAssignments(
         path,
         namespace,
         changed,
+        ...(projectTrust ? { projectTrust } : {}),
         changes: jsonChanges,
         unchanged: jsonUnchanged,
         // The vault side of a --secret run: its name and the reference,
@@ -1092,6 +1179,7 @@ async function applyAssignments(
           : {}),
       }),
     );
+    trustNotes(printErr, path, projectTrust);
     return { exitCode: 0, written: changed ? [path] : [] };
   }
 
@@ -1123,25 +1211,80 @@ async function applyAssignments(
     const stillDisabled = !isActiveTouched && entry.isActive === false;
     if (stillDisabled) {
       print(
-        `Note: "${namespace}" is "isActive": false, so it will NOT load. Run \`yaw-mcp enable ${namespace}\` to turn it on.`,
+        `Note: "${namespace}" is "isActive": false, so it will NOT load. Run \`yaw-mcp enable ${namespace}${projectFlag}\` to turn it on.`,
       );
     }
+    trustNotes(printErr, path, projectTrust);
     // A project bundles.json REPLACES the user-global file on load rather
     // than merging with it, so an edit made while one is in effect is real on
     // disk and invisible in the session. `add` and `remove` both say so; a
     // `set` that reported success and changed nothing observable was the
     // worst of the three, because there is no new entry to go looking for.
-    const shadow = await findShadowingProjectBundles(opts.cwd ?? process.cwd(), home, opts.env ?? process.env).catch(
-      () => null,
-    );
-    if (shadow) {
+    //
+    // Per namespace (projectShadowFor): a project file that says `"extends":
+    // "user"` shadows only what it names. A --project edit IS the project
+    // file, so it has nothing to be shadowed by.
+    const shadow =
+      ctx.configDir !== undefined ? null : await projectShadowFor(namespace, ctx.cwd, home, ctx.env).catch(() => null);
+    if (shadow?.kind === "replace") {
       printErr(
-        `Note: ${displaySafe(shadow)} overrides your user-global bundles.json, so this change won't take effect until you make it there or remove that file.`,
+        `Note: ${displaySafe(shadow.path)} overrides your user-global bundles.json, so this change won't take effect until you make it there (--project) or remove that file.`,
+      );
+    } else if (shadow?.kind === "override") {
+      printErr(
+        `Note: ${displaySafe(shadow.path)} defines its own "${namespace}", which replaces this entry while you work in that project. Change that one with --project.`,
+      );
+    } else if (shadow?.kind === "tombstone") {
+      printErr(
+        `Note: ${displaySafe(shadow.path)} turns "${namespace}" off ("disabled": true), so this change won't show in that project.`,
       );
     }
-    print("A running yaw-mcp applies it on its next mcp_connect_* call -- no client restart.");
+    if (projectTrust !== "untrusted") {
+      print("A running yaw-mcp applies it on its next mcp_connect_* call -- no client restart.");
+    }
   }
   return { exitCode: 0, written: changed ? [path] : [] };
+}
+
+/** The two lines every project write ends on (`add --project` prints the
+ *  same pair): which side of the trust gate the new bytes are on. */
+function trustNotes(printErr: (s: string) => void, path: string, trust: "regranted" | "untrusted" | undefined): void {
+  if (trust === "regranted") {
+    printErr(`Note: ${path} was trusted before this edit, so the new contents are trusted too.`);
+  } else if (trust === "untrusted") {
+    printErr(`Note: ${path} is not trusted on this machine, so it does not load until you run yaw-mcp trust.`);
+  }
+}
+
+/** For a target the edited file does not have: says so when the OTHER file
+ *  (the project's for a plain run, the user's under --project) has an entry
+ *  one of `candidates` names. Read raw -- it only words a hint. Null when
+ *  there is nothing to say. */
+async function otherFileHint(ctx: SetContext, candidates: string[]): Promise<string | null> {
+  const project = ctx.configDir !== undefined;
+  let other: string;
+  if (project) {
+    other = localBundlesPath(userConfigDir(ctx.home));
+  } else {
+    // Trust-aware, like the shadow note: a project file the loader ignores
+    // is not what `list` showed.
+    const inEffect = await findShadowingProjectBundles(ctx.cwd, ctx.home, ctx.env);
+    if (inEffect === null || isUserGlobalBundlesPath(inEffect, ctx.home)) return null;
+    other = inEffect;
+  }
+  let servers: unknown;
+  try {
+    servers = (parseJsonc(await readFile(other, "utf8")) as { servers?: unknown } | null)?.servers;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(servers)) return null;
+  const ns = candidates.find((c) => servers.some((s) => (s as { namespace?: unknown } | null)?.namespace === c));
+  if (ns === undefined) return null;
+  const name = displaySafe(ns);
+  return project
+    ? `  "${name}" is in your user-global ${displaySafe(other)}: drop --project to edit it there. To turn it off for this project only, add {"namespace": "${name}", "disabled": true} to ${displaySafe(ctx.path)} (which must say "extends": "user").`
+    : `  "${name}" is defined in ${displaySafe(other)}: re-run with --project to edit it there.`;
 }
 
 /** runSecrets's stderr as `set --secret` passes it on. runSecrets prefixes
@@ -1294,7 +1437,7 @@ async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<S
   }
   const secret: SecretWrite = { key, name, ref, replaced, freshVault, recovery };
 
-  const finishCmd = `yaw-mcp set ${pre.namespace} env.${key}='${ref}'`;
+  const finishCmd = `yaw-mcp set ${pre.namespace} env.${key}='${ref}'${ctx.configDir !== undefined ? " --project" : ""}`;
   const finishHint = `  The secret "${name}" IS in the vault; finish with \`${finishCmd}\`.`;
   // Every failure past this point leaves the secret stored and the reference
   // unwritten. In prose that is the finish hint; under --json it is ONE stderr
@@ -1325,29 +1468,34 @@ async function runSetSecret(opts: SetCommandOptions, ctx: SetContext): Promise<S
   };
   try {
     return await serializeBundleWrite(() =>
-      withBundlesLock(home, async () => {
-        // locateEntry's refusals are captured rather than printed, so --json
-        // can carry them in the one envelope instead of a prose line before it.
-        const locErr: string[] = [];
-        const loc = await locateEntry({ ...ctx, printErr: (s) => locErr.push(s) }, [assignment]);
-        if (!loc.ok) return failAfterVault(loc.result.exitCode, locErr);
-        // The overwrite was confirmed against the value read before the
-        // prompts. If another writer changed it since, that confirmation was
-        // for a different value -- refuse rather than destroy one the user
-        // never saw a question about.
-        // By the value's JSON text, not identity: a non-string value (a
-        // hand-written object) is a fresh object on every parse, so `!==`
-        // reported a change that never happened.
-        if (
-          loc.namespace !== pre.namespace ||
-          JSON.stringify(loc.originalEnv[key]) !== JSON.stringify(pre.originalEnv[key])
-        ) {
-          return failAfterVault(1, [
-            `yaw-mcp ${verb}: env.${key} on "${pre.namespace}" changed in ${path} while you were entering the secret.`,
-          ]);
-        }
-        return applyAssignments(opts, ctx, loc, [assignment], secret);
-      }),
+      withBundlesLock(
+        home,
+        async () => {
+          // locateEntry's refusals are captured rather than printed, so --json
+          // can carry them in the one envelope instead of a prose line before it.
+          const locErr: string[] = [];
+          const loc = await locateEntry({ ...ctx, printErr: (s) => locErr.push(s) }, [assignment]);
+          if (!loc.ok) return failAfterVault(loc.result.exitCode, locErr);
+          // The overwrite was confirmed against the value read before the
+          // prompts. If another writer changed it since, that confirmation was
+          // for a different value -- refuse rather than destroy one the user
+          // never saw a question about.
+          // By the value's JSON text, not identity: a non-string value (a
+          // hand-written object) is a fresh object on every parse, so `!==`
+          // reported a change that never happened.
+          if (
+            loc.namespace !== pre.namespace ||
+            JSON.stringify(loc.originalEnv[key]) !== JSON.stringify(pre.originalEnv[key])
+          ) {
+            return failAfterVault(1, [
+              `yaw-mcp ${verb}: env.${key} on "${pre.namespace}" changed in ${path} while you were entering the secret.`,
+            ]);
+          }
+          return applyAssignments(opts, ctx, loc, [assignment], secret);
+        },
+        // The project's lock under --project; see runSet.
+        ctx.configDir,
+      ),
     );
   } catch (e) {
     // The lock wait timing out (or the write failing) after the vault write

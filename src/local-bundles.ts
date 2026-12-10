@@ -4,10 +4,19 @@
 // File path: ~/.yaw-mcp/bundles.json (user-global) or
 //            <project>/.yaw-mcp/bundles.json (project-local override).
 //
-// Project-local FULLY overrides user-global -- no merge. That keeps the
-// mental model simple: if you've committed a .yaw-mcp/bundles.json with
-// your repo, the team gets exactly that set, no surprises from a
+// By DEFAULT project-local FULLY overrides user-global -- no merge. That
+// keeps the mental model simple: if you've committed a .yaw-mcp/bundles.json
+// with your repo, the team gets exactly that set, no surprises from a
 // teammate's user-global file leaking in.
+//
+// OPT-IN LAYERING: a project file whose top level says `"extends": "user"`
+// is merged ON TOP of the user-global file instead (mergeEffectiveServers):
+// the user's servers load, a project entry replaces the user entry of the
+// same namespace WHOLE (never field by field -- a project command must not
+// inherit the user entry's env), and a project entry `{"namespace": "x",
+// "disabled": true}` is a tombstone that drops the user's "x". The flag and
+// every tombstone are bytes of the project file, so the trust pin below covers
+// them: flipping `extends` is a "changed" file like any other edit.
 //
 // SECURITY: that override only applies to a project file the user has
 // EXPLICITLY approved via `yaw-mcp trust` (see trust.ts). A project
@@ -26,6 +35,9 @@
 // before -- see projectFileIsHonoured. The user-global
 // ~/.yaw-mcp/bundles.json is the user's own file and is NEVER gated.
 // YAW_MCP_TRUST_PROJECT=1 opts out of the check for CI/automation.
+// An untrusted project file is dropped before it is PARSED, so its `extends`
+// and its tombstones are never read: it cannot remove, replace or add to the
+// user-global set.
 //
 // If neither file exists, yaw-mcp starts with an empty server list and
 // surfaces the "no servers configured" hint pointing at `yaw-mcp add <slug>`
@@ -53,7 +65,7 @@ import { acquireUpgradeLock } from "./auto-upgrade.js";
 import { editJsoncPath, parseJsonc, stripJsoncComments, stripTrailingCommas } from "./jsonc.js";
 import { log } from "./logger.js";
 import { managedNodeBin } from "./oam-spawn.js";
-import { findProjectConfigDir, gitBuildDir, normalizeForCompare, userConfigDir } from "./paths.js";
+import { CONFIG_DIRNAME, findProjectConfigDir, gitBuildDir, normalizeForCompare, userConfigDir } from "./paths.js";
 import { SECRET_NAME_RE } from "./secrets-vault.js";
 import {
   grantTrust,
@@ -80,6 +92,11 @@ export const CURRENT_BUNDLES_SCHEMA_VERSION = 1;
  *  stored: the loader derives it from a content hash (see hashContent). */
 export interface LocalBundlesFile {
   version?: number;
+  /** `"extends": "user"` in a PROJECT file: load the user-global servers too,
+   *  with this file's entries layered on top (see mergeEffectiveServers).
+   *  Absent, the project file fully replaces the user-global one. Has no
+   *  effect in the user-global file itself. */
+  extends?: "user";
   servers: Array<Partial<UpstreamServerConfig>>;
   /** Config-level default runtime for servers that don't set a per-server
    *  `runtime`. Per-server `"node"` stays an escape hatch under a default of
@@ -823,13 +840,154 @@ function parseBundlesContent(
       `${path}: ignoring invalid 'defaultRuntime' ${JSON.stringify(obj.defaultRuntime)} (expected "oam" or "node")`,
     );
   }
-  return { version, servers: rawServers as Array<Partial<UpstreamServerConfig>>, defaultRuntime };
+  // Opt-in layering. Exactly the string "user"; anything else present is
+  // dropped with a warning and the file stays a full replace -- failing
+  // towards the default, never towards a merge nobody asked for.
+  let extendsUser: "user" | undefined;
+  if (obj.extends === "user") {
+    extendsUser = "user";
+  } else if (obj.extends !== undefined) {
+    warnings.push(
+      `${path}: ignoring invalid 'extends' ${JSON.stringify(obj.extends)} (expected "user") -- this file fully replaces your user-global bundles.json`,
+    );
+  }
+  return {
+    version,
+    ...(extendsUser ? { extends: extendsUser } : {}),
+    servers: rawServers as Array<Partial<UpstreamServerConfig>>,
+    defaultRuntime,
+  };
+}
+
+/** Whether a raw entry launches something (command, url or git block). */
+function rawEntryHasLaunch(e: Record<string, unknown>): boolean {
+  return (
+    (typeof e.command === "string" && e.command.trim() !== "") ||
+    (typeof e.url === "string" && e.url.trim() !== "") ||
+    e.git !== undefined
+  );
+}
+
+/** `disabled` means something only in a project file that extends the user
+ *  one. Anywhere else the key is ignored, as it always was -- and said so
+ *  once, because the reader who wrote it expects a server to be gone. */
+function warnDisabledIgnored(rawServers: readonly unknown[], path: string, warnings: string[]): void {
+  const named: string[] = [];
+  for (const s of rawServers) {
+    if (!s || typeof s !== "object" || Array.isArray(s)) continue;
+    const e = s as Record<string, unknown>;
+    if (e.disabled === undefined || e.disabled === false) continue;
+    named.push(typeof e.namespace === "string" && NAMESPACE_RE.test(e.namespace) ? `"${e.namespace}"` : "(unnamed)");
+  }
+  if (named.length === 0) return;
+  warnings.push(
+    `${path}: ignoring "disabled" on ${[...new Set(named)].join(", ")} -- it is only honoured in a project file with "extends": "user"; use "isActive": false to turn a server off`,
+  );
+}
+
+/** Where an effective server came from under `"extends": "user"`. */
+export type BundleSource = "project" | "user";
+
+export interface EffectiveServers {
+  /** The user's entries the project file does not name, in the user's order,
+   *  then the project's own entries in its order. */
+  servers: UpstreamServerConfig[];
+  /** The project's own entries (a subset of `servers`). */
+  projectServers: UpstreamServerConfig[];
+  /** Which file each effective namespace came from. */
+  sources: Record<string, BundleSource>;
+  /** User entries a project entry of the same namespace replaced. */
+  overridden: UpstreamServerConfig[];
+  /** User entries a project tombstone removed. */
+  tombstoned: UpstreamServerConfig[];
+  /** Every namespace the project file tombstones, whether or not the user
+   *  file has it. */
+  tombstones: string[];
+}
+
+/**
+ * The effective server set of a project file that says `"extends": "user"`.
+ * Pure. `userServers` is the user-global file as the loader validated it.
+ *
+ * WHOLE-ENTRY replace, never a field merge: a project entry that reuses a
+ * user namespace must not inherit that entry's env or headers, which are the
+ * user's credentials. A tombstone never reaches validateEntry, so it cannot
+ * launch anything whatever else it carries. A tombstone naming a namespace
+ * the user file does not have is silent: a shared file cannot know what each
+ * teammate has.
+ */
+export function mergeEffectiveServers(
+  projectRaw: readonly unknown[],
+  userServers: readonly UpstreamServerConfig[],
+  warnings: string[],
+  home: string = homedir(),
+): EffectiveServers {
+  const tombstones: string[] = [];
+  const candidates: UpstreamServerConfig[] = [];
+  for (const raw of projectRaw) {
+    const e = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+    if (e !== null && e.disabled !== undefined && e.disabled !== false) {
+      const namespace = typeof e.namespace === "string" ? e.namespace : "";
+      if (!NAMESPACE_RE.test(namespace)) {
+        warnings.push(`bundles.json: skipping server with invalid namespace ${JSON.stringify(namespace)}`);
+        continue;
+      }
+      if (e.disabled !== true) {
+        // Neither spawned nor treated as a tombstone: a typo must not decide
+        // either way.
+        warnings.push(
+          `bundles.json: skipping "${namespace}": invalid disabled ${JSON.stringify(e.disabled)} (expected true or false)`,
+        );
+        continue;
+      }
+      if (rawEntryHasLaunch(e)) {
+        warnings.push(
+          `bundles.json: "${namespace}" is "disabled": true, so its command/url/git is ignored and your user-global "${namespace}" is removed`,
+        );
+      }
+      if (!tombstones.includes(namespace)) tombstones.push(namespace);
+      continue;
+    }
+    const validated = validateEntry(raw, warnings, home);
+    if (validated) candidates.push(validated);
+  }
+  const dead = new Set(tombstones);
+  const projectServers: UpstreamServerConfig[] = [];
+  const warned = new Set<string>();
+  for (const s of candidates) {
+    if (dead.has(s.namespace)) {
+      if (!warned.has(s.namespace)) {
+        warnings.push(
+          `bundles.json: "${s.namespace}" is both defined and "disabled": true in the project file; the tombstone wins`,
+        );
+        warned.add(s.namespace);
+      }
+      continue;
+    }
+    projectServers.push(s);
+  }
+  const named = new Set(projectServers.map((s) => s.namespace));
+  const kept: UpstreamServerConfig[] = [];
+  const overridden: UpstreamServerConfig[] = [];
+  const tombstoned: UpstreamServerConfig[] = [];
+  for (const u of userServers) {
+    if (dead.has(u.namespace)) tombstoned.push(u);
+    else if (named.has(u.namespace)) overridden.push(u);
+    else kept.push(u);
+  }
+  // Null prototype: NAMESPACE_RE admits "constructor", and a bare index on a
+  // plain object would find Object.prototype's member for a namespace that is
+  // not in the map.
+  const sources: Record<string, BundleSource> = Object.create(null);
+  for (const u of kept) sources[u.namespace] = "user";
+  for (const p of projectServers) sources[p.namespace] = "project";
+  return { servers: [...kept, ...projectServers], projectServers, sources, overridden, tombstoned, tombstones };
 }
 
 export type BundlesServersRead =
   | { kind: "absent" }
   | { kind: "error"; message: string }
-  | { kind: "ok"; servers: unknown[]; warnings: string[] };
+  | { kind: "ok"; servers: unknown[]; warnings: string[]; extends?: "user" };
 
 /**
  * The RAW `servers` array of any bundles.json, read with the loader's parser
@@ -851,7 +1009,7 @@ export function readBundlesServersSync(path: string): BundlesServersRead {
   const warnings: string[] = [];
   const file = parseBundlesContent(path, raw, warnings);
   if (file === null) return { kind: "error", message: warnings[0] ?? `${path} could not be parsed` };
-  return { kind: "ok", servers: file.servers, warnings };
+  return { kind: "ok", servers: file.servers, warnings, ...(file.extends ? { extends: file.extends } : {}) };
 }
 
 /** What a bundles.json would actually contribute if it loaded. Used by
@@ -875,6 +1033,75 @@ export function previewBundlesContent(path: string, rawBytes: Buffer, home: stri
     if (validated) servers.push(validated);
   }
   return { ok: true, servers, warnings };
+}
+
+/** previewBundlesContent for a PROJECT file, with the merge the loader would
+ *  apply when the file says `"extends": "user"`: the same parse, the same
+ *  mergeEffectiveServers, the same read of the user-global file. `yaw-mcp
+ *  trust` renders this, so what the user approves is the set that loads. */
+export interface EffectiveBundlePreview extends BundlePreview {
+  /** True when the file opts into layering AND is not the user-global file. */
+  extends: boolean;
+  /** The user-global file merged in. Set only when `extends`. */
+  userPath?: string;
+  /** With `extends`: the project's own entries. Otherwise all of `servers`. */
+  projectServers: UpstreamServerConfig[];
+  sources?: Record<string, BundleSource>;
+  overridden: UpstreamServerConfig[];
+  tombstoned: UpstreamServerConfig[];
+  tombstones: string[];
+}
+
+export async function previewEffectiveBundles(
+  path: string,
+  rawBytes: Buffer,
+  home: string = homedir(),
+): Promise<EffectiveBundlePreview> {
+  const none = { overridden: [], tombstoned: [], tombstones: [] };
+  const warnings: string[] = [];
+  const file = parseBundlesContent(path, rawBytes, warnings);
+  if (!file) return { ok: false, extends: false, servers: [], projectServers: [], warnings, ...none };
+  if (file.extends !== "user" || isUserGlobalBundlesPath(path, home)) {
+    warnDisabledIgnored(file.servers, path, warnings);
+    const servers: UpstreamServerConfig[] = [];
+    for (const entry of file.servers) {
+      const validated = validateEntry(entry, warnings, home);
+      if (validated) servers.push(validated);
+    }
+    return { ok: true, extends: false, servers, projectServers: servers, warnings, ...none };
+  }
+  const userPath = localBundlesPath(userConfigDir(home));
+  const user = await readUserServersForMerge(userPath, warnings, home);
+  const merged = mergeEffectiveServers(file.servers, user, warnings, home);
+  return { ok: true, extends: true, userPath, warnings, ...merged };
+}
+
+/** The user-global file's validated servers, for a merge. Empty when the file
+ *  is absent or unusable -- its own diagnostics go into `warnings`, since
+ *  under `extends` its servers are part of the result, not shadowed. */
+async function readUserServersForMerge(
+  userPath: string,
+  warnings: string[],
+  home: string,
+  onWarning?: LoadWarningSink,
+  read?: ReadResult,
+): Promise<UpstreamServerConfig[]> {
+  const r = read ?? (await readBundlesAt(userPath, warnings, onWarning));
+  if (!r.file) return [];
+  warnGlobalExtends(r.file, userPath, warnings);
+  warnDisabledIgnored(r.file.servers, userPath, warnings);
+  const servers: UpstreamServerConfig[] = [];
+  for (const raw of r.file.servers) {
+    const validated = validateEntry(raw, warnings, home);
+    if (validated) servers.push(validated);
+  }
+  return servers;
+}
+
+/** `extends` in the user-global file names nothing to extend. */
+function warnGlobalExtends(file: LocalBundlesFile, path: string, warnings: string[]): void {
+  if (file.extends === undefined) return;
+  warnings.push(`${path}: ignoring 'extends' -- it only applies to a project .yaw-mcp/bundles.json`);
 }
 
 /** Does the loader keep this raw `servers` element? The same validateEntry
@@ -1128,6 +1355,15 @@ export interface LoadLocalBundlesResult {
    *  and a project candidate, when the walk found one, is first. A caller can
    *  therefore tell the two apart without re-deriving either path. */
   consultedPaths: string[];
+  /** Set when the honoured project file says `"extends": "user"`: `config`
+   *  is the merge of both files (see mergeEffectiveServers), `path` is still
+   *  the project file. Absent for a full replace and for a user-global load. */
+  extends?: "user";
+  /** With `extends`: the user-global file merged in (it may not exist). */
+  userPath?: string;
+  /** With `extends`: which file each loaded namespace came from. Kept here
+   *  rather than on the server entries, which are hashed into configVersion. */
+  sources?: Record<string, BundleSource>;
 }
 
 /** Cheap change-detector over a `consultedPaths` set: mtime + size of each
@@ -1191,7 +1427,9 @@ export function bundlesSignature(paths: string[]): string {
 /** Load bundles.json from the canonical locations. An APPROVED project-local
  *  file (`<project>/.yaw-mcp/bundles.json`, see probeProjectTrust) wins over
  *  user-global (`~/.yaw-mcp/bundles.json`) -- no merge (defaultRuntime
- *  excepted; see LoadLocalBundlesResult). An unapproved project file is
+ *  excepted; see LoadLocalBundlesResult) unless the approved file opts in
+ *  with `"extends": "user"`, when its entries are layered over the user's
+ *  (mergeEffectiveServers). An unapproved project file is
  *  ignored entirely and the user-global file loads as if it weren't there.
  *  Returns null config when neither file exists, so the caller can render
  *  the empty-state hint.
@@ -1272,6 +1510,7 @@ export async function loadLocalBundles(
     const globalResult = await readBundlesAt(globalPath, warnings, onWarning);
     file = globalResult.file;
     sourcePath = globalResult.exists ? globalPath : null;
+    if (file) warnGlobalExtends(file, globalPath, warnings);
   }
 
   if (!file) {
@@ -1297,22 +1536,46 @@ export async function loadLocalBundles(
     return { config: null, path: sourcePath, warnings, consultedPaths };
   }
 
-  const servers: UpstreamServerConfig[] = [];
-  for (const raw of file.servers) {
-    const validated = validateEntry(raw, warnings, home);
-    if (validated) servers.push(validated);
+  // Layering is opt-in, and only ever for an HONOURED project file that
+  // parsed: an untrusted one never got this far (dropped above, unparsed), a
+  // malformed or unreadable one returned config null above. A "project" file
+  // that IS the user-global file (cwd inside ~) has nothing to extend.
+  const fromProject = sourcePath === projectPath && projectPath !== null;
+  const layered = fromProject && file.extends === "user" && !isUserGlobalBundlesPath(projectPath, home);
+
+  let servers: UpstreamServerConfig[] = [];
+  let sources: Record<string, BundleSource> | undefined;
+  // The user-global file, read at most once for the merge and the
+  // defaultRuntime fallback below.
+  let globalResult: ReadResult | undefined;
+  if (layered) {
+    // The REAL warnings array, not a scratch one: under `extends` the user's
+    // servers are part of the result, so their diagnostics are the user's to
+    // see. An absent or unusable user file leaves the project entries alone.
+    globalResult = await readBundlesAt(globalPath, warnings, onWarning);
+    const user = await readUserServersForMerge(globalPath, warnings, home, onWarning, globalResult);
+    const merged = mergeEffectiveServers(file.servers, user, warnings, home);
+    servers = merged.servers;
+    sources = merged.sources;
+  } else {
+    warnDisabledIgnored(file.servers, sourcePath ?? globalPath, warnings);
+    for (const raw of file.servers) {
+      const validated = validateEntry(raw, warnings, home);
+      if (validated) servers.push(validated);
+    }
   }
 
   // defaultRuntime is machine-level: when a VALID project file won but
   // doesn't set it, fall back to the user-global file's value. The scratch
   // warnings array keeps the global file's diagnostics out of the result --
   // its servers are deliberately shadowed, so "file ignored"-class warnings
-  // about it would only confuse.
+  // about it would only confuse. (Under `extends` the file was already read
+  // above, with its diagnostics kept.)
   let defaultRuntime = file.defaultRuntime;
   let defaultRuntimePath = defaultRuntime !== undefined ? (sourcePath ?? undefined) : undefined;
-  if (defaultRuntime === undefined && sourcePath === projectPath && projectPath !== null) {
+  if (defaultRuntime === undefined && fromProject) {
     const scratch: string[] = [];
-    const globalResult = await readBundlesAt(globalPath, scratch, onWarning);
+    globalResult ??= await readBundlesAt(globalPath, scratch, onWarning);
     if (globalResult.file?.defaultRuntime !== undefined) {
       defaultRuntime = globalResult.file.defaultRuntime;
       defaultRuntimePath = globalPath;
@@ -1329,6 +1592,7 @@ export async function loadLocalBundles(
     defaultRuntime,
     defaultRuntimePath,
     consultedPaths,
+    ...(layered && sources ? { extends: "user" as const, userPath: globalPath, sources } : {}),
   };
 }
 
@@ -1338,21 +1602,25 @@ export async function loadLocalBundles(
 // -- upsertUserBundle (`add`, `import`), removeUserBundle (`remove`) and
 // updateGitPin (`update`) -- plus `set` (local-set-cmd.ts). They mutate the
 // USER-GLOBAL ~/.yaw-mcp/bundles.json unless the caller names a project
-// `.yaw-mcp/` as `configDir`, which only upsertUserBundle (`add --git
-// --project`) and updateGitPin accept: remove and `set` are user-global only.
-// A project-local <cwd>/.yaw-mcp/bundles.json FULLY overrides user-global on
-// load (see loadLocalBundles), so a user-global write warns separately when a
-// project file would shadow it -- it never silently targets that file.
+// `.yaw-mcp/` as `configDir` (the CLI's `--project`), which every one of
+// them accepts. A project write never widens trust: the written bytes are
+// re-granted only when the bytes they replace were trusted (regrantWritten),
+// and it takes the PROJECT directory's lock, never nested with the user one.
+// A project-local <cwd>/.yaw-mcp/bundles.json overrides user-global on load --
+// wholly, or per namespace under `"extends": "user"` (see loadLocalBundles) --
+// so a user-global write warns separately when a project file would shadow it
+// (projectShadowFor); it never silently targets that file.
 //
 // Two of the four SPLICE through editJsoncPath and keep every other byte:
 // `set` and updateGitPin. The other two rewrite the file:
 //
 // LOSSY REWRITE: add/remove serialize the file back out via JSON.stringify
-// (readRawUserBundles -> {version, servers, defaultRuntime?} -> atomicWriteFile).
+// (readRawUserBundles -> {version, extends?, servers, defaultRuntime?} ->
+// atomicWriteFile).
 // The reader (readBundlesAt) accepts JSONC comments and tolerates unknown
 // top-level keys, but this write path preserves NEITHER: any `//` or `/* */`
-// comments the user hand-added, and any top-level key beyond version/servers/
-// defaultRuntime, are dropped the first time `add`/`remove` touches the file.
+// comments the user hand-added, and any top-level key beyond version/extends/
+// servers/defaultRuntime, are dropped the first time `add`/`remove` touches the file.
 // bundles.json is a tool-managed file; hand-edits survive READS but not the
 // next tool-driven WRITE. (Per-server unknown fields inside a server object
 // ARE preserved -- readRawUserBundles round-trips the raw server entries.)
@@ -1589,8 +1857,12 @@ async function readRawUserBundles(
   // Round-trip defaultRuntime so an add/remove never drops the user's
   // config-level runtime knob (validateEntry-style coercion already ran in
   // readBundlesAt; an invalid value was warned about and dropped there).
+  // `extends` round-trips for a sharper reason: dropping it would turn a
+  // layered project file into a full replace on the first `add --project`,
+  // and the re-grant that follows would pin the changed meaning as approved.
   return {
     version: r.file.version ?? CURRENT_BUNDLES_SCHEMA_VERSION,
+    ...(r.file.extends !== undefined ? { extends: r.file.extends } : {}),
     servers: r.file.servers,
     ...(r.file.defaultRuntime !== undefined ? { defaultRuntime: r.file.defaultRuntime } : {}),
   };
@@ -1890,6 +2162,9 @@ export interface UpsertUserBundleResult {
    *  trusted just before the edit and the written bytes were trusted in turn;
    *  "untrusted" when it was not, so it stays unloaded until `yaw-mcp trust`. */
   projectTrust?: "regranted" | "untrusted";
+  /** The stored entry was a tombstone (`"disabled": true`) and this write
+   *  turned it back into a server. */
+  tombstoneCleared?: boolean;
 }
 
 export interface RemoveUserBundleResult {
@@ -1897,6 +2172,9 @@ export interface RemoveUserBundleResult {
   removed: boolean;
   /** Non-fatal read diagnostics (see readRawUserBundles); print as `warning: ...`. */
   warnings: string[];
+  /** As on UpsertUserBundleResult: set only for a `configDir` write that
+   *  removed something. */
+  projectTrust?: "regranted" | "untrusted";
 }
 
 /**
@@ -2073,10 +2351,24 @@ function mergedUpsertEntry(
     return fresh as Partial<UpstreamServerConfig>;
   }
   const written = mergeServerEntry(servers[target.idx] ?? {}, entry);
+  // An add that brings a launch is the user asking for this server: a stored
+  // tombstone (`"disabled": true`, see mergeEffectiveServers) would otherwise
+  // survive the merge and keep the entry it just wrote from loading.
+  if (upsertClearsTombstone(servers[target.idx], entry)) delete (written as Record<string, unknown>).disabled;
   if (target.matchedByNamespace) return written;
   // Name-fallback match: keep the stored namespace and id -- never rename out
   // from under the user (see the upsertUserBundle doc).
   return { ...written, namespace: target.namespace ?? written.namespace, id: target.id ?? written.id };
+}
+
+/** Does folding `entry` onto `stored` drop a `disabled` key (a tombstone, or
+ *  a malformed one the layered loader would skip the entry for)? */
+function upsertClearsTombstone(
+  stored: Partial<UpstreamServerConfig> | undefined,
+  entry: Partial<UpstreamServerConfig>,
+): boolean {
+  const disabled = (stored as Record<string, unknown> | undefined)?.disabled;
+  return disabled !== undefined && disabled !== false && rawEntryHasLaunch(entry as Record<string, unknown>);
 }
 
 /** The env keys of `stored` that hold a non-blank value and are gone from
@@ -2123,6 +2415,8 @@ export async function previewUpsertUserBundle(
   replacing?: LaunchShape;
   /** As on UpsertUserBundleResult: the stored env values the write would delete. */
   droppedEnvKeys?: string[];
+  /** As on UpsertUserBundleResult. */
+  tombstoneCleared?: boolean;
   /** Same read diagnostics the real run would surface (see readRawUserBundles). */
   warnings: string[];
 }> {
@@ -2141,6 +2435,7 @@ export async function previewUpsertUserBundle(
     entry: merged,
     launchChanged: target.launchChanged,
     ...(dropped.length > 0 ? { droppedEnvKeys: dropped } : {}),
+    ...(target.idx >= 0 && upsertClearsTombstone(file.servers[target.idx], entry) ? { tombstoneCleared: true } : {}),
     replacing: target.idx >= 0 ? launchShapeOf((file.servers[target.idx] ?? {}) as Record<string, unknown>) : undefined,
     warnings,
   };
@@ -2169,8 +2464,9 @@ export class ProjectRegrantError extends Error {
 }
 
 /** Re-grant a project file for the bytes just written to it. Only ever called
- *  AFTER the write, so a failure is a ProjectRegrantError. */
-async function regrantWritten(path: string, contents: string, home: string): Promise<void> {
+ *  AFTER the write, so a failure is a ProjectRegrantError. Exported for
+ *  `set --project`, which splices the file in its own module. */
+export async function regrantWritten(path: string, contents: string, home: string): Promise<void> {
   try {
     await grantTrust(path, contents, { home });
   } catch (err) {
@@ -2207,6 +2503,7 @@ async function doUpsertUserBundle(
       // identical merge -- see previewUpsertUserBundle.
       const written = mergedUpsertEntry(file.servers, entry, target);
       const dropped = replaced ? droppedEnvValueKeys(file.servers[idx], written) : [];
+      const tombstoneCleared = replaced && upsertClearsTombstone(file.servers[idx], entry);
       if (replaced) file.servers[idx] = written;
       else file.servers.push(written);
       // `file.version` is written back exactly as readRawUserBundles produced
@@ -2232,6 +2529,7 @@ async function doUpsertUserBundle(
         ...(dropped.length > 0 ? { droppedEnvKeys: dropped } : {}),
         warnings,
         ...(projectTrust ? { projectTrust } : {}),
+        ...(tombstoneCleared ? { tombstoneCleared } : {}),
       };
     },
     dir,
@@ -2337,7 +2635,7 @@ export async function bytesAreTrusted(path: string, home: string): Promise<boole
 /** bytesAreTrusted for bytes already read from `path`: what a caller that goes
  *  on to use those bytes asks, so the verdict and the use cannot come from two
  *  different reads. */
-async function rawIsTrusted(path: string, raw: Buffer, home: string): Promise<boolean> {
+export async function rawIsTrusted(path: string, raw: Buffer, home: string): Promise<boolean> {
   try {
     return trustStatusFor(path, raw, await readTrustStore(home)) === "trusted";
   } catch {
@@ -2375,38 +2673,63 @@ async function writeBundlesFile(path: string, file: LocalBundlesFile): Promise<s
 }
 
 /**
- * Remove a server entry (by namespace) from the user-global bundles.json.
- * No-op (removed:false) when the file or the namespace is absent. Atomic
- * write when a removal actually happens. `warnings` carries the read's
- * non-fatal diagnostics (see readRawUserBundles).
+ * Remove a server entry (by namespace) from the user-global bundles.json, or
+ * with `configDir` from that project's. No-op (removed:false) when the file
+ * or the namespace is absent. Atomic write when a removal actually happens.
+ * `warnings` carries the read's non-fatal diagnostics (see
+ * readRawUserBundles). A project file is re-granted exactly as
+ * doUpsertUserBundle re-grants one: only when the bytes replaced were trusted.
  *
  * Serialized via bundleWriteChain (in-process) and withBundlesLock (cross-
  * process) so concurrent calls don't lose writes.
  */
-export function removeUserBundle(namespace: string, opts: { home?: string } = {}): Promise<RemoveUserBundleResult> {
+export function removeUserBundle(
+  namespace: string,
+  opts: { home?: string; configDir?: string } = {},
+): Promise<RemoveUserBundleResult> {
   return serializeBundleWrite(() => doRemoveUserBundle(namespace, opts));
 }
 
-async function doRemoveUserBundle(namespace: string, opts: { home?: string }): Promise<RemoveUserBundleResult> {
+async function doRemoveUserBundle(
+  namespace: string,
+  opts: { home?: string; configDir?: string },
+): Promise<RemoveUserBundleResult> {
   const home = opts.home ?? homedir();
-  const path = localBundlesPath(userConfigDir(home));
+  const dir = opts.configDir ?? userConfigDir(home);
+  const path = localBundlesPath(dir);
   // Early-out BEFORE the lock: taking it creates ~/.yaw-mcp/ (see
   // withBundlesLock), and a no-op remove on a machine that has no bundles.json
   // must not leave a config dir behind as its only effect. Absence is
   // re-checked by the read inside the lock either way.
   if (!existsSync(path)) return { path, removed: false, warnings: [] };
-  return withBundlesLock(home, async () => {
-    const warnings: string[] = [];
-    const file = await readRawUserBundles(home, warnings);
-    const before = file.servers.length;
-    file.servers = file.servers.filter((s) => s?.namespace !== namespace);
-    if (file.servers.length === before) return { path, removed: false, warnings };
-    // `file.version` round-trips from readRawUserBundles, which already
-    // preserves a newer on-disk version and defaults a version-less file to
-    // CURRENT -- see the same note in doUpsertUserBundle.
-    await writeBundlesFile(path, file);
-    return { path, removed: true, warnings };
-  });
+  return withBundlesLock(
+    home,
+    async () => {
+      const warnings: string[] = [];
+      // ONE read for the trust verdict and the rewrite -- see doUpsertUserBundle.
+      const read = await readBundlesRawAt(path);
+      const trustedBefore =
+        opts.configDir !== undefined && read.kind === "ok" && (await rawIsTrusted(path, read.raw, home));
+      const file = await readRawUserBundles(home, warnings, path, read);
+      const before = file.servers.length;
+      file.servers = file.servers.filter((s) => s?.namespace !== namespace);
+      if (file.servers.length === before) return { path, removed: false, warnings };
+      // `file.version` round-trips from readRawUserBundles, which already
+      // preserves a newer on-disk version and defaults a version-less file to
+      // CURRENT -- see the same note in doUpsertUserBundle.
+      const contents = await writeBundlesFile(path, file);
+      let projectTrust: RemoveUserBundleResult["projectTrust"];
+      if (opts.configDir !== undefined) {
+        projectTrust = "untrusted";
+        if (trustedBefore) {
+          await regrantWritten(path, contents, home);
+          projectTrust = "regranted";
+        }
+      }
+      return { path, removed: true, warnings, ...(projectTrust ? { projectTrust } : {}) };
+    },
+    dir,
+  );
 }
 
 /**
@@ -2426,4 +2749,62 @@ export async function findShadowingProjectBundles(
 ): Promise<string | null> {
   const probe = await probeProjectTrust({ cwd, home, env });
   return projectFileIsHonoured(probe) ? probe.path : null;
+}
+
+/** How an honoured project file affects one namespace of the user-global
+ *  file: "replace" when the project file replaces the whole user set (the
+ *  default, and a project file that is honoured but unusable), "override" when
+ *  a layered file defines the namespace itself, "tombstone" when it removes it. */
+export interface ProjectShadow {
+  path: string;
+  kind: "replace" | "override" | "tombstone";
+}
+
+/**
+ * findShadowingProjectBundles for ONE namespace, aware of `"extends":
+ * "user"`: under it a user-global entry keeps loading unless the project file
+ * names that namespace, so null is the common answer. Trust-aware the same
+ * way: a file the loader ignores shadows nothing.
+ */
+export async function projectShadowFor(
+  namespace: string,
+  cwd: string,
+  home: string = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ProjectShadow | null> {
+  const probe = await probeProjectTrust({ cwd, home, env });
+  if (!projectFileIsHonoured(probe) || probe.path === null) return null;
+  if (isUserGlobalBundlesPath(probe.path, home)) return null;
+  const path = probe.path;
+  const file = probe.raw === null ? null : parseBundlesContent(path, probe.raw, []);
+  if (file === null || file.extends !== "user") return { path, kind: "replace" };
+  let kind: ProjectShadow["kind"] | null = null;
+  for (const s of file.servers) {
+    const e = s as Record<string, unknown> | null;
+    if (!e || typeof e !== "object" || e.namespace !== namespace) continue;
+    // A tombstone wins over a definition of the same namespace, as in the merge.
+    if (e.disabled === true) return { path, kind: "tombstone" };
+    if (e.disabled === undefined || e.disabled === false) kind = "override";
+  }
+  return kind === null ? null : { path, kind };
+}
+
+/**
+ * The bundles.json a write targets: the user's, or with `project` the
+ * project's. `create` is for `add`, which may start a project file -- with
+ * no `.yaw-mcp/` at or above `cwd` it names `<cwd>/.yaw-mcp`. Every other
+ * verb edits what exists and gets an error instead.
+ */
+export async function resolveProjectBundlesTarget(
+  project: boolean,
+  home: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  opts: { create?: boolean } = {},
+): Promise<{ path: string; configDir?: string } | { error: string }> {
+  if (!project) return { path: localBundlesPath(userConfigDir(home)) };
+  let dir = await findProjectConfigDir(cwd, home, env).catch(() => null);
+  if (!dir && opts.create) dir = join(cwd, CONFIG_DIRNAME);
+  if (!dir) return { error: `no project .yaw-mcp/ directory at or above ${cwd}.` };
+  return { path: localBundlesPath(dir), configDir: dir };
 }

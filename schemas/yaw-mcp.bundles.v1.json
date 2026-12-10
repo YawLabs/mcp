@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/YawLabs/mcp/main/schemas/yaw-mcp.bundles.v1.json",
+  "title": "Yaw MCP server definitions (.yaw-mcp/bundles.json)",
+  "description": "The servers the @yawlabs/mcp CLI (bin `yaw-mcp`) loads. Two locations: ~/.yaw-mcp/bundles.json (user-global, never gated) and <project>/.yaw-mcp/bundles.json (project-local, loaded only once approved with `yaw-mcp trust`, which pins the file's exact bytes). By default an approved project file FULLY replaces the user-global one. A project file that sets `\"extends\": \"user\"` is layered over it instead: see `extends` and the per-server `disabled`. JSONC (comments, trailing commas) is permitted. This schema is the editor-facing contract and is deliberately permissive about unknown keys: the loader ignores a top-level key it does not know, and `yaw-mcp add` / `remove` keep unknown per-server keys when they rewrite the file.",
+  "type": "object",
+  "required": ["servers"],
+  "additionalProperties": true,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri",
+      "description": "Optional pointer to this JSON Schema, enabling IDE autocomplete in editors that honor $schema. Note that `yaw-mcp add` and `yaw-mcp remove` rewrite the file and do not keep this key; `yaw-mcp set` / `enable` / `disable` / `update` edit in place and do."
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Schema version of this file. Current version: 1. A value newer than the CLI understands loads best-effort with a warning."
+    },
+    "extends": {
+      "enum": ["user"],
+      "description": "PROJECT files only, opt-in. Absent (the default), an approved project file fully replaces the user-global ~/.yaw-mcp/bundles.json. Set to \"user\", the effective servers are the user-global ones PLUS this file's: an entry here replaces the user-global entry of the same namespace WHOLE (no field-by-field merge, so it never inherits that entry's env or headers), and an entry with `\"disabled\": true` removes the user-global server of that namespace. The flag is part of the bytes `yaw-mcp trust` pins, so adding, removing or changing it requires approving the file again, and the trust review shows the merged set with each row marked [project] or [user]. Any value other than \"user\" is ignored with a warning (the file stays a full replace). Ignored with a warning in the user-global file."
+    },
+    "defaultRuntime": {
+      "enum": ["oam", "node"],
+      "description": "Default runtime for servers that set no per-server `runtime`. A machine-level preference: a project file that does not set it falls back to the user-global file's value."
+    },
+    "servers": {
+      "type": "array",
+      "description": "The server entries. An entry the loader cannot use is skipped with a warning; the rest still load.",
+      "items": { "$ref": "#/$defs/server" }
+    }
+  },
+  "$defs": {
+    "namespace": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,29}$",
+      "description": "The server's namespace: the prefix on its tools and the handle every yaw-mcp command takes."
+    },
+    "stringMap": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "server": {
+      "type": "object",
+      "required": ["namespace"],
+      "additionalProperties": true,
+      "properties": {
+        "namespace": { "$ref": "#/$defs/namespace" },
+        "id": { "type": "string", "description": "Stable handle. Defaults to `local-<namespace>`." },
+        "name": { "type": "string", "description": "Display name. Defaults to the namespace." },
+        "slug": { "type": "string", "description": "The catalog slug or name the entry was added with; `yaw-mcp remove <slug>` resolves through it." },
+        "description": { "type": "string", "description": "What the server is for. Dispatch ranks servers on it." },
+        "type": {
+          "enum": ["local", "remote"],
+          "description": "\"local\" spawns `command` over stdio; \"remote\" dials `url`. Inferred as \"remote\" for an entry with a `url` and no `command`."
+        },
+        "transport": { "enum": ["stdio", "streamable-http", "sse"] },
+        "command": { "type": "string", "description": "Executable of a local server." },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "env": {
+          "$ref": "#/$defs/stringMap",
+          "description": "Environment for a local server. A value may be a `${secret:NAME}` vault reference; an empty string records a required variable that is read from the shell instead."
+        },
+        "optionalEnvKeys": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Which empty `env` entries are optional rather than required."
+        },
+        "url": { "type": "string", "description": "Endpoint of a remote server (http or https)." },
+        "headers": {
+          "$ref": "#/$defs/stringMap",
+          "description": "HTTP headers sent to a remote server; the channel its credential travels in. A value may be a `${secret:NAME}` vault reference."
+        },
+        "git": {
+          "type": "object",
+          "description": "Build the server from a git repository (`yaw-mcp add --git`). Wins over `command` / `url` on the same entry.",
+          "required": ["url", "entry"],
+          "additionalProperties": true,
+          "properties": {
+            "url": { "type": "string" },
+            "ref": { "type": "string" },
+            "commit": { "type": "string", "pattern": "^[0-9a-fA-F]{40}$", "description": "The pinned commit: a full 40-character SHA." },
+            "subdir": { "type": "string" },
+            "entry": { "type": "string" },
+            "tokenSecret": { "type": "string", "description": "Name of a vault secret holding an HTTPS token. Never the token itself." }
+          }
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Default true. false keeps the entry in the file but out of the loaded set (`yaw-mcp disable`). In a project file that extends the user-global one, an entry with `\"isActive\": false` still REPLACES the user-global server of its namespace (with a server that does not load); use `disabled` to drop the user-global server instead."
+        },
+        "disabled": {
+          "type": "boolean",
+          "description": "A tombstone. Only honoured in a PROJECT file that sets `\"extends\": \"user\"`: `{\"namespace\": \"x\", \"disabled\": true}` removes the user-global server \"x\" from the effective set while you work in this project. A tombstone launches nothing -- any command / url / git on the same entry is ignored with a warning -- and one that names a namespace the user-global file does not have is silently a no-op. If the same file both defines and tombstones a namespace, the tombstone wins. `false` is the same as absent; a non-boolean value skips the entry with a warning (it neither loads nor removes anything). Anywhere else -- the user-global file, or a project file without `extends` -- the key is ignored with a warning: use `isActive: false` there. Remove a tombstone with `yaw-mcp remove <namespace> --project`."
+        },
+        "pinned": { "type": "boolean", "description": "true exempts the server from the idle reaper." },
+        "runtime": { "enum": ["oam", "node"], "description": "Per-server runtime override." },
+        "connectTimeoutMs": { "type": "number", "exclusiveMinimum": 0, "description": "Per-server connect timeout in milliseconds." },
+        "complianceGrade": { "type": "string", "description": "The catalog's published compliance grade, recorded at add time. A local `yaw-mcp audit` supersedes it." }
+      }
+    }
+  }
+}

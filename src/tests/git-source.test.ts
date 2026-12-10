@@ -923,13 +923,14 @@ describe("parseAddArgs --git", () => {
     for (const argv of [
       ["n", "--command", "x", "--yes"],
       ["n", "--subdir", "a"],
-      ["n", "--project"],
       ["n", "--", "x"],
     ]) {
       const r = parseAddArgs(argv);
       expect(r.ok, argv.join(" ")).toBe(false);
       if (!r.ok) expect(r.error).toMatch(/applies to a git server/);
     }
+    // --project is not git-only: every form of add can write the project file.
+    expect(parseAddArgs(["n", "--command", "x", "--project"])).toMatchObject({ ok: true, options: { project: true } });
     expect(parseAddArgs(["--git", "file:///x", "--subdir", "../up"])).toMatchObject({ ok: false });
     expect(parseAddArgs(["--git", "file:///x", "--entry", "/abs.js"])).toMatchObject({ ok: false });
     expect(parseAddArgs(["--git", "https://ghp_abc123def456@github.com/a/b"])).toEqual({

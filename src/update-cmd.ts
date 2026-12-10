@@ -72,15 +72,14 @@ import {
   type GitPinPatch,
   gitNodeCommand,
   gitSourceFromRaw,
-  localBundlesPath,
   ProjectRegrantError,
   probeProjectTrust,
   projectFileIsHonoured,
   readBundlesServersSync,
+  resolveProjectBundlesTarget,
   updateGitPin,
 } from "./local-bundles.js";
 import { createStreamWriter } from "./logger.js";
-import { findProjectConfigDir, userConfigDir } from "./paths.js";
 import { isInteractivePrompt, type YesNoOptions } from "./readline-question.js";
 import { SECRET_NAME_RE } from "./secrets-vault.js";
 import type { GitSource, UpstreamServerConfig } from "./types.js";
@@ -280,19 +279,6 @@ export function readGitEntries(path: string, configDir?: string): GitEntriesFile
   return { ...base, entries, others, warnings };
 }
 
-/** The user's bundles.json, or with `project` the project's. */
-async function targetBundlesFile(
-  project: boolean,
-  home: string,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-): Promise<{ path: string; configDir?: string } | { error: string }> {
-  if (!project) return { path: localBundlesPath(userConfigDir(home)) };
-  const dir = await findProjectConfigDir(cwd, home, env).catch(() => null);
-  if (!dir) return { error: `no project .yaw-mcp/ directory at or above ${cwd}.` };
-  return { path: localBundlesPath(dir), configDir: dir };
-}
-
 /**
  * The git entries of the user file or (`project`) the project file -- the
  * latter only once the loader would honour it. An untrusted project file
@@ -305,7 +291,7 @@ export async function readTargetGitEntries(
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<GitEntriesFile | { error: string }> {
-  const target = await targetBundlesFile(project, home, cwd, env);
+  const target = await resolveProjectBundlesTarget(project, home, cwd, env);
   if ("error" in target) return target;
   if (target.configDir !== undefined) {
     const probe = await probeProjectTrust({ cwd, home, env });

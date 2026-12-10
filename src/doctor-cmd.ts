@@ -530,7 +530,18 @@ export interface DoctorJsonSnapshot {
     defaultRuntime: "oam" | "node" | null;
     defaultRuntimeSource: "env" | "bundles" | null;
     defaultRuntimePath: string | null;
-    servers: Array<{ namespace: string; runtime: "oam" | "node" | null; reason: string }>;
+    /** `source` is present only when the project bundles.json says
+     *  `"extends": "user"`: which of the two merged files the server came
+     *  from. Additive. */
+    servers: Array<{
+      namespace: string;
+      runtime: "oam" | "node" | null;
+      reason: string;
+      source?: "project" | "user";
+    }>;
+    /** Set only for a layered load (`"extends": "user"`): the project file
+     *  that won and the user-global file merged under it. Additive. */
+    bundlesExtends?: { path: string; userPath: string };
     /** Why the bundles loader THREW (scrubbed), or null. Set, `servers` is
      *  `[]` because the list is UNKNOWN, not because none is configured --
      *  the text path's "servers: unknown -- could not read bundles.json"
@@ -1462,7 +1473,13 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<DoctorResult>
   // reading the spawn error. Informational; see renderVaultSection for why it
   // never becomes a warning.
   renderVaultSection({
-    status: await collectVaultStatus({ home, env, servers: oamStatus.servers, bundlesPath: oamStatus.bundlesPath }),
+    status: await collectVaultStatus({
+      home,
+      env,
+      servers: oamStatus.servers,
+      bundlesPath: oamStatus.bundlesPath,
+      bundlesExtends: oamStatus.bundlesExtends,
+    }),
     print,
     os,
     home,
@@ -1890,7 +1907,13 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
   // unconditionally here (the text section hides itself when there is no
   // vault, no refs and no plaintext credential) so a consumer can read `.vault` without a presence
   // check. Names and booleans only -- never a value, never the passphrase.
-  const vault = await collectVaultStatus({ home, env, servers: oamStatus.servers, bundlesPath: oamStatus.bundlesPath });
+  const vault = await collectVaultStatus({
+    home,
+    env,
+    servers: oamStatus.servers,
+    bundlesPath: oamStatus.bundlesPath,
+    bundlesExtends: oamStatus.bundlesExtends,
+  });
   // Trial-GC failures (or, on a read-only run, the unswept expired trials)
   // fold AFTER the bundle warnings, matching the text path's order (trust ->
   // bundle -> trials) so the two surfaces emit the same warning list in the
@@ -1920,7 +1943,9 @@ async function runDoctorJson(opts: DoctorOptions): Promise<DoctorResult> {
       namespace: s.namespace,
       runtime: s.info.runtime,
       reason: s.info.reason,
+      ...(s.source !== undefined ? { source: s.source } : {}),
     })),
+    ...(oamStatus.bundlesExtends ? { bundlesExtends: oamStatus.bundlesExtends } : {}),
     // The marker that `servers: []` above is unknown, not empty -- the text
     // path's "unknown -- could not read bundles.json" line, scrubbed the same.
     bundlesUnreadable: oamStatus.bundlesUnreadable,
@@ -2222,19 +2247,30 @@ export interface VaultStatus {
    *  Without this, a half-done migration read as complete: refs listed, vault
    *  populated, and the credential the server actually used still a literal.
    *  Additive JSON field. */
-  plaintext: Array<{ namespace: string; channel: "env" | "headers"; keys: string[]; vaultEntries: string[] }>;
+  /** `source` is set only for a layered load (`"extends": "user"`): the
+   *  file the entry is in, which decides whether its fix lines carry
+   *  `--project`. Additive. */
+  plaintext: Array<{
+    namespace: string;
+    channel: "env" | "headers";
+    keys: string[];
+    vaultEntries: string[];
+    source?: "project" | "user";
+  }>;
   /** The bundles.json the scanned servers (and so `refs`, `malformed` and
    *  `plaintext`) came from -- the file the loader settled on, which can be an
    *  approved PROJECT `.yaw-mcp/bundles.json` rather than the user-global one.
    *  Null when no file was loaded. Additive JSON field. */
   bundlesPath: string | null;
   /** True when `bundlesPath` is the user-global `~/.yaw-mcp/bundles.json` --
-   *  the ONLY file `yaw-mcp set` edits (local-set-cmd.ts). False for a project
-   *  file, where a `set` command would write the wrong file and leave the
-   *  plaintext the server actually loads untouched, so the fix lines name a
-   *  hand edit of `bundlesPath` instead. True when `bundlesPath` is null.
-   *  Additive JSON field. */
+   *  the file `yaw-mcp set` edits by default (local-set-cmd.ts). False for a
+   *  project file, where a bare `set` would write the wrong file and leave the
+   *  plaintext the server actually loads untouched, so the fix lines carry
+   *  `--project`. True when `bundlesPath` is null. Additive JSON field. */
   bundlesUserGlobal: boolean;
+  /** Set only for a layered load: the user-global file merged under the
+   *  project one, which is where a `source: "user"` row lives. Additive. */
+  bundlesUserPath?: string;
 }
 
 /** Header names that carry a credential whatever the name heuristic says.
@@ -2304,6 +2340,8 @@ async function collectVaultStatus(opts: {
   servers: OamRuntimeStatus["servers"];
   /** OamRuntimeStatus.bundlesPath: the file `servers` were loaded from. */
   bundlesPath: string | null;
+  /** OamRuntimeStatus.bundlesExtends, for a layered load. */
+  bundlesExtends?: { path: string; userPath: string };
 }): Promise<VaultStatus> {
   const path = vaultPath(opts.home);
   const exists = existsSync(path);
@@ -2473,7 +2511,15 @@ async function collectVaultStatus(opts: {
       )
       .map(([k]) => k)
       .sort();
-    if (keys.length > 0) plaintext.push({ namespace: s.namespace, channel, keys, vaultEntries: [] });
+    if (keys.length > 0) {
+      plaintext.push({
+        namespace: s.namespace,
+        channel,
+        keys,
+        vaultEntries: [],
+        ...(s.source !== undefined ? { source: s.source } : {}),
+      });
+    }
   }
   // The half-migration match runs after the loop: it needs EVERY server's refs
   // and plaintext keys, and a server later in the list is not scanned yet
@@ -2506,6 +2552,7 @@ async function collectVaultStatus(opts: {
     // The path `yaw-mcp set` builds (local-set-cmd.ts), asked through the one
     // predicate `status` also uses for its config scope.
     bundlesUserGlobal: opts.bundlesPath === null || isUserGlobalBundlesPath(opts.bundlesPath, opts.home),
+    ...(opts.bundlesExtends ? { bundlesUserPath: opts.bundlesExtends.userPath } : {}),
   };
 }
 
@@ -2789,15 +2836,15 @@ function suggestSecretName(p: VaultStatus["plaintext"][number], key: string): { 
  *  predates the vault to exit 2.
  *
  *  The header names the file the servers were loaded from, because it is not
- *  always the one `yaw-mcp set` / `yaw-mcp add` edit: those write only the
+ *  always the one a bare `yaw-mcp set` / `yaw-mcp add` edits: those write the
  *  user-global ~/.yaw-mcp/bundles.json, while an approved PROJECT bundles.json
- *  wins the load. `set` never creates an entry, so suggesting it there either
- *  failed ("no server named ...") or edited a same-namespace entry in the
- *  global file, and in both cases the plaintext the project file sends stayed
- *  put. So for a project file every move is `secrets set` plus a hand edit of THAT
- *  file. */
+ *  wins the load. A bare `set` there either failed ("no server named ...") or
+ *  edited a same-namespace entry in the global file, and in both cases the
+ *  plaintext the project file sends stayed put. So every command printed for
+ *  an entry of a project file carries `--project`. Under `"extends": "user"`
+ *  the rows come from two files, and each row is worded for its own. */
 function renderPlaintextCredentials(
-  status: Pick<VaultStatus, "plaintext" | "bundlesPath" | "bundlesUserGlobal">,
+  status: Pick<VaultStatus, "plaintext" | "bundlesPath" | "bundlesUserGlobal" | "bundlesUserPath">,
   print: (s?: string) => void,
   os: InstallOS,
 ): void {
@@ -2820,11 +2867,23 @@ function renderPlaintextCredentials(
     `  plaintext:  credentials stored IN THE CLEAR in ${status.bundlesPath ?? "bundles.json"} (names only, never values):`,
   );
   if (!userGlobal) {
-    print("              a PROJECT bundles.json: `yaw-mcp set` and `yaw-mcp add` edit only the");
-    print("              user-global ~/.yaw-mcp/bundles.json, so edit the file above by hand.");
+    print("              a PROJECT bundles.json: `yaw-mcp set` and `yaw-mcp add` edit your");
+    print("              user-global ~/.yaw-mcp/bundles.json unless given --project, so the");
+    print("              commands below carry it.");
   }
   for (const p of status.plaintext) {
-    print(`    ${p.namespace}: ${p.keys.map((k) => `${p.channel}.${k}`).join(", ")}`);
+    // The file THIS row is in. Under "extends": "user" an inherited server is
+    // in the user-global file even though a project file won the load.
+    const rowUserGlobal = p.source !== undefined ? p.source === "user" : userGlobal;
+    const projectFlag = rowUserGlobal ? "" : " --project";
+    const rowLabel = rowUserGlobal
+      ? userGlobal
+        ? "bundles.json"
+        : (status.bundlesUserPath ?? "bundles.json")
+      : fileLabel;
+    const from =
+      p.source === "user" ? `  (inherited from ${status.bundlesUserPath ?? "your user-global bundles.json"})` : "";
+    print(`    ${p.namespace}: ${p.keys.map((k) => `${p.channel}.${k}`).join(", ")}${from}`);
     if (p.vaultEntries.length > 0) {
       // The exact case this block exists for: `secrets set` ran, the
       // bundles.json edit did not, and nothing said so.
@@ -2846,36 +2905,36 @@ function renderPlaintextCredentials(
     for (const key of p.keys) {
       const { name, stored } = suggestSecretName(p, key);
       const ref = `\${secret:${name}}`;
-      if (p.channel === "env" && userGlobal) {
+      if (p.channel === "env") {
         envQuoted = true;
         if (stored) {
-          print(`      yaw-mcp set ${p.namespace} env.${key}='${ref}'`);
+          print(`      yaw-mcp set ${p.namespace} env.${key}='${ref}'${projectFlag}`);
           print(`        (first \`yaw-mcp secrets set ${name}\` if the stored value is not this one)`);
         } else {
           print(`      yaw-mcp secrets set ${name}`);
-          print(`      yaw-mcp set ${p.namespace} env.${key}='${ref}'`);
+          print(`      yaw-mcp set ${p.namespace} env.${key}='${ref}'${projectFlag}`);
           // The one-step form, offered only here: on the stored branch above
           // `--secret` would REPLACE an entry that only needs referencing.
           // --secret-name pinned so it stores under the name this block named,
           // not set's own <namespace>_<key> default.
-          print(`        (or in one step: yaw-mcp set ${p.namespace} env.${key} --secret --secret-name ${name})`);
+          print(
+            `        (or in one step: yaw-mcp set ${p.namespace} env.${key} --secret --secret-name ${name}${projectFlag})`,
+          );
         }
       } else {
         // A remote: `set` refuses env there and never edits headers (see
-        // local-set-cmd.ts). A project file: `set` edits the wrong file. Either
-        // way the second step is a hand edit of the file the server loads from.
+        // local-set-cmd.ts), so the second step is a hand edit of the file the
+        // server loads from, or a re-add.
         if (!stored) print(`      yaw-mcp secrets set ${name}`);
-        print(`      ${stored ? "make" : "then make"} "${p.channel}"."${key}" in ${fileLabel} reference ${ref}`);
+        print(`      ${stored ? "make" : "then make"} "${p.channel}"."${key}" in ${rowLabel} reference ${ref}`);
         if (p.channel === "headers") {
           // The Bearer scheme only on the headers that take one: X-Api-Key and
           // its kind want the bare key, and "Bearer <key>" there is rejected.
           const example = CREDENTIAL_HEADER_NAMES.has(key.toLowerCase()) ? `Bearer ${ref}` : ref;
-          // The re-add only for the user-global file: `add` writes there too.
-          if (userGlobal) headerQuoted = true;
+          // The re-add writes the row's own file: --project for a project one.
+          headerQuoted = true;
           print(
-            userGlobal
-              ? `        (e.g. "${example}"), or re-add with \`yaw-mcp add ${p.namespace} --url <url> --header '${key}: ...'\``
-              : `        (e.g. "${example}")`,
+            `        (e.g. "${example}"), or re-add with \`yaw-mcp add ${p.namespace} --url <url> --header '${key}: ...'${projectFlag}\``,
           );
         }
         // Same caveat as the env branch: a matched entry is a name match, not
@@ -2940,7 +2999,13 @@ interface OamRuntimeStatus {
      *  the vault section's reference scan. Undefined on every other entry. */
     gitTokenSecret: string | undefined;
     info: ServerRuntimeInfo;
+    /** Which file the server came from. Set only for a layered load (see
+     *  `bundlesExtends`). */
+    source?: "project" | "user";
   }>;
+  /** Set when the project bundles.json that won says `"extends": "user"`:
+   *  that file, and the user-global one merged under it. */
+  bundlesExtends?: { path: string; userPath: string };
   /** The managed install (`yaw-mcp sidecars install`): where it is, the
    *  version + registry freshness of each package in it, and which
    *  platform/arch filled it. Empty when it has never been run. Field
@@ -3131,9 +3196,10 @@ async function collectGitSources(opts: {
   servers: UpstreamServerConfig[];
   home: string;
   platform: NodeJS.Platform;
-  /** The servers came from a project bundles.json, so the rebuild hint needs
-   *  `--project`. */
-  project: boolean;
+  /** Whether this server came from a project bundles.json, so its rebuild
+   *  hint needs `--project`. Per server: under `"extends": "user"` the list
+   *  mixes both files. */
+  project: (namespace: string) => boolean;
 }): Promise<OamRuntimeStatus["git"]> {
   const entries: GitSourceDoctorEntry[] = [];
   const warnings: string[] = [];
@@ -3180,7 +3246,7 @@ async function collectGitSources(opts: {
     if (buildMatchesHost(marker, opts.platform)) continue;
     row.build = "mismatch";
     const major = /^v?(\d+)/.exec(row.builtFor.node)?.[1] ?? row.builtFor.node;
-    const mismatch = `${ns} was built on ${row.builtFor.platform}-${row.builtFor.arch} node ${major}; this is ${opts.platform}-${process.arch} node ${hostMajor}. Rebuild: yaw-mcp update ${ns} --to ${git.commit.slice(0, 7)}${opts.project ? " --project" : ""}`;
+    const mismatch = `${ns} was built on ${row.builtFor.platform}-${row.builtFor.arch} node ${major}; this is ${opts.platform}-${process.arch} node ${hostMajor}. Rebuild: yaw-mcp update ${ns} --to ${git.commit.slice(0, 7)}${opts.project(ns) ? " --project" : ""}`;
     row.warning = mismatch;
     warnings.push(mismatch);
   }
@@ -3245,6 +3311,7 @@ async function collectOamRuntimeStatus(opts: {
     type: s.type,
     gitTokenSecret: s.git?.tokenSecret,
     info: describeServerRuntime(s, dflt.runtime, probe),
+    ...(bundles?.sources?.[s.namespace] !== undefined ? { source: bundles.sources[s.namespace] } : {}),
   }));
   // Report the version actually installed for each package the config asks
   // for -- that is the number an oam-hosted server will run, and the one thing
@@ -3334,7 +3401,10 @@ async function collectOamRuntimeStatus(opts: {
     servers: bundles?.config?.servers ?? [],
     home: opts.home,
     platform: hostPlatform,
-    project: bundles?.path != null && !isUserGlobalBundlesPath(bundles.path, opts.home),
+    project: (namespace) =>
+      bundles?.sources !== undefined
+        ? bundles.sources[namespace] === "project"
+        : bundles?.path != null && !isUserGlobalBundlesPath(bundles.path, opts.home),
   });
   return {
     probe,
@@ -3351,6 +3421,9 @@ async function collectOamRuntimeStatus(opts: {
     bundleWarnings:
       bundlesUnreadable !== null ? [`could not read bundles.json: ${bundlesUnreadable}`] : (bundles?.warnings ?? []),
     bundlesPath: bundles?.path ?? null,
+    ...(bundles?.extends && bundles.path && bundles.userPath
+      ? { bundlesExtends: { path: bundles.path, userPath: bundles.userPath } }
+      : {}),
     bundlesUnreadable,
   };
 }
@@ -3478,9 +3551,18 @@ function renderOamRuntimeSection(opts: {
   }
   if (servers.length > 0) {
     print("  servers (local bundles.json):");
+    const layered = status.bundlesExtends;
+    if (layered) {
+      // Two files, merged: name both, and tag every row with the one it is
+      // from. Without the tag a server the project file never mentions reads
+      // as one the repo shipped.
+      print(`    [project] ${layered.path}  ("extends": "user")`);
+      print(`    [user]    ${layered.userPath}`);
+    }
     const widest = servers.reduce((m, s) => Math.max(m, s.namespace.length), 0);
     for (const s of servers) {
-      print(`    ${s.namespace.padEnd(widest)}  ${(s.info.runtime ?? "-").padEnd(4)}  ${s.info.reason}`);
+      const tag = layered ? `${`[${s.source ?? "?"}]`.padEnd(9)}  ` : "";
+      print(`    ${tag}${s.namespace.padEnd(widest)}  ${(s.info.runtime ?? "-").padEnd(4)}  ${s.info.reason}`);
     }
     // An `oam` verdict for an npx server is conditional in a way the verdict
     // itself cannot express: the spawn rewrite needs a real on-disk entry

@@ -2441,8 +2441,18 @@ export async function recordLoadedGitPin(
   opts: { home: string; cwd: string; env?: NodeJS.ProcessEnv },
 ): Promise<void> {
   const probe = await probeProjectTrust({ cwd: opts.cwd, home: opts.home, env: opts.env }).catch(() => null);
-  const file = probe?.path && projectFileIsHonoured(probe) ? probe.path : localBundlesPath(userConfigDir(opts.home));
-  if (pinnedCommitIn(file, namespace) !== commit) return;
+  const userFile = localBundlesPath(userConfigDir(opts.home));
+  const projectFile = probe?.path && projectFileIsHonoured(probe) ? probe.path : null;
+  // A project file that says `"extends": "user"` loads the user's servers
+  // too, so the build in use may be pinned by either file: the project's
+  // first, since its entry wins a namespace both name.
+  const files = projectFile === null ? [userFile] : [projectFile];
+  if (projectFile !== null && projectFile !== userFile) {
+    const read = readBundlesServersSync(projectFile);
+    if (read.kind === "ok" && read.extends === "user") files.push(userFile);
+  }
+  const file = files.find((f) => pinnedCommitIn(f, namespace) === commit);
+  if (file === undefined) return;
   await recordGitPin(namespace, file, commit, opts.home, () => {}, { waitMs: 0 });
 }
 
