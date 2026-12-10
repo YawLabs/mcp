@@ -242,6 +242,14 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     description: "Approve a project-local bundles.json",
     flags: ["--yes", "--list", "--revoke", "--json", "--help"],
   },
+  // Per-tool policy. Slot 2 is `set`'s rule word; flags mirror
+  // parsePolicyArgs in src/policy-cmd.ts -- keep them in sync.
+  {
+    name: "policy",
+    description: "Show or edit the per-tool policy",
+    positional: [["show", "set"], ["<namespace>"], ["read-only", "allow", "block", "confirm"]],
+    flags: ["--scope", "--remove", "--json", "--help"],
+  },
   {
     name: "try",
     description: "Wire a one-off trial of a catalog server",

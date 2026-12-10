@@ -21,7 +21,15 @@
 // stops being actionable in either.
 
 import { type ComplianceGrade, classifyGrade, parseMinCompliance, passesMinCompliance } from "./compliance.js";
-import { loadYawMcpConfig, type PolicyError, type Profile, profileAllows, toProfile } from "./config-loader.js";
+import {
+  loadYawMcpConfig,
+  type NsToolPolicy,
+  type PolicyError,
+  type Profile,
+  profileAllows,
+  tightenNsToolPolicy,
+  toProfile,
+} from "./config-loader.js";
 import {
   displayIdentity,
   normalizeIdentityEntry,
@@ -215,7 +223,10 @@ export function identityBlocksOf(
  *   - a `package:` / `command:` / `url:` entry blocks every server it matches;
  *   - a `<namespace>_<tool>` deny also covers that tool on those servers, and a
  *     wildcard covering a whole namespace (`ssh*`) covers all of theirs;
- *   - a `<identity>#<tool>` deny becomes `<namespace>_<tool>` for each match.
+ *   - a `<identity>#<tool>` deny becomes `<namespace>_<tool>` for each match;
+ *   - the global `confirmTools` list expands the same way as `blockedTools`;
+ *   - a `toolPolicy.<namespace>` entry also applies to every server sharing
+ *     that namespace's launch identity.
  *
  * Everything is expanded to plain namespaces and wire names, so the existing
  * predicates (isAllowed, isToolDenied) enforce it unchanged. Flattened names
@@ -223,28 +234,31 @@ export function identityBlocksOf(
  * denies more rather than less. Recompute whenever the server list changes.
  */
 export function effectiveProfile(profile: Profile | null, servers: readonly UpstreamServerConfig[]): Profile | null {
-  if (!profile || (!profile.blocked?.length && !profile.blockedTools?.length)) return profile;
+  if (
+    !profile ||
+    (!profile.blocked?.length &&
+      !profile.blockedTools?.length &&
+      !profile.confirmTools?.length &&
+      !Object.keys(profile.toolPolicy ?? {}).length)
+  ) {
+    return profile;
+  }
   const identified = identify(servers);
   const blocked = new Set([...(profile.blocked ?? []), ...identityBlocks(profile, identified).keys()]);
 
-  const blockedTools = new Set<string>();
-  for (const entry of profile.blockedTools ?? []) {
-    const hash = entry.lastIndexOf("#");
-    const explicit = hash > 0 ? normalizeIdentityEntry(entry.slice(0, hash)) : null;
-    if (explicit) {
+  // A per-server tool policy follows the server, not the name it is registered
+  // under: without this, adding the same launch a second time as `ssh2` would
+  // step out from under `toolPolicy.ssh.readOnly`. Tighten-merged, so a
+  // namespace with a policy of its own keeps that one too.
+  let toolPolicy: Record<string, NsToolPolicy> | undefined;
+  if (profile.toolPolicy) {
+    toolPolicy = { ...profile.toolPolicy };
+    for (const [namespace, nsPolicy] of Object.entries(profile.toolPolicy)) {
+      const source = identified.find((s) => s.namespace === namespace);
+      if (!source) continue;
       for (const s of identified) {
-        if (s.all.includes(explicit)) blockedTools.add(`${s.namespace}_${entry.slice(hash + 1)}`);
-      }
-      continue;
-    }
-    blockedTools.add(entry);
-    const prefix = entry.endsWith("*") ? entry.slice(0, -1) : "";
-    for (const source of identified) {
-      const head = `${source.namespace}_`;
-      const tool = entry.startsWith(head) ? entry.slice(head.length) : prefix && head.startsWith(prefix) ? "*" : "";
-      if (tool === "") continue;
-      for (const s of identified) {
-        if (sharedIdentity(source, s)) blockedTools.add(`${s.namespace}_${tool}`);
+        if (s === source || !sharedIdentity(source, s)) continue;
+        toolPolicy[s.namespace] = tightenNsToolPolicy(toolPolicy[s.namespace], nsPolicy);
       }
     }
   }
@@ -252,8 +266,38 @@ export function effectiveProfile(profile: Profile | null, servers: readonly Upst
   return {
     ...profile,
     ...(profile.blocked ? { blocked: [...blocked] } : {}),
-    ...(profile.blockedTools ? { blockedTools: [...blockedTools] } : {}),
+    ...(profile.blockedTools ? { blockedTools: expandWireEntries(profile.blockedTools, identified) } : {}),
+    ...(profile.confirmTools ? { confirmTools: expandWireEntries(profile.confirmTools, identified) } : {}),
+    ...(toolPolicy ? { toolPolicy } : {}),
   };
+}
+
+/** Expand a list of wire-name entries (`blockedTools`, the global
+ *  `confirmTools`) to every server each one reaches through a launch identity
+ *  -- the rules in effectiveProfile's comment. */
+function expandWireEntries(entries: readonly string[], identified: readonly IdentifiedServer[]): string[] {
+  const out = new Set<string>();
+  for (const entry of entries) {
+    const hash = entry.lastIndexOf("#");
+    const explicit = hash > 0 ? normalizeIdentityEntry(entry.slice(0, hash)) : null;
+    if (explicit) {
+      for (const s of identified) {
+        if (s.all.includes(explicit)) out.add(`${s.namespace}_${entry.slice(hash + 1)}`);
+      }
+      continue;
+    }
+    out.add(entry);
+    const prefix = entry.endsWith("*") ? entry.slice(0, -1) : "";
+    for (const source of identified) {
+      const head = `${source.namespace}_`;
+      const tool = entry.startsWith(head) ? entry.slice(head.length) : prefix && head.startsWith(prefix) ? "*" : "";
+      if (tool === "") continue;
+      for (const s of identified) {
+        if (sharedIdentity(source, s)) out.add(`${s.namespace}_${tool}`);
+      }
+    }
+  }
+  return [...out];
 }
 
 /**

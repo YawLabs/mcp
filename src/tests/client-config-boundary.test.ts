@@ -104,6 +104,8 @@ const RULES: Rule[] = [
       "src/local-add-cmd.ts": "bundles.json, yaw-mcp's own server list",
       "src/local-bundles.ts": "bundles.json",
       "src/local-set-cmd.ts": "bundles.json, edited through editJsoncPath by design",
+      "src/policy-cmd.ts":
+        "`yaw-mcp policy set` edits yaw-mcp's OWN config.json (the tool policy), not a client config",
       "src/git-source.ts":
         "ONE parse, in readManifestFile, of a cloned repo's own yaw-mcp.json manifest (JSON with comments) -- " +
         "a server description the repo ships, not a client config or a server list",
