@@ -189,6 +189,28 @@ describe("CLI dispatch -- help goes to stdout and exits 0", () => {
     expect(r.stderr).toBe("");
   });
 
+  it("dispatches the two call-ledger readers: usage on --help, and an empty ledger is exit 0", () => {
+    const logsHelp = runCli(["logs", "--help"]);
+    expect(logsHelp.code).toBe(0);
+    expect(logsHelp.stdout).toContain("Usage: yaw-mcp logs [--server <ns>]");
+    expect(logsHelp.stderr).toBe("");
+    const statsHelp = runCli(["stats", "--help"]);
+    expect(statsHelp.code).toBe(0);
+    expect(statsHelp.stdout).toContain("Usage: yaw-mcp stats [--since <dur>] [--json]");
+    expect(statsHelp.stderr).toBe("");
+    // The hermetic home has no ledger: both answer rather than fail.
+    const logs = runCli(["logs"]);
+    expect(logs.code).toBe(0);
+    expect(logs.stdout).toContain("No calls recorded yet");
+    const stats = runCli(["stats", "--json"]);
+    expect(stats.code).toBe(0);
+    expect(JSON.parse(stats.stdout)).toMatchObject({ schemaVersion: 1, servers: [] });
+    // An argv error is exit 2, on stderr.
+    const bad = runCli(["logs", "--limit", "0"]);
+    expect(bad.code).toBe(2);
+    expect(bad.stderr).toContain("--limit needs a positive integer");
+  });
+
   it("prints doctor's usage, which is hand-rolled rather than parser-driven", () => {
     const r = runCli(["doctor", "--help"]);
     expect(r.code).toBe(0);

@@ -2081,6 +2081,8 @@ export const DOCTOR_ENV_VARS: ReadonlyArray<{ name: string; defaultHint: string 
   { name: "YAW_MCP_AUTO_LOAD", defaultHint: "auto-load inactive" },
   { name: "YAW_MCP_AUTO_ACTIVATE", defaultHint: "default on" },
   { name: "YAW_MCP_PRUNE_RESPONSES", defaultHint: "pruning active" },
+  { name: "YAW_MCP_CALL_LEDGER", defaultHint: "default on" },
+  { name: "YAW_MCP_EXEC_CONCURRENCY", defaultHint: "default 4" },
   { name: "YAW_MCP_MAX_RESULT_BYTES", defaultHint: "default 100000" },
   { name: "YAW_MCP_DEFAULT_RUNTIME", defaultHint: "oam when installed" },
   { name: "YAW_MCP_TOOL_EXPOSURE", defaultHint: "gateway; lite for typed-cli" },
@@ -2291,7 +2293,7 @@ const CREDENTIAL_HEADER_NAMES = new Set(["authorization", "proxy-authorization"]
  *  the headers channel doctor flags a superset of what the classifier alone
  *  would. No value sniffing: a credential parked in a key that does not read
  *  as one is a limit here, as it is in the redactor. */
-function isPlaintextCredentialName(name: string, channel: "env" | "headers"): boolean {
+export function isPlaintextCredentialName(name: string, channel: "env" | "headers"): boolean {
   if (channel === "env") return isCredentialEnvName(name);
   return CREDENTIAL_HEADER_NAMES.has(name.toLowerCase()) || isCredentialEnvName(name.replace(/-/g, "_"));
 }
@@ -2922,9 +2924,11 @@ function renderPlaintextCredentials(
           );
         }
       } else {
-        // A remote: `set` refuses env there and never edits headers (see
-        // local-set-cmd.ts), so the second step is a hand edit of the file the
-        // server loads from, or a re-add.
+        // A remote, or a project file (`set` edits the user-global one unless
+        // given --project). The step printed is a hand edit of the file the
+        // server loads from, which is right for both. For a user-global remote
+        // entry `yaw-mcp set <server> headers.NAME --secret` now does it in one
+        // step; this block does not offer it yet.
         if (!stored) print(`      yaw-mcp secrets set ${name}`);
         print(`      ${stored ? "make" : "then make"} "${p.channel}"."${key}" in ${rowLabel} reference ${ref}`);
         if (p.channel === "headers") {

@@ -36,7 +36,7 @@ Your MCP client (Claude Code, Cursor, ...)
 | `mcp_connect_activate` / `deactivate` | Load / unload specific servers by namespace. |
 | `mcp_connect_read_tool` | Return one tool's schema without loading its server. |
 | `mcp_connect_find_tool` | Search every installed server's tools by what they do, from cache: nothing is loaded and no server is contacted. A hit on a loaded server carries its full schema. |
-| `mcp_connect_exec` | Run a short declarative pipeline of tool calls in one round-trip (`{"$ref": "<step>[.path]"}` splices prior outputs; no eval, max 16 steps). |
+| `mcp_connect_exec` | Run a short declarative pipeline of tool calls in one round-trip (`{"$ref": "<step>[.path]"}` splices prior outputs; `<step>[structured].path` reads `structuredContent`; no eval, max 16 steps). A step may add `pick: [paths]` to trim its echoed output, or `forEach: {"$ref": ...}` to call once per array element; an entry may instead be `{"parallel": [steps]}` to run 2+ calls at once (max 4 concurrent, 32 per `forEach`, 64 calls per exec). `dryRun: true` runs every check and returns the plan, calling nothing. |
 | `mcp_connect_bundles` | List curated multi-server presets (PR review, DevOps incident, ...) and match them against your config. |
 | `mcp_connect_suggest` | Surface recurring multi-server workflows learned from usage, with a ready-to-run `activate` call. |
 | `mcp_connect_secrets` | Show which local-vault secrets each server's `${secret:NAME}` refs resolve to -- by name only, never a value. |
@@ -81,11 +81,31 @@ After it writes, install reports two things it did **not** change. First, how ma
 Or work across every client at once:
 
 ```bash
-yaw-mcp install --list   # detect clients + show install state (read-only)
-yaw-mcp install --all    # install into every client yaw-mcp supports on this OS
+yaw-mcp install --list       # detect clients + show install state (read-only)
+yaw-mcp install --detected   # install into every client --list finds a config file for
+yaw-mcp install --all        # install into every client yaw-mcp supports on this OS
 ```
 
-When a client already has a different `mcp` entry, `install` asks on a terminal before overwriting it. Under `--all`, answering `[a]bort` (exit 1) or pressing Ctrl+C (exit 130) at that question ends the whole run and names the clients it did not attempt.
+`--all` plans from the list of clients yaw-mcp supports on this OS, so it creates a config for a client you may not have. `--detected` is the same run narrowed to the clients this machine actually has: one with a config file at any scope, wired in at its user scope. A client that is installed but has never written its config is not detected -- `install <client>` reaches it -- and with no client detected the run writes nothing and exits 1. Like `--all` it takes no client, `--scope` or `--project-dir`.
+
+When a client already has a different `mcp` entry, `install` asks on a terminal before overwriting it. Under `--all` or `--detected`, answering `[a]bort` (exit 1) or pressing Ctrl+C (exit 130) at that question ends the whole run and names the clients it did not attempt.
+
+### Everything at once: `yaw-mcp init`
+
+If you already use MCP servers in one or more clients, `init` is the whole setup in one run:
+
+```bash
+yaw-mcp init --dry-run            # show the whole plan, write nothing
+yaw-mcp init                      # detect -> import -> vault -> install, then a summary
+yaw-mcp init --remove-originals   # ...and take the imported servers out of each client
+yaw-mcp init --json               # one JSON document on stdout, no questions asked
+```
+
+It detects the clients on this machine (what `install --list` finds), adopts each one's user-scope servers into `bundles.json` as one merged plan ([`import --all`](#cli)), offers to move their inline credentials into the [secret vault](#local-secret-vault) before anything is written, wires yaw-mcp into each detected client (`install --detected`), and ends with a summary: clients wired, servers adopted, conflicts, secrets moved, and an estimate of the tool and token footprint for the servers whose tools yaw-mcp already knows (the rest are measured the first time each is activated; no number is claimed for them).
+
+It is non-destructive by default. Nothing is removed from a client config unless you pass `--remove-originals`, so each client keeps launching its own servers as well -- they would run twice -- and the summary says so and names the flag. With `--remove-originals` the imported entries come out of each client *after* it is wired in, and never from a client that ended up with no yaw-mcp entry. It is also safe to re-run: a server `bundles.json` already holds unchanged is not asked about, a vault reference already stored is kept rather than overwritten with the client's plain value, and install leaves a correct entry alone.
+
+`--yes` moves credentials into the vault without asking and `--no-vault` never does; `--force` answers import's "this would change a stored server" question, and `--repair` / `--skip` answer install's about an existing `mcp` entry. Off a terminal a question with no flag to answer it is refused, not guessed: the import writes nothing and the run exits 2, though the clients are still wired in. Exit 1 means a client config could not be read or written, 130 a Ctrl+C.
 
 > The launch entry is keyed `"mcp"`, so its tools surface under the `mcp__mcp__` namespace. Installs made before the rename used `"mcp.hosting"` / `"yaw-mcp"`; `yaw-mcp install` detects and migrates those.
 
@@ -185,13 +205,19 @@ To override, in `~/.yaw-mcp/bundles.json`:
 **Setup**
 
 ```bash
+yaw-mcp init [--dry-run]       # one-command onboarding: detect clients, import their servers, wire yaw-mcp in
 yaw-mcp install <client>       # connect a client to yaw-mcp (see above)
 yaw-mcp uninstall <client>     # unwire a client; leaves servers in bundles.json untouched
 yaw-mcp doctor [--json]        # diagnose config, clients, learning, reliability, upgrade
 yaw-mcp status [--json]        # read-only snapshot of loaded servers, activity, vault state, and call counts
+yaw-mcp logs [--server <ns>] [--tool <name>] [--errors] [--since 2h] [--limit <n>] [--json] [--follow]
+                               # recorded tool calls, newest last, from the local call ledger
+yaw-mcp stats [--since 7d] [--json]   # per-server calls, error rate, p50/p95 latency, most-used tools
 ```
 
 `doctor` is not offline: it asks the public npm registry for the latest version of `@yawlabs/mcp` and of each sidecar package that is both named in `bundles.json` and installed in the managed tree. Each answer is cached for 24 hours in `~/.yaw-mcp/registry-cache.json`, so a repeated run inside that window makes no request, and a newly published version can take up to a day to show under UPGRADE AVAILABLE or as a stale sidecar. A missing, corrupt or expired entry is fetched again, and an unreachable registry is never cached. Under `YAW_MCP_DISABLE_PERSISTENCE=1` the cache is not used at all: it is neither read nor written, and every run asks the registry.
+
+`logs` and `stats` read the local call ledger, `~/.yaw-mcp/calls.jsonl`. The server appends one line to it per proxied tool call, policy refusal, server load and server unload: the time, the server and tool, whether it was a direct call or an `mcp_connect_exec` step, the outcome (with an error category on a failure), the duration, the result size in bytes, the client's name and a per-session id. Argument values and results are never recorded -- only sizes -- and the file stays on your machine; nothing is sent anywhere. `logs --errors` keeps failed calls, calls yaw-mcp could not route, failed loads and refusals; `--tool` takes the server's own name for a tool or the namespaced name the client calls; `--follow` keeps printing new events until Ctrl-C; `--json` prints one event per line. `stats` counts the calls a server answered (a call yaw-mcp could not route, or one the client cancelled, is left out) over the last 7 days unless `--since` says otherwise. The file rotates at 5 MB into `calls.jsonl.1`, so at most two generations are kept. `yaw-mcp call` talks to a server directly rather than through the running broker, so its calls are not in the ledger. Set `YAW_MCP_CALL_LEDGER=0` to stop recording.
 
 **Servers** -- managed in `~/.yaw-mcp/bundles.json`, browse the catalog at [yaw.sh/mcp/catalog](https://yaw.sh/mcp/catalog/):
 
@@ -203,17 +229,24 @@ yaw-mcp add [<name>] --git <url>[#ref]             # ...or build one from a git 
 yaw-mcp update [<name>] [--check] [--to <sha>]     # move git servers to their branch's new commit (yaw-mcp itself: upgrade)
 yaw-mcp share <name> [--pin]                       # print the one-line add --git command coworkers paste
 yaw-mcp import <client> [--dry-run]                # adopt the servers a client already has
+yaw-mcp import --all [--dry-run]                   # ...from every detected client, as one merged plan
 yaw-mcp remove <slug-or-namespace-or-name>         # drop a server
 yaw-mcp add|remove|set|enable|disable ... --project   # the same edit, on the project's .yaw-mcp/bundles.json instead of yours
 yaw-mcp list [--json]                              # list configured servers with their cached compliance grade
 yaw-mcp try <slug> [--client <name>] [--ttl 1h]    # wire a one-off trial straight into your client (expires)
 yaw-mcp try-cleanup <slug>                          # remove a trial early (doctor GCs expired ones)
 yaw-mcp trust [--yes|--list|--revoke [<path>]]     # approve the project-local .yaw-mcp/bundles.json found from cwd so yaw-mcp loads it (pinned to its exact contents)
+yaw-mcp policy show [<namespace>] [--json]         # each server's effective tool policy, with the scope and file every rule comes from
+yaw-mcp policy set <namespace> read-only|allow <tool..>|block <tool..>|confirm on|off   # edit it (see Tool policy)
 ```
 
 `add` is not `install`: `install <client>` connects an AI client to yaw-mcp; `add <slug>` adds an MCP server to yaw-mcp itself. `try` points the client directly at the upstream server, bypassing yaw-mcp, so you can evaluate it in isolation. `try-cleanup`, and `doctor` for an expired trial, take the entry back out of the client's config, Codex CLI's `config.toml` included; when `try-cleanup` cannot, it keeps the trial and exits 1 rather than report a cleanup that did not happen. A `--env` value lands in your shell history and process argv like any argument. With `add` it is stored in plain text in `bundles.json` (written owner-only, mode `0600`, on macOS and Linux; on Windows that mode is not applied -- Node maps it to the read-only attribute only -- so the file is protected by the NTFS permissions it inherits from your user profile) -- keep real credentials in the [local secret vault](#local-secret-vault) and pass `--env KEY='${secret:NAME}'` instead (the single quotes are for bash, zsh and PowerShell; in cmd.exe pass it unquoted, since `$` is not special there and cmd.exe would keep the quotes as part of the value). A `missing` row in `yaw-mcp secrets audit` whose name starts with `<malformed ref>` is a reference that did not parse -- fix the typo in `bundles.json`. With `try` the value is written inline, in plain text, into the client's own config for the trial's lifetime, and is not vault-resolved (the client spawns the server, not yaw-mcp).
 
 **Servers you already have.** If a client is already configured with MCP servers, `yaw-mcp import <client>` reads that client's own config and adds every server in it to your `bundles.json` -- command, args, url, headers and env as they stand, so the imported server starts exactly as it did before. yaw-mcp's own entry is never imported, under any key that launches it. One kind of server is skipped, by name and with the reason on stderr: one written with a variable its client expands itself and yaw-mcp cannot -- VS Code's `${input:...}`, `${env:...}` and every other variable except `${workspaceFolder}` and `${workspaceFolderBasename}` in a workspace file; Cline's `${env:...}`; Cursor's `${env:...}`, plus `${workspaceFolder}` and `${workspaceFolderBasename}` in its user-scope file; Claude Code's `${VAR}` and `${VAR:-default}`. (Cursor's `${userHome}`, `${pathSeparator}` and `${/}` are filled in from this machine, and the workspace variables from the project directory.) yaw-mcp expands only `${secret:NAME}`, so such an entry would launch with the literal text; add it by hand with the value -- `yaw-mcp add <name> --command ... --env KEY='${secret:NAME}'` for a local server, `yaw-mcp add <name> --url <url> --header 'Authorization: Bearer ${secret:NAME}'` for a variable in a header. A variable in a url has no `${secret:NAME}` form (yaw-mcp fills those in only in env and headers), so write the value into the url, or send it as a header if the server accepts one. The skip does not change the exit code; when it took every server, the run says `Nothing imported` rather than that the file holds none. A config file that does not exist or is empty is not an error either: `import` says there is nothing to import and exits 0, while a file it cannot read or parse exits 1. A server `bundles.json` already has is merged, the client's copy winning; when that would change the stored entry, `import` shows what differs and asks first on a terminal (`[o]verwrite`, `[s]kip` or `[a]bort`, and a bare Enter skips that server), and off one it writes nothing and exits 2 unless you pass `--force`. `--dry-run` shows what would come across without writing anything, and with `--remove-originals` it also lists the client entries a real run would remove, or says why it would remove none.
+
+**Every client at once.** `yaw-mcp import --all` does the same for every client detected on this machine (the ones `install --list` finds a config file for), each at its user scope, and prints one merged plan. A server two clients define identically is imported once and listed `also in: <client>`. When two clients define the same server with different settings (another `env` key, another argument), or different servers under one namespace, that is a **conflict**: the first client's copy is kept -- clients are read in a fixed order, so "first" is the same on every run -- the other is *not* imported, and both are named on stderr with the fields that differ (names only, never values). Nothing is merged field by field; to take the other copy instead, import that client on its own. "The same server" is judged by what it launches (the package, the script, the URL), not by the key a client filed it under. Servers skipped for a client-side variable are listed under their client, and scopes other than the user scope that hold servers are listed with the `yaw-mcp import <client> --scope ...` line that imports each. One client whose file cannot be read does not stop the others; the run then exits 1. `--all` takes no client, `--scope` or `--project-dir`.
+
+**Credentials on the way in.** An import would otherwise copy every inline credential into `bundles.json` as plain text, so before anything is written it offers to move them into the [secret vault](#local-secret-vault) instead: an `env` value (local server) or header (remote server) whose name reads as a credential -- `GITHUB_TOKEN`, `API_KEY`, `Authorization` -- or whose value has the shape of an API key. Each one moved is stored as `<namespace>_<key>`, lowercased, and the entry gets the `${secret:NAME}` reference; a header keeps its scheme, `Bearer ${secret:NAME}`. On a terminal it asks (a bare Enter is no). `--yes` moves them without asking, `--no-vault` never does, and off a terminal with neither they stay plain and the run says so, naming the flag. The vault passphrase comes from `YAW_MCP_VAULT_PASSPHRASE` or a no-echo prompt, asked once for the whole import. A name the vault already holds is never replaced -- that key stays plain and is named -- and a value whose vault write fails stays plain too, without failing the import. A value that already carries a `${...}` is left alone. Once a reference is in `bundles.json` a later import keeps it rather than writing the client's plain value back over it. A value never appears in the transcript; `--dry-run` names what would be offered.
 
 From Codex CLI, a server stored with `enabled = false` is imported switched off (`"isActive": false`), so it does not load until `yaw-mcp enable <namespace>`; the run says which ones. A Codex key `bundles.json` has no field for (`cwd`, `startup_timeout_sec`, `enabled_tools`, ...) is not carried over, and each one is named in a warning.
 
@@ -402,11 +435,18 @@ yaw-mcp set github runtime=oam              # host it on the oam runtime
 yaw-mcp set github connectTimeoutMs=60000   # slower handshake, this server only
 yaw-mcp set github env.GITHUB_TOKEN='${secret:gh}'   # point at the vault
 yaw-mcp set github env.OLD_VAR=             # remove one variable
+yaw-mcp set github env.GITHUB_TOKEN --secret         # prompt for the value, store it in the vault, write the reference
+yaw-mcp set linear headers.X-Team=platform           # one header on a remote server
+yaw-mcp set linear headers.Authorization --secret    # ...or its credential, into the vault ("Bearer ${secret:...}")
 ```
 
 Only the entry you name is rewritten, so comments and formatting elsewhere in `bundles.json` survive -- unlike `add` and `remove`, which rewrite the whole file. `enable` and `disable` are the same edit as `set <server> isActive=true|false`. Add `--project` to any of them to edit the project's `.yaw-mcp/bundles.json` instead of yours.
 
-Settable: `isActive`, `pinned`, `runtime`, `connectTimeoutMs`, `description`, and one `env.KEY` at a time. Everything else is refused, including `command`, `args` and `url` -- those decide which program yaw-mcp launches as you, and belong to `add`/`remove` or a deliberate edit. A trailing `=` clears a field; clearing a stored env value asks first, since it does not come back.
+Settable: `isActive`, `pinned`, `runtime`, `connectTimeoutMs`, `description`, and one `env.KEY` (local servers) or `headers.NAME` (remote servers) at a time. Everything else is refused, including `command`, `args` and `url` -- those decide which program yaw-mcp launches as you, and belong to `add`/`remove` or a deliberate edit. A trailing `=` clears a field; clearing or replacing a stored env or header value asks first, since it does not come back.
+
+`env.KEY` is refused on a remote server and `headers.NAME` on a local one, each naming the other: a remote server spawns no process to read an env, and a local one sends no headers. A header name takes the rules `add --header` applies (a valid HTTP header name, not one the MCP transport sets, no newline in the value) and is matched without regard to case against the headers already stored, so `headers.authorization=` edits a stored `Authorization` rather than adding a second one.
+
+`--secret` is the one-step way to put a credential in the [vault](#local-secret-vault): `set <server> env.KEY --secret` (or `headers.NAME --secret`) reads the value from a no-echo prompt or piped stdin -- never from the command line -- stores it, and writes the `${secret:NAME}` reference to the entry. For a header only the credential is stored, never the scheme in front of it: `--scheme Bearer` writes `Bearer ${secret:NAME}`, and without `--scheme` a stored value that already starts `Bearer `, `Basic ` or `Token ` keeps that scheme, so type the token alone at the prompt. The vault entry is named `--secret-name NAME` when given, else the name the key already references (so a second run rotates it), else `<namespace>_<key>` lowercased.
 
 ### Blocking individual tools
 
@@ -419,7 +459,7 @@ Settable: `isActive`, `pinned`, `runtime`, `connectTimeoutMs`, `description`, an
 
 Entries are the flattened `<namespace>_<tool>` names that appear in the tool list, matched literally and case-sensitively, with an optional single trailing `*` for a prefix match. `<identity>#<tool>` (below) names a server's own tool under whatever namespace it has. A bare `*` is refused, and a bare tool name does not match across servers -- `<namespace>_<tool>` cannot be split back apart reliably, because a namespace may itself contain `_`. The broker's own `mcp_connect_*` tools cannot be blocked.
 
-The two keys act on different events. `blocked` is checked when a server would start; `blockedTools` is checked when a tool would be called, which is also what makes it cover a tool reached inside an `mcp_connect_exec` pipeline. A pipeline naming a blocked tool is refused before any step runs, rather than failing partway through. Denies merge across config scopes, so a project config can add one but never remove one, and there is no allow-list counterpart.
+The two keys act on different events. `blocked` is checked when a server would start; `blockedTools` is checked when a tool would be called, which is also what makes it cover a tool reached inside an `mcp_connect_exec` pipeline. A pipeline naming a blocked tool is refused before any step runs, rather than failing partway through. Denies merge across config scopes, so a project config can add one but never remove one. The allow-list counterpart, and the tiers between "callable" and "blocked", are per server: see [Tool policy](#tool-policy-allow-lists-read-only-and-confirmation) below.
 
 A blocked tool is withheld from the tool list, so the model does not see it as an option, but it keeps its route: calling it by name returns an explicit refusal rather than an unknown-tool error that reads like a typo. `discover` still shows it in a server's known-tools line, marked `[blocked]`, since that line describes what the server offers.
 
@@ -439,6 +479,55 @@ A namespace is only a label, so a deny also applies to the server behind it. Wit
 `package:` is the package a runner launches (`npx`, `bunx`, `pnpm dlx`, `uvx`, `uv tool run`, `pipx run`, `python -m`, or a `docker run` image), ignoring the version, whether written `@1.2`, `==1.2`, `:1.2` or as a digest. `command:` is the executable or the script an interpreter runs, under any arguments: a bare name matches it at any path, and a path matches only that path. `command:java` therefore blocks every `java` server. `url:` is a remote endpoint or git source, ignoring credentials, query string and fragment.
 
 These checks catch the same package, command or URL registered again. They do not establish what a program does: a wrapper script, a renamed copy of a binary, a fork under another package name, a launch through a shell string (`bash -c`, `npx -c`), or a server binary given different arguments has a different identity or none, and a namespace deny does not extend to it. Use a `command:` entry for the last case. The `servers` allow-list matches namespaces only.
+
+### Tool policy: allow-lists, read-only and confirmation
+
+`blockedTools` names what is off. `toolPolicy` says, per server, what is on and what has to ask first:
+
+```jsonc
+// ~/.yaw-mcp/config.json
+{
+  "toolPolicy": {
+    "postgres": { "readOnly": true },                       // only tools annotated readOnlyHint=true
+    "github": {
+      "allowTools": ["search_*", "get_issue", "create_issue"], // nothing else is listed or callable
+      "confirmTools": ["create_issue"]                         // ...and this one asks first
+    },
+    "filesystem": { "confirmDestructive": true }            // destructiveHint=true tools ask first
+  },
+  "confirmDestructive": true,                               // the same switch, for every server
+  "confirmTools": ["k8s_delete_*"]                          // wire names, like blockedTools
+}
+```
+
+| Key | Effect |
+|---|---|
+| `allowTools` | Once a server has one, only the listed tools are in the tool list and callable. `[]` allows nothing. |
+| `readOnly` | Refuses every tool the server does not annotate `readOnlyHint: true`. A tool with no annotations is refused too. |
+| `confirmDestructive` | A tool annotated `destructiveHint: true` runs only after you say yes. Per server, or top-level for all of them. |
+| `confirmTools` | Tools that always ask, whatever their annotations say. |
+
+Inside `toolPolicy.<namespace>`, tools are named as the server names them (`search`, not `github_search`), with an optional single trailing `*`. The top-level `confirmTools` takes wire names in the `blockedTools` grammar.
+
+The tiers are checked in a fixed order -- `blockedTools`, then the allow-list, then read-only, then confirmation -- so a refusal always wins: no prompt can make a blocked tool callable. They are enforced at the same places the deny-list is: a `tools/call`, every `mcp_connect_exec` step (a pipeline naming a refused tool is refused before any step runs), `mcp_connect_read_tool` (a refused tool's schema is withheld), the tool list, `mcp_connect_find_tool`, and `yaw-mcp call`. `discover` and `mcp_connect_health` mark a refused tool `[blocked]` and a confirm-tier tool `[confirm]`. Like `blockedTools`, the policy covers tools only, not a server's resources or prompts.
+
+**Confirmation** uses MCP elicitation: the client shows a yes/no dialog naming the tool and its arguments. On the 2026-07-28 protocol the question rides on the tool call as `input_required` (see [docs/protocol-eras.md](docs/protocol-eras.md)). An `mcp_connect_exec` pipeline asks once, before its first step, for every step that needs it. If the client cannot be asked -- it declares no form elicitation, or the dialog fails or times out -- the call is refused with a message naming the setting to change; a missing answer is never a yes. `yaw-mcp call` asks `[y/N]` on the terminal instead and refuses when there is no terminal, and has no `--yes`: the script or agent that would pass it is who the question is for.
+
+**Annotations are the server's own word.** `readOnlyHint` and `destructiveHint` are what an MCP server says about its tools, and nothing verifies them. `readOnly` fails closed on a missing hint, which makes it a guard against accidents on an honest server, not a sandbox for a hostile one -- `allowTools` and `blockedTools` do not depend on the server's claims. `confirmDestructive` asks only for an explicit `destructiveHint: true`; most servers annotate nothing, so put an unannotated tool in `confirmTools`. A server that is not loaded yet has no annotations to read (only tool names are cached), so a read-only server's tools are left out of the tool list until it loads, and the call itself is checked against the live annotations.
+
+**Scopes only tighten.** As with `blocked`, a project config can add a restriction but never lift one: `readOnly` and `confirmDestructive` are on if any scope turns them on, `confirmTools` is a union, and each scope's `allowTools` is its own list that a tool has to be on. A policy also follows the server's launch identity (above), so registering the same package under a second namespace does not step out from under it. A value of the wrong type (`"readOnly": "yes"`) is a policy error and stops every server until fixed.
+
+```bash
+yaw-mcp policy show                          # every server, each rule with its scope and file
+yaw-mcp policy show github --json
+yaw-mcp policy set postgres read-only        # or: read-only off
+yaw-mcp policy set github allow search_* get_issue
+yaw-mcp policy set github allow get_issue --remove   # take one off; `allow --remove` alone deletes the list
+yaw-mcp policy set github block delete_repo  # adds github_delete_repo to blockedTools
+yaw-mcp policy set filesystem confirm on --scope project
+```
+
+`policy set` edits one file -- `~/.yaw-mcp/config.json` unless `--scope project` or `--scope local` names the project's -- under a lock, keeping its comments, and then prints the merged result; if another scope still turns a rule on, it says so. To let one write tool through on a read-only server, switch that server from `readOnly` to an `allowTools` list naming the tools to keep. Restart your MCP client after a change: a running session keeps the policy it started with.
 
 ## Local secret vault
 
@@ -478,6 +567,8 @@ A remote (HTTP/SSE) server spawns no process, so it has no env to put a credenti
 ```
 
 Headers are resolved through the same fail-closed path: a missing or malformed reference refuses the **connect**, so no request is made at all rather than one carrying the literal to a third party. They apply to both transports, including the SSE stream.
+
+You do not have to write that by hand: `yaw-mcp set linear headers.Authorization --secret` prompts for the token, stores it, and writes `Bearer ${secret:linear_authorization}` in one step (see [Changing a server without editing JSON](#changing-a-server-without-editing-json)), and `yaw-mcp import` offers the same move for a header credential it finds in a client config.
 
 **Where the passphrase comes from.** Three ways -- items 1, 2 and 4 below, in the order you'll meet them. Item 3 is the same in-session page asking for a different thing: a credential a child server is missing, not the vault passphrase. A passphrase you type is asked for once per device every 7 days, not once per session, where the device has an OS credential store: see **Remembered unlock** below.
 
@@ -557,14 +648,16 @@ Common ones (run `yaw-mcp --help` for the full list):
 | `OAM_MAX_HEAP_MB` | Raises the V8 heap cap oam applies to a hosted server (4 GiB by default; can be lower inside a memory-limited Linux container). Set it in that server's `env` when a hosted sidecar dies with a heap out-of-memory error, or give that server `"runtime": "node"`. oam also honors node's own `NODE_OPTIONS=--max-old-space-size=<mb>` in that `env`, or the flag on a `node` launch, so one setting works on both runtimes; either takes precedence over `OAM_MAX_HEAP_MB`, except `NODE_OPTIONS=--max-old-space-size=0`, which leaves `OAM_MAX_HEAP_MB` in charge on oam. `<mb>` must be a whole number: `512m` or `1.5` makes the server exit 9 at startup on oam and node alike. oam raises a cap below 16 MB to 16 MB, wherever it was set. oam's out-of-memory message names which of them set the cap (`set by --max-old-space-size`, `set by NODE_OPTIONS --max-old-space-size` or `set by OAM_MAX_HEAP_MB`), and says when it raised one (`to 5 MB, raised to oam's 16 MB minimum`). |
 | `YAW_MCP_AUTO_LOAD` | `1` pre-activates the top recurring pack at startup (needs persistence). Default off. |
 | `YAW_MCP_PRUNE_RESPONSES` | `0` disables response pruning. Default on. |
-| `YAW_MCP_MAX_RESULT_BYTES` | Ceiling on a single proxied tool result. Over it, the reply is cut and carries a marker saying so, with the byte total and what was dropped -- a silently truncated result reads to the model as a complete one. Default `100000` (~25k tokens); `0` disables. `structuredContent` is passed through verbatim and is never cut. |
+| `YAW_MCP_CALL_LEDGER` | `0` stops recording tool calls in the local call ledger (`~/.yaw-mcp/calls.jsonl`), the file `yaw-mcp logs` and `yaw-mcp stats` read. A line holds metadata only (server, tool, outcome, duration, result size, client name), never argument values or results. What is already recorded stays readable. Default on. |
+| `YAW_MCP_EXEC_CONCURRENCY` | How many `mcp_connect_exec` calls a `{parallel: [...]}` entry or a `forEach` step may have in flight at once. Default `4`, the built-in cap; can only LOWER it (`1`..`4`, anything else falls back to `4`). |
+| `YAW_MCP_MAX_RESULT_BYTES` | Ceiling on a single proxied tool result. Over it, the reply is cut and carries a marker saying so, with the byte total and what was dropped -- a silently truncated result reads to the model as a complete one. Default `100000` (~25k tokens); `0` disables. `structuredContent` is passed through verbatim and is never cut. A `pick` that would come out larger than this ceiling falls back to the capped copy, so projection is never a way around it. |
 | `YAW_MCP_TOOL_TOKEN_CAP` | Ceiling on the estimated tokens of the whole loaded tool surface, checked alongside `YAW_MCP_SERVER_CAP` when a server is activated. The server cap counts servers, which says nothing about their size: six 3-tool servers and six 60-tool servers both sit at a cap of `6`. Default off. |
 | `YAW_MCP_TOOL_EXPOSURE` | How much of the catalog `tools/list` advertises. `gateway`: the meta-tools plus the servers loaded this session. `lite`: only `mcp_connect_exec` / `find_tool` / `read_tool` plus the loaded servers, for a client that inlines every listed tool into every request; the other meta-tools stay callable by name. `full`: the pre-gateway surface, with a placeholder for every cached-but-unloaded tool. Unset, yaw-mcp picks `lite` when the client's MCP `clientInfo.name` is `typed-cli` and `gateway` otherwise; a set value always wins over that. Re-read on every `tools/list`, so a change lands without a restart. An unrecognised value logs a warning once and falls back to the client default. |
 | `MCP_CONNECT_TIMEOUT` | Milliseconds to wait for a server's MCP handshake. Default `15000`; a server's own `connectTimeoutMs` in `bundles.json` always wins. Whole milliseconds in `1..2147483647` -- anything else falls back to the default with one warn. When the machine is saturated (CPU at least 50% busy over the wait) and the local child is still running at the deadline, it gets the same deadline once more -- at most twice the value in all (a runtime that reports no CPU load, such as oam before 0.19.2, counts as busy); a per-server `connectTimeoutMs` is never extended. |
 | `MCP_LIST_TIMEOUT` | Milliseconds to wait for a server's tool/resource/prompt inventory calls after the handshake. Default `15000`; same `1..2147483647` whole-millisecond parse, invalid values fall back with one warn. |
 | `MCP_CALL_TIMEOUT` | Milliseconds to wait for a single proxied `tools/call`, `resources/read` or `prompts/get`. Default `60000` (the SDK's own bound); raise it for legitimately slow servers. Same `1..2147483647` whole-millisecond parse, invalid values fall back with one warn. |
 | `YAW_MCP_IDLE_THRESHOLD` | Non-matching tool calls a loaded server tolerates before it is unloaded. Default `10`; bursty servers earn more patience automatically. The older name `MCP_CONNECT_IDLE_THRESHOLD` still works as a fallback. |
-| `YAW_MCP_DISABLE_PERSISTENCE` | `1` keeps learning + pack history process-scoped and turns off doctor's 24 h registry cache (CI, containers). Default off. |
+| `YAW_MCP_DISABLE_PERSISTENCE` | `1` keeps learning + pack history process-scoped and turns off doctor's 24 h registry cache and the call ledger (CI, containers). Default off. |
 | `YAW_MCP_READONLY_DIAGNOSTICS` | `1` makes `doctor` (text and `--json`), `bundles`, `yaw-mcp heal` and the broker's startup heal pass write nothing, for a caller that runs them in the background on a timer. `doctor` still scans `yaw-mcp try` trials but does not sweep expired ones out of your client configs: each is reported as a warning (so the run exits 2) and listed in `--json`'s `trials.unswept`, with `trials.sweepHint` naming the fix -- a plain `yaw-mcp doctor` with the variable unset, or `yaw-mcp try-cleanup <slug>`. A pre-0.12 `~/.yaw-mcp.json` or project `.yaw-mcp.json` / `.yaw-mcp.local.json` is not moved into `.yaw-mcp/`; each is reported as a warning instead (its settings are not loaded for that run). `--json` carries `"readOnly": true` on such a run. `doctor` still reads its 24-hour registry cache (`~/.yaw-mcp/registry-cache.json`) but never writes it, so it only saves requests on answers an ordinary `doctor` run stored. `status` never writes, so it is unaffected. Default off. |
 | `LOG_LEVEL` | `debug` \| `info` \| `warn` \| `error`. Default `info`. Sets the level of yaw-mcp's log lines on stderr. CLI subcommands (`list`, `doctor`, `call`, ...) drop debug and info lines under `LOG_LEVEL` alone and keep printing plain `yaw-mcp: warning: ...` lines, so there it can only raise the threshold (`warn`, `error`); to see a subcommand's debug lines set `YAW_MCP_LOG_LEVEL=debug`. |
 | `YAW_MCP_LOG_LEVEL` | Same values as `LOG_LEVEL`, and wins over it when both are set; an unrecognized value is ignored, as for `LOG_LEVEL`. Also switches CLI subcommands (`list`, `doctor`, ...) from plain `yaw-mcp: warning: ...` lines to the server's JSON log lines on stderr. |

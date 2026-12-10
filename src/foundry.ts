@@ -319,6 +319,31 @@ function hasSecretTail(match: string): boolean {
   return alnum >= 20 && mixedRuns >= 2;
 }
 
+/** Does `s` carry something shaped like an API key -- a known secret prefix
+ *  (SECRET_PREFIXES) followed by real key material? The ONE value rule
+ *  `yaw-mcp import` applies when it offers to move an inline credential into
+ *  the vault (import-vault.ts), built from the redactor's own pieces so the
+ *  two cannot disagree about what a key looks like: the punctuated prefixes
+ *  through RAW_SECRET_PREFIX_PATTERN + hasSecretTail, and the bare ones
+ *  ("xox", "akia") on 16+ characters of key material after the prefix.
+ *  Deliberately NOT redactIntent: that also flags emails, phone numbers and
+ *  any long token, which is right for a prose intent and wrong for a config
+ *  value (a path, a hostname and a model id are all "long tokens"). */
+export function looksLikeSecretToken(s: string): boolean {
+  if (RAW_SECRET_PREFIX_PATTERN) {
+    // A fresh regex: the shared one is /g and carries lastIndex between calls.
+    const re = new RegExp(RAW_SECRET_PREFIX_PATTERN.source, RAW_SECRET_PREFIX_PATTERN.flags);
+    for (const m of s.matchAll(re)) if (hasSecretTail(m[0])) return true;
+  }
+  for (const prefix of TOKEN_SECRET_PREFIXES) {
+    const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegex(prefix)}[A-Za-z0-9_-]+(?![A-Za-z0-9])`, "gi");
+    for (const m of s.matchAll(re)) {
+      if (m[0].slice(prefix.length).replace(/[^A-Za-z0-9]/g, "").length >= 16) return true;
+    }
+  }
+  return false;
+}
+
 // Scrubbed off the raw string in order. The secret-prefix pattern runs FIRST so
 // a key is consumed whole before a narrower pattern (e.g. the phone shape) can
 // nibble a digit run out of its middle and double-count it.

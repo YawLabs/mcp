@@ -29,9 +29,12 @@ import { parseDoctorArgs } from "../doctor-cmd.js";
 import { parseFoundryArgs } from "../foundry-cmd.js";
 import { parseHealArgs } from "../heal-cmd.js";
 import { parseImportArgs } from "../import-cmd.js";
+import { parseInitArgs } from "../init-cmd.js";
 import { parseInstallArgs, parseUninstallArgs } from "../install-cmd.js";
 import { parseAddArgs, parseListArgs, parseRemoveArgs } from "../local-add-cmd.js";
 import { parseSetArgs, parseToggleArgs } from "../local-set-cmd.js";
+import { parseLogsArgs, parseStatsArgs } from "../logs-cmd.js";
+import { parsePolicyArgs } from "../policy-cmd.js";
 import { parseResetLearningArgs } from "../reset-learning-cmd.js";
 import { parseSearchArgs } from "../search-cmd.js";
 import { parseSecretsArgs, RECOVERY_SUBCOMMANDS, SECRETS_ACTIONS } from "../secrets-cmd.js";
@@ -348,12 +351,15 @@ describe("renderScript — fish", () => {
     }
     // `--scope` belongs to the three client-config verbs alone -- install, its
     // subtract side, and `import`, which resolves the SAME {client, scope, OS}
-    // path through resolveInstallSite. No other subcommand's guard offers it.
-    // Pinned as the exact set rather than a containment check, so a fourth
+    // path through resolveInstallSite -- plus `policy`, whose --scope is a
+    // different axis (which config.json `policy set` edits: global, project
+    // or local). No other subcommand's guard offers it.
+    // Pinned as the exact set rather than a containment check, so another
     // subcommand growing a --scope has to come update this line.
     expect(flagLines.filter((l) => l.endsWith(" -l scope")).sort()).toEqual([
       'complete -c yaw-mcp -n "__yaw_mcp_using_subcommand import" -l scope',
       'complete -c yaw-mcp -n "__yaw_mcp_using_subcommand install" -l scope',
+      'complete -c yaw-mcp -n "__yaw_mcp_using_subcommand policy" -l scope',
       'complete -c yaw-mcp -n "__yaw_mcp_using_subcommand uninstall" -l scope',
     ]);
   });
@@ -533,6 +539,7 @@ const FLAG_PARSERS: Record<string, (argv: string[]) => ProbeResult> = {
   uninstall: parseUninstallArgs,
   add: parseAddArgs,
   import: parseImportArgs,
+  init: parseInitArgs,
   remove: parseRemoveArgs,
   call: parseCallArgs,
   search: parseSearchArgs,
@@ -544,8 +551,11 @@ const FLAG_PARSERS: Record<string, (argv: string[]) => ProbeResult> = {
   disable: (argv) => parseToggleArgs(argv, false),
   list: parseListArgs,
   status: parseStatusArgs,
+  logs: parseLogsArgs,
+  stats: parseStatsArgs,
   sidecars: parseSidecarsArgs,
   trust: parseTrustArgs,
+  policy: parsePolicyArgs,
   try: parseTryArgs,
   "try-cleanup": parseTryCleanupArgs,
   doctor: parseDoctorArgs,
@@ -586,9 +596,12 @@ const PARSER_SOURCES = [
   "foundry-cmd.ts",
   "heal-cmd.ts",
   "import-cmd.ts",
+  "init-cmd.ts",
   "install-cmd.ts",
   "local-add-cmd.ts",
   "local-set-cmd.ts",
+  "logs-cmd.ts",
+  "policy-cmd.ts",
   "reset-learning-cmd.ts",
   "search-cmd.ts",
   "secrets-cmd.ts",
@@ -668,7 +681,9 @@ describe("SUBCOMMAND_SPEC coverage", () => {
   });
 
   it("does not advertise the subcommands removed with the Yaw Team surface (45a3462)", () => {
-    for (const dead of ["login", "logout", "sync", "stats", "token", "set-active"]) {
+    // `stats` left this list when it came back as a different command: the
+    // local call-ledger summary (logs-cmd.ts), not the account-era one.
+    for (const dead of ["login", "logout", "sync", "token", "set-active"]) {
       expect(SUBCOMMAND_NAMES).not.toContain(dead);
       expect([...KNOWN_SUBCOMMANDS]).not.toContain(dead);
     }

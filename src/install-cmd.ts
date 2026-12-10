@@ -226,6 +226,10 @@ export interface InstallCommandOptions {
   crossOsPreview?: boolean;
   /** Install into every client yaw-mcp supports on this OS in one shot. */
   all?: boolean;
+  /** `--detected`: install into every client `--list` finds a config file
+   *  for -- `--all`'s run, narrowed from "every client yaw-mcp supports on
+   *  this OS" to the ones this machine actually has (detectClients). */
+  detected?: boolean;
   /** Override for tests; defaults to homedir(). */
   home?: string;
   /** Windows %APPDATA% override for tests. When home is overridden and this
@@ -483,6 +487,12 @@ export interface InstallResult {
    *  Ctrl+C cancel (exit 130): exit 1 alone cannot tell an abort from a
    *  failure the run should carry on past. */
   collisionAborted?: boolean;
+  /** Set by an `--all` / `--detected` run alone: each client it attempted, in
+   *  plan order, with that sub-install's exit code (0 = wired, already
+   *  correct, or left alone by --skip). A client the run never reached after
+   *  an abort or cancel is absent. `yaw-mcp init` builds its summary from
+   *  this rather than from the prose. */
+  clients?: Array<{ clientId: InstallClientId; scope: InstallScope; exitCode: number }>;
 }
 
 /** Every row's top-level defaults as USAGE names them, one row per entry:
@@ -553,6 +563,10 @@ const USAGE =
   // help text just has to stop promising detection. Nor "every client
   // available": Claude Desktop is available on Linux and `--all` skips it.
   "       yaw-mcp install --all   (install into every client yaw-mcp supports on this OS)\n" +
+  // The detecting counterpart of --all: the same run, over only the clients
+  // --list finds a config file for. A client that is installed but has never
+  // written its config is not detected -- `install <client>` reaches it.
+  "       yaw-mcp install --detected  (install into every client --list finds a config for)\n" +
   "\n" +
   rerunUsage() +
   // Uninstall takes entries out and never a top-level key (see
@@ -921,6 +935,12 @@ export async function runInstall(opts: InstallCommandOptions): Promise<InstallRe
     err("yaw-mcp install: --list and --all are mutually exclusive");
     return { written: [], wouldWrite: [], messages, exitCode: 2 };
   }
+  // --detected is --all narrowed, so beside --all it states two different
+  // plans, and beside --list it is a write flag on a run that never writes.
+  if (opts.detected && (opts.all || opts.listOnly)) {
+    err(`yaw-mcp install: --detected and ${opts.all ? "--all" : "--list"} are mutually exclusive`);
+    return { written: [], wouldWrite: [], messages, exitCode: 2 };
+  }
 
   // ABOVE the --list/--all dispatch, like the pair check right above it: this
   // is an argv-level usage error, not a per-client one. Below the dispatch it
@@ -958,7 +978,7 @@ export async function runInstall(opts: InstallCommandOptions): Promise<InstallRe
   // the full printed trail -- including the deprecation notices emitted above
   // the dispatch, which a second, locally-built array silently dropped.
   if (opts.listOnly) return runInstallList(opts, log, messages);
-  if (opts.all) return runInstallAll(opts, log, err, messages);
+  if (opts.all || opts.detected) return runInstallAll(opts, log, err, messages);
 
   if (!opts.clientId) {
     err(`yaw-mcp install: client argument required\n${USAGE}`);
@@ -2995,6 +3015,9 @@ export function parseInstallArgs(argv: string[]):
       case "--all":
         opts.all = true;
         break;
+      case "--detected":
+        opts.detected = true;
+        break;
       case "-h":
       case "--help":
         return { ok: false, error: USAGE, help: true };
@@ -3037,11 +3060,40 @@ export function parseInstallArgs(argv: string[]):
   // --list and --all skip the positional-client requirement. They apply
   // across every configured client on the current OS. Passing both +
   // a positional client is ambiguous — refuse early.
-  if (opts.listOnly || opts.all) {
+  if (opts.listOnly || opts.all || opts.detected) {
+    // --detected is --all over a narrower set: it names its own clients, so
+    // it takes every refusal --all does, in --all's words with its own name.
+    if (opts.detected && (opts.all || opts.listOnly)) {
+      return {
+        ok: false,
+        error: `yaw-mcp install: --detected and ${opts.all ? "--all" : "--list"} are mutually exclusive.\n${USAGE}`,
+      };
+    }
     if (positional.length > 0) {
       return {
         ok: false,
-        error: `yaw-mcp install: ${opts.listOnly ? "--list" : "--all"} does not take a client argument.\n${USAGE}`,
+        error: `yaw-mcp install: ${opts.listOnly ? "--list" : opts.detected ? "--detected" : "--all"} does not take a client argument.\n${USAGE}`,
+      };
+    }
+    if (opts.detected && opts.scope) {
+      return {
+        ok: false,
+        error: `yaw-mcp install: --detected chooses each client's scope itself and cannot honor --scope. Install the client you want at a specific scope individually.\n${USAGE}`,
+      };
+    }
+    if (opts.detected && opts.projectDir) {
+      return {
+        ok: false,
+        error: `yaw-mcp install: --detected installs every detected client at its user scope, so --project-dir would be dropped. Write a workspace file directly: \`yaw-mcp install vscode --scope project --project-dir <path>\`.\n${USAGE}`,
+      };
+    }
+    // Detection reads THIS machine's disk, so for another OS it would report
+    // on host-shaped paths that OS's clients never read -- the reason a
+    // cross-OS --list inspects nothing.
+    if (opts.detected && opts.os && opts.os !== CURRENT_OS) {
+      return {
+        ok: false,
+        error: `yaw-mcp install: --detected probes this machine's client configs, so it cannot honor --os ${opts.os}. Run it on the ${opts.os} machine itself.\n${USAGE}`,
       };
     }
     // --list never writes, so a write-decision flag passed with it is an
@@ -3150,6 +3202,50 @@ async function runInstallList(
   // returned trail is exactly what was printed -- deprecation warnings from
   // before the dispatch included. An earlier local array here captured only
   // the rows below and dropped everything else.
+  const where = listWhere(opts);
+  const { home, os, cwd } = where;
+  if (opts.crossOsPreview) return listCrossOsPreview(where, log, messages);
+  // Every copy of each slot's config that this machine has, one row per copy
+  // (`allSites`): install and uninstall act on all of Cline's per-editor
+  // copies, so a list of the shared file alone hid the ones they also write.
+  const probes = await probeClientsAsync({ ...where, allSites: true });
+  return renderInstallList(opts, where, probes, home, os, cwd, log, messages);
+}
+
+/** What `--list`, `--detected`, `import --all` and `init` call a DETECTED
+ *  client: one with at least one config file on this machine, at any scope
+ *  -- the rows `--list` reports as anything but `not installed` / `not
+ *  supported yet`. A client that is installed but has never written its
+ *  config is not detected; `yaw-mcp install <client>` reaches it. */
+export interface DetectedClients {
+  /** Detected client ids, in INSTALL_TARGETS (probe) order, each once. */
+  clientIds: InstallClientId[];
+  /** Every probe row, detected or not -- `--list`'s own rows, so a caller can
+   *  name the scopes that hold entries without a second read. */
+  probes: ClientProbeResult[];
+}
+
+/** The detection behind `install --list`, as data: the same probe, over the
+ *  same resolve inputs (listWhere), with no table printed. Reads files; never
+ *  writes one. */
+export async function detectClients(
+  opts: Pick<InstallCommandOptions, "home" | "cwd" | "os" | "appData" | "claudeConfigDir" | "clientEnv" | "projectDir">,
+): Promise<DetectedClients> {
+  const probes = await probeClientsAsync({ ...listWhere(opts), allSites: true });
+  const clientIds: InstallClientId[] = [];
+  for (const p of probes) {
+    if (p.unavailable || !p.exists) continue;
+    if (!clientIds.includes(p.clientId)) clientIds.push(p.clientId);
+  }
+  return { clientIds, probes };
+}
+
+/** The resolve inputs every `--list` probe is made with (ListRootWhere), from
+ *  a command's options. One builder, so detectClients probes exactly the
+ *  files the table reports on. */
+function listWhere(
+  opts: Pick<InstallCommandOptions, "home" | "cwd" | "os" | "appData" | "claudeConfigDir" | "clientEnv" | "projectDir">,
+): ListRootWhere {
   const home = opts.home ?? homedir();
   // Honor --project-dir like the single-client install path does
   // (install-cmd resolves projectDir ?? cwd for the write), so `install
@@ -3161,7 +3257,7 @@ async function runInstallList(
   // and `install <client> --project-dir <rel>` name the same directory.
   const cwd = resolve(opts.cwd ?? process.cwd(), opts.projectDir ?? ".");
   const os = opts.os ?? CURRENT_OS;
-  const where: ListRootWhere = {
+  return {
     home,
     os,
     cwd,
@@ -3175,11 +3271,19 @@ async function runInstallList(
     // a Windows box with %APPDATA% redirected.
     appData: resolveAppDataDir({ appData: opts.appData, home: opts.home }),
   };
-  if (opts.crossOsPreview) return listCrossOsPreview(where, log, messages);
-  // Every copy of each slot's config that this machine has, one row per copy
-  // (`allSites`): install and uninstall act on all of Cline's per-editor
-  // copies, so a list of the shared file alone hid the ones they also write.
-  const probes = await probeClientsAsync({ ...where, allSites: true });
+}
+
+/** The `--list` report over an already-made probe. */
+async function renderInstallList(
+  opts: InstallCommandOptions,
+  where: ListRootWhere,
+  probes: ClientProbeResult[],
+  home: string,
+  os: InstallOS,
+  cwd: string,
+  log: (s: string) => void,
+  messages: string[],
+): Promise<InstallResult> {
   // What install would do about each row's top-level defaults -- see
   // listRootPlan. Read one row at a time, in row order, like the probe.
   const rootPlans: Array<RootDefaultPlan | null> = [];
@@ -3583,12 +3687,29 @@ async function runInstallAll(
   // it, and the skip report below has to read the same table the plans do,
   // or a narrowed run names a client it was never asked about.
   const table = opts.targets ?? INSTALL_TARGETS;
-  const targets = table.filter((t) => t.availableOn.includes(os));
+  // The flag that drove this run, for every line that names it: `--detected`
+  // is this same run over a narrower set, and a refusal telling its user to
+  // re-run `--all --repair` would widen the plan to clients they do not have.
+  const flag = opts.detected ? "--detected" : "--all";
+  let targets = table.filter((t) => t.availableOn.includes(os));
   if (targets.length === 0) {
-    err(`yaw-mcp install --all: no installable clients on ${os}.`);
+    err(`yaw-mcp install ${flag}: no installable clients on ${os}.`);
     // `messages`, not [] -- the err() above (and any deprecation warning
     // before the dispatch) belongs in the returned trail.
     return { written: [], wouldWrite: [], messages, exitCode: 1 };
+  }
+  if (opts.detected) {
+    // `--list`'s own detection (detectClients), so the two cannot disagree
+    // about which clients this machine has.
+    const detected = new Set((await detectClients(opts)).clientIds);
+    targets = targets.filter((t) => detected.has(t.clientId));
+    if (targets.length === 0) {
+      err(
+        `yaw-mcp install --detected: no clients detected on this machine -- none of the supported clients has a config file here (\`yaw-mcp install --list\` shows where each was looked for). ` +
+          "`yaw-mcp install <client>` wires one in directly, and `yaw-mcp install --all` pre-provisions every supported client.",
+      );
+      return { written: [], wouldWrite: [], messages, exitCode: 1 };
+    }
   }
 
   // Pick one scope per client: user where supported, else the first scope
@@ -3657,12 +3778,14 @@ async function runInstallAll(
    *  reached. */
   let stoppedAt: { clientId: string; how: "aborted" | "cancelled" } | null = null;
   let notAttempted: string[] = [];
+  const perClient: NonNullable<InstallResult["clients"]> = [];
   for (const plan of plans) {
     log(`-- ${plan.clientId} (${plan.scope}) --`);
     const result = await runInstall({
       ...opts,
       listOnly: false,
       all: false,
+      detected: false,
       // Strip the deprecated flags: runInstall warns about them at the top
       // of every call, and the --all entry point has already warned once.
       // Without this the user gets one notice per client.
@@ -3694,6 +3817,7 @@ async function runInstallAll(
     // `messages` is documented as exactly what was printed, and nothing a
     // sub-install prints is filtered on the way out any more.
     messages.push(...result.messages);
+    perClient.push({ clientId: plan.clientId, scope: plan.scope, exitCode: result.exitCode });
     if (result.exitCode === 0) succeeded += 1;
     else if (result.collisionRefused) refusedClients.push(plan.clientId);
     else failed += 1;
@@ -3760,14 +3884,14 @@ async function runInstallAll(
     // because the refusals are consolidated: runInstallAll sees only
     // `collisionRefused`, not each sub-install's carried keys.
     err(
-      `yaw-mcp install --all: ${refused} client${refused === 1 ? " already has" : "s already have"} a differing "${ENTRY_NAME}" entry (${refusedClients.join(", ")}) and stdin is not a TTY.\n` +
-        `  Re-run \`yaw-mcp install --all --repair\` to bring ${them} up to date (keeping the string values ${theirEnv}), \`--force\` to overwrite ${them} outright (dropping all of it), \`--skip\` to leave ${them} untouched, or \`--dry-run\` to preview.`,
+      `yaw-mcp install ${flag}: ${refused} client${refused === 1 ? " already has" : "s already have"} a differing "${ENTRY_NAME}" entry (${refusedClients.join(", ")}) and stdin is not a TTY.\n` +
+        `  Re-run \`yaw-mcp install ${flag} --repair\` to bring ${them} up to date (keeping the string values ${theirEnv}), \`--force\` to overwrite ${them} outright (dropping all of it), \`--skip\` to leave ${them} untouched, or \`--dry-run\` to preview.`,
     );
   }
 
   if (stoppedAt !== null) {
     err(
-      `yaw-mcp install --all: ${stoppedAt.how} at ${stoppedAt.clientId}; ` +
+      `yaw-mcp install ${flag}: ${stoppedAt.how} at ${stoppedAt.clientId}; ` +
         (notAttempted.length > 0
           ? `not attempted: ${notAttempted.join(", ")}.`
           : "it was the last client planned, so none was left unattempted."),
@@ -3785,7 +3909,7 @@ async function runInstallAll(
         ? `Dry run: ${succeeded}/${totalPlanned} client${plural(totalPlanned)} would be installed; nothing written.`
         : `Done: ${succeeded}/${totalPlanned} client${plural(totalPlanned)} installed successfully.`,
     );
-    return { written: aggregateWritten, wouldWrite: aggregateWouldWrite, messages, exitCode: 0 };
+    return { written: aggregateWritten, wouldWrite: aggregateWouldWrite, messages, exitCode: 0, clients: perClient };
   }
   // Failures and refusals are counted apart, in the prose as in the exit code.
   // (A dry run takes the overwrite branch of the collision ladder, so it never
@@ -3808,6 +3932,7 @@ async function runInstallAll(
     // A cancel exits 130 whatever else the run did, like a single-client
     // cancel; an abort is counted in `failed`, so it lands on 1.
     exitCode: stoppedAt?.how === "cancelled" ? 130 : failed > 0 ? 1 : 2,
+    clients: perClient,
   };
 }
 
