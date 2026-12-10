@@ -10531,13 +10531,13 @@ export class ConnectServer {
         if (items.length > MAX_EXEC_FANOUT) {
           return failure(
             key,
-            `step "${key}": forEach over ${items.length} items; max is ${MAX_EXEC_FANOUT}. No call of this step ran.`,
+            `step "${key}": forEach over ${items.length} ${items.length === 1 ? "item" : "items"}; max is ${MAX_EXEC_FANOUT}. No call of this step ran.`,
           );
         }
         if (callsMade + items.length > MAX_EXEC_CALLS) {
           return failure(
             key,
-            `step "${key}": forEach over ${items.length} items would pass the ${MAX_EXEC_CALLS}-call limit of one exec. No call of this step ran.`,
+            `step "${key}": forEach over ${items.length} ${items.length === 1 ? "item" : "items"} would pass the ${MAX_EXEC_CALLS}-call limit of one exec. No call of this step ran.`,
           );
         }
         const resolved = items.map((item, n) =>
