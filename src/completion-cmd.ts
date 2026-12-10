@@ -272,6 +272,18 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     description: "Print a read-only snapshot of servers, vault and learning",
     flags: ["--json", "--help"],
   },
+  // The call-ledger readers. Flags mirror parseLogsArgs / parseStatsArgs in
+  // src/logs-cmd.ts -- keep them in sync.
+  {
+    name: "logs",
+    description: "Show recorded tool calls from the local call ledger",
+    flags: ["--server", "--tool", "--errors", "--since", "--limit", "--json", "--follow", "--help"],
+  },
+  {
+    name: "stats",
+    description: "Summarize recorded tool calls per server",
+    flags: ["--since", "--json", "--help"],
+  },
   { name: "doctor", description: "Print diagnostic of yaw-mcp setup", flags: ["--json", "--help"] },
   {
     name: "heal",

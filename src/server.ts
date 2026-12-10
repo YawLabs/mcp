@@ -43,6 +43,7 @@ import {
   topPartialBundles,
 } from "./bundles.js";
 import { bundlesFileHint } from "./bundles-hint.js";
+import { type CallLedger, type CallLedgerInput, defaultCallLedger, type LedgerVia } from "./call-ledger.js";
 import { formatShadowLine, installTargetForCli } from "./cli-shadows.js";
 import { canonicalJson } from "./client-config-values.js";
 import { classifyGrade, passesMinCompliance } from "./compliance.js";
@@ -1534,6 +1535,14 @@ export class ConnectServer {
   // shell history or ~/.yaw-mcp/ state file.
   private nudgeHome: string = homedir();
   private nudgeEnv: NodeJS.ProcessEnv = process.env;
+  // The local call ledger (call-ledger.ts): one metadata line per proxied
+  // call, policy refusal, load and unload, read back by `yaw-mcp logs` and
+  // `yaw-mcp stats`. A no-op under a test harness unless a test injects one.
+  // Everything written goes through ledgerEvent below.
+  private ledger: CallLedger = defaultCallLedger();
+  // One id per broker process, so a reader can tell one client connection's
+  // calls from another pane's in the shared file.
+  private readonly ledgerSession = randomUUID();
   // Loaded YAW-MCP.md guides (user-global + project-local). Null until
   // start() has run the loader; fail-open if either file is missing,
   // unreadable, or empty.
@@ -1808,6 +1817,9 @@ export class ConnectServer {
   // comment in shutdown() for the arithmetic.
   private static readonly SHUTDOWN_DRAIN_MS = 2000;
 
+  // How long shutdown() waits for the call ledger's queued lines.
+  private static readonly LEDGER_FLUSH_MS = 500;
+
   constructor() {
     // The instance a test or embedded host reaches before start() serves a
     // connection; serving replaces it with the instance it pins.
@@ -1878,6 +1890,89 @@ export class ConnectServer {
     this.server = s;
     if (era !== undefined) this.servedEra = era;
     return s;
+  }
+
+  /** Record one event in the local call ledger, stamped with this session's
+   *  id and the client's name. Names, an outcome, a duration and a size only:
+   *  no caller passes an argument value, a result body or an error message,
+   *  and the event shape has no field for one. Wrapped whole, on top of the
+   *  ledger's own never-throws contract, because this sits on the tool-call
+   *  path and an injected ledger is not bound by that contract. */
+  private ledgerEvent(event: Omit<CallLedgerInput, "session" | "client">): void {
+    try {
+      this.ledger.record({
+        ...event,
+        session: this.ledgerSession,
+        client: this.clientSession().clientInfo?.name ?? null,
+      });
+    } catch {
+      // The ledger must never fail or slow a call.
+    }
+  }
+
+  /** Ledger a refusal by the spawn gate, naming WHICH gate (disabled /
+   *  profile / compliance / policy-invalid). Called only on the refusal path,
+   *  so re-deriving the verdict costs nothing on a call that goes through. */
+  private ledgerSpawnRefusal(server: UpstreamServerConfig, via: LedgerVia, tool: string | null = null): void {
+    try {
+      const verdict = spawnGateVerdict(server, this.profile, resolveMinCompliance(), this.config?.servers ?? [server]);
+      this.ledgerEvent({
+        kind: "refusal",
+        ns: server.namespace,
+        tool,
+        via,
+        outcome: "refused",
+        reason: verdict?.kind ?? "server-policy",
+      });
+    } catch {
+      // As ledgerEvent.
+    }
+  }
+
+  /** Ledger a refused call on a blocked tool, by its wire name. */
+  private ledgerBlockedTool(wireName: string, via: LedgerVia): void {
+    const route = this.toolRoutes.get(wireName);
+    this.ledgerEvent({
+      kind: "refusal",
+      ns: route?.namespace ?? null,
+      tool: route?.originalName ?? wireName,
+      via,
+      outcome: "refused",
+      reason: "blocked-tool",
+    });
+  }
+
+  /** The ledger's short reason for a tool-policy refusal, by the tier that
+   *  issued it: the deny-list keeps its established `blocked-tool`, and the
+   *  allow-list / read-only tiers name themselves. A "pending" verdict (a
+   *  dormant read-only server whose annotations are unknown) is refused at the
+   *  call path's second gate, so it names itself too. */
+  private ledgerRefusalReason(verdict: ToolVerdict): string {
+    switch (verdict.kind) {
+      case "blocked":
+        return "blocked-tool";
+      case "not-allowed":
+        return "not-allowed";
+      case "read-only":
+        return "read-only";
+      default:
+        return "pending";
+    }
+  }
+
+  /** Ledger a tool the tool policy refused outright, by its wire name, naming
+   *  the tier. One record per refusal: the call path's two gates never both
+   *  fire for one call (the first returns for any verdict it can decide). */
+  private ledgerToolRefusal(wireName: string, via: LedgerVia, verdict: ToolVerdict): void {
+    const route = this.toolRoutes.get(wireName);
+    this.ledgerEvent({
+      kind: "refusal",
+      ns: route?.namespace ?? null,
+      tool: route?.originalName ?? wireName,
+      via,
+      outcome: "refused",
+      reason: this.ledgerRefusalReason(verdict),
+    });
   }
 
   /** The downstream client as every identity reader sees it: exposure, the
@@ -2246,7 +2341,17 @@ export class ConnectServer {
       // carries (the SDK sends a thrown handler error's `code`/`message`
       // verbatim). InvalidRequest, not InvalidParams: the params are valid --
       // the broker refuses to route the request at all.
-      if (resourceRefusal) throw new ProtocolError(ProtocolErrorCode.InvalidRequest, resourceRefusal);
+      if (resourceRefusal) {
+        this.ledgerEvent({
+          kind: "refusal",
+          ns: resourceNamespace ?? null,
+          tool: null,
+          via: "resource",
+          outcome: "refused",
+          reason: "server-policy",
+        });
+        throw new ProtocolError(ProtocolErrorCode.InvalidRequest, resourceRefusal);
+      }
       return (await routeResourceRead(
         request.params.uri,
         this.resourceRoutes,
@@ -2273,7 +2378,17 @@ export class ConnectServer {
       const promptRefusal = promptNamespace ? this.serverPolicyRefusal(promptNamespace) : null;
       // Error, not a user-role message the client would read as conversation
       // content (#230) -- same reasoning as resources/read above.
-      if (promptRefusal) throw new ProtocolError(ProtocolErrorCode.InvalidRequest, promptRefusal);
+      if (promptRefusal) {
+        this.ledgerEvent({
+          kind: "refusal",
+          ns: promptNamespace ?? null,
+          tool: null,
+          via: "prompt",
+          outcome: "refused",
+          reason: "server-policy",
+        });
+        throw new ProtocolError(ProtocolErrorCode.InvalidRequest, promptRefusal);
+      }
       return (await routePromptGet(
         request.params.name,
         request.params.arguments as Record<string, string> | undefined,
@@ -3219,7 +3334,7 @@ export class ConnectServer {
       // Same teardown as an explicit deactivate -- one copy, so the four
       // teardown sites can never drift over what survives an unload, nor
       // over the identity check that keeps a re-activation's child alive.
-      this.forgetNamespace(namespace, connection);
+      this.forgetNamespace(namespace, connection, "config");
       deactivated++;
     }
     this.bundlesReconcilePending = deferred;
@@ -3946,7 +4061,7 @@ export class ConnectServer {
               // for the next load of the same namespace. A prewarm
               // connection has no sessionActivated / toolFilters entry to
               // lose: prewarm never advertises or filters.
-              this.forgetNamespace(server.namespace, conn);
+              this.forgetNamespace(server.namespace, conn, "prewarm");
             }
             anyPopulated = true;
           } catch (err) {
@@ -4244,7 +4359,17 @@ export class ConnectServer {
     // A known route resolves to itself; an unknown name stays as typed and
     // reaches routeToolCall's "Unknown tool" exactly as before.
     const resolved = this.resolveToolName(name);
+    // Call-ledger bookkeeping for the proxied path. `via` is how the call got
+    // here: handleExec is the only caller that sets deferLearning. A fault is
+    // yaw-mcp failing to route the call, so it carries no duration or size. A
+    // 2026-07-28 round that posted a prompt is not recorded: its reply is
+    // never read and the client's retry runs this again (see awaitingInput).
+    const via: LedgerVia = opts?.deferLearning ? "exec" : "direct";
+    const ledgerFault = (ns: string | null, tool: string): void => {
+      if (!awaitingInput()) this.ledgerEvent({ kind: "call", ns, tool, via, outcome: "fault" });
+    };
     if (resolved.kind === "ambiguous") {
+      ledgerFault(null, name);
       return brandRoutingFault({
         content: [{ type: "text", text: ConnectServer.ambiguousToolText(name, resolved.candidates) }],
         isError: true,
@@ -4267,6 +4392,7 @@ export class ConnectServer {
     // own policy. The exec preflight normally keeps this path unreachable from
     // exec, but that is a UX layer a refactor could reorder.
     if (this.isToolDenied(name)) {
+      this.ledgerBlockedTool(name, via);
       return brandRoutingFault({
         content: [
           {
@@ -4284,6 +4410,7 @@ export class ConnectServer {
     // tool's live definition is in hand, is the authority for it.
     const earlyVerdict = this.toolVerdictForWire(name);
     if (isRefusal(earlyVerdict)) {
+      this.ledgerToolRefusal(name, via, earlyVerdict);
       return brandRoutingFault({
         content: [{ type: "text", text: this.toolRefusalText(name, earlyVerdict) }],
         isError: true,
@@ -4294,6 +4421,15 @@ export class ConnectServer {
     // server shares its launch identity with a blocked one.
     const serverRefusal = this.toolRouteRefusal(name);
     if (serverRefusal) {
+      const refused = this.toolRoutes.get(name);
+      this.ledgerEvent({
+        kind: "refusal",
+        ns: refused?.namespace ?? null,
+        tool: refused?.originalName ?? name,
+        via,
+        outcome: "refused",
+        reason: "server-policy",
+      });
       return brandRoutingFault({ content: [{ type: "text", text: serverRefusal }], isError: true });
     }
 
@@ -4318,6 +4454,7 @@ export class ConnectServer {
       // `route` (which can go undefined). The messages downstream must
       // name the namespace we activated, matching the reconnect path.
       const deferredNs = route.namespace;
+      const deferredTool = route.originalName;
       // Sampled BEFORE activateOne, exactly like the reconnect path below:
       // false means this call STARTS the activation (its initiator), true
       // means it JOINS one already in flight, so only the initiator sends
@@ -4330,6 +4467,7 @@ export class ConnectServer {
       progress?.(`Loading "${deferredNs}" on first tools/call…`);
       const activation = await this.activateOne(deferredNs, progress);
       if (!activation.ok) {
+        ledgerFault(deferredNs, deferredTool);
         return brandRoutingFault({
           content: [
             {
@@ -4356,6 +4494,7 @@ export class ConnectServer {
       routes = this.toolRoutes;
       route = routes.get(name);
       if (!route || route.deferred) {
+        ledgerFault(deferredNs, deferredTool);
         return brandRoutingFault({
           content: [
             {
@@ -4375,6 +4514,7 @@ export class ConnectServer {
       // reconnected is invariant across the re-snapshot, so a stable local
       // keeps the in-block references correctly typed.
       const ns = route.namespace;
+      const reconnectTool = route.originalName;
       const conn = this.connections.get(ns);
       if (conn && conn.status === "error") {
         const serverConfig = this.config?.servers.find((s) => s.namespace === ns);
@@ -4422,6 +4562,7 @@ export class ConnectServer {
             await disconnectFromUpstream(staleConn);
             staleConn.status = "error";
             log("error", "Auto-reconnect failed", { namespace: ns, error: activation.message });
+            ledgerFault(ns, reconnectTool);
             return brandRoutingFault({
               content: [
                 {
@@ -4459,6 +4600,7 @@ export class ConnectServer {
           routes = this.toolRoutes;
           route = routes.get(name);
           if (!route || route.deferred) {
+            ledgerFault(ns, reconnectTool);
             return brandRoutingFault({
               content: [
                 {
@@ -4484,6 +4626,7 @@ export class ConnectServer {
     if (route) {
       const verdict = this.toolVerdictForWire(name);
       if (isRefusal(verdict) || verdict.kind === "pending") {
+        this.ledgerToolRefusal(name, via, verdict);
         return brandRoutingFault({
           content: [{ type: "text", text: this.toolRefusalText(name, verdict) }],
           isError: true,
@@ -4558,6 +4701,37 @@ export class ConnectServer {
     }
     const latencyMs = Date.now() - startMs;
 
+    // Measured once, here, for both readers: the call ledger just below and
+    // the result-byte accounting further down (see "measurement half").
+    const upstreamBytes = measureResultBytes(result);
+    // One ledger line for every call that reached routeToolCall, the
+    // unknown-tool miss included (no route: a fault with no server). Taken
+    // BEFORE the prune and the size cap rewrite the body, so `bytes` is what
+    // the upstream sent. Only the size and, for an error, its category are
+    // kept -- the category is derived from the error text here in memory and
+    // the text itself goes nowhere.
+    {
+      const failed = result.isError === true;
+      const outcome =
+        failed && isCancelledResult(result)
+          ? "cancelled"
+          : failed && isRoutingFaultResult(result)
+            ? "fault"
+            : failed
+              ? "error"
+              : "ok";
+      this.ledgerEvent({
+        kind: "call",
+        ns: route?.namespace ?? null,
+        tool: route?.originalName ?? name,
+        via,
+        outcome,
+        ...(outcome === "error" ? { category: classifyError(firstResultText(result)) } : {}),
+        ms: latencyMs,
+        bytes: upstreamBytes,
+      });
+    }
+
     if (route) {
       // yaw-mcp's own routing faults (stale toolCache, dropped connection,
       // failed auto-reconnect, failed deferred load) say nothing about the
@@ -4602,8 +4776,9 @@ export class ConnectServer {
       // two numbers only mean anything as a pair -- the claim being measured
       // is the DELTA between what the upstream sent and what left this broker,
       // and splitting the booking across two sites is how a pair drifts apart.
-      // So the reading is taken here, where it has to be (the pruner rewrites
-      // result.content a few lines down), and both halves are written at the
+      // So the reading (`upstreamBytes`, taken just above this block, where the
+      // call ledger shares it) precedes the pruner, which rewrites
+      // result.content a few lines down, and both halves are written at the
       // one site below.
       //
       // Deliberately UNCONDITIONAL, so that the whole rule about what may be
@@ -4612,7 +4787,6 @@ export class ConnectServer {
       // excludes -- a routing fault, a cancel, a vanished connection -- and all
       // three carry a sentence of error text, so the serialize it costs is a
       // few hundred bytes on a path that is already an error.
-      const upstreamBytes = measureResultBytes(result);
 
       // Snapshot for an exec step BEFORE either rewrite below touches
       // `content` (see the return type). Both passes build a new array and
@@ -5254,6 +5428,18 @@ export class ConnectServer {
    *  the same reason the predicate is: one answer to "where is this declared".  */
   private blockedToolsSource(): string {
     return blockedToolsSource(this.profile);
+  }
+
+  /** Ledger read_tool withholding a refused tool's schema, naming the tier. */
+  private ledgerBlockedToolRead(namespace: string, tool: string, verdict: ToolVerdict): void {
+    this.ledgerEvent({
+      kind: "refusal",
+      ns: namespace,
+      tool,
+      via: "read_tool",
+      outcome: "refused",
+      reason: this.ledgerRefusalReason(verdict),
+    });
   }
 
   /** read_tool's answer for a denied tool.
@@ -6314,6 +6500,14 @@ export class ConnectServer {
         const capDecision = this.evaluateCapFor(namespace);
         if (!capDecision.allow) {
           this.prewarmNamespaces.add(namespace);
+          this.ledgerEvent({
+            kind: "refusal",
+            ns: namespace,
+            tool: null,
+            via: "activate",
+            outcome: "refused",
+            reason: "cap",
+          });
           return Promise.resolve({
             ok: false,
             isChanged: false,
@@ -6380,6 +6574,29 @@ export class ConnectServer {
     });
     if (fromPrewarm) this.prewarmActivations.add(promise);
     this.activationInflight.set(namespace, promise);
+    // Ledger the load once, from the call that STARTED it: a joiner returned
+    // above and never reaches here. Recorded when a connection was made or an
+    // attempt on a configured server failed; an already-loaded no-op, a
+    // refusal (ledgered where it is issued) and a name that is not installed
+    // are not loads.
+    const activationStart = Date.now();
+    void promise.then(
+      (r) => {
+        const attempted = r.ok ? r.isChanged : !r.refused && !r.capped;
+        if (!attempted) return;
+        if (!r.ok && !this.config?.servers.some((sc) => sc.namespace === namespace)) return;
+        this.ledgerEvent({
+          kind: "activation",
+          ns: namespace,
+          tool: null,
+          outcome: r.ok ? "ok" : "error",
+          ...(r.ok ? {} : { category: classifyError(r.message) }),
+          ms: Date.now() - activationStart,
+          reason: fromPrewarm ? "prewarm" : "request",
+        });
+      },
+      () => undefined,
+    );
     return promise;
   }
 
@@ -6776,6 +6993,9 @@ export class ConnectServer {
     // floor (see passesMinCompliance).
     const gateRefusal = this.spawnGateRefusal(serverConfig, "activate");
     if (gateRefusal) {
+      // Not for pre-warm: nobody asked for that load, so its refusal is not
+      // an event a person looking at `logs` did anything to cause.
+      if (!fromPrewarm) this.ledgerSpawnRefusal(serverConfig, "activate");
       return { ok: false, isChanged: false, refused: true, message: gateRefusal };
     }
 
@@ -6807,6 +7027,14 @@ export class ConnectServer {
     if (!fromPrewarm && !skipCap) {
       const capDecision = this.evaluateCapFor(namespace);
       if (!capDecision.allow) {
+        this.ledgerEvent({
+          kind: "refusal",
+          ns: namespace,
+          tool: null,
+          via: "activate",
+          outcome: "refused",
+          reason: "cap",
+        });
         return {
           ok: false,
           isChanged: false,
@@ -8922,7 +9150,11 @@ export class ConnectServer {
   // Nothing else is cleared on that path: the first teardown cleared it all,
   // and an activation in flight may already have installed its toolFilters
   // entry ahead of its connections.set.
-  private forgetNamespace(namespace: string, connection: UpstreamConnection): boolean {
+  private forgetNamespace(
+    namespace: string,
+    connection: UpstreamConnection,
+    reason: "explicit" | "idle" | "config" | "prewarm",
+  ): boolean {
     const current = this.connections.get(namespace);
     if (current === undefined) return true;
     if (current !== connection) {
@@ -8940,6 +9172,9 @@ export class ConnectServer {
     // LATER dispatch-driven activation would re-advertise the whole
     // namespace without the client ever asking for it.
     this.sessionActivated.delete(namespace);
+    // Ledgered here, at the one point the entry actually leaves the map, so
+    // two overlapping teardowns of one connection record one unload.
+    this.ledgerEvent({ kind: "deactivation", ns: namespace, tool: null, outcome: "ok", reason });
     return true;
   }
 
@@ -8983,7 +9218,7 @@ export class ConnectServer {
       // A re-activation that landed during the close keeps its connection
       // (and its advertised / filter state); say so rather than claiming the
       // tools left the context when they are about to be re-listed.
-      if (this.forgetNamespace(namespace, connection)) {
+      if (this.forgetNamespace(namespace, connection, "explicit")) {
         results.push(`Unloaded "${namespace}". Tools removed from context.`);
       } else {
         results.push(`"${namespace}" was re-loaded while it was being unloaded -- still loaded.`);
@@ -9157,7 +9392,7 @@ export class ConnectServer {
       // Same teardown as an explicit deactivate -- one copy, so the four
       // teardown sites can never drift over what survives an unload, nor
       // over the identity check that keeps a re-activation's child alive.
-      this.forgetNamespace(ns, connection);
+      this.forgetNamespace(ns, connection, "idle");
       deactivated++;
     }
 
@@ -9239,6 +9474,7 @@ export class ConnectServer {
     // the profile before it reaches a server.
     const gateRefusal = this.spawnGateRefusal(serverConfig, "inspect its tools");
     if (gateRefusal) {
+      this.ledgerSpawnRefusal(serverConfig, "read_tool");
       return { content: [{ type: "text", text: gateRefusal }], isError: true };
     }
 
@@ -9256,7 +9492,10 @@ export class ConnectServer {
         };
       }
       const verdict = this.toolVerdictOf(serverArg, tool.name, tool);
-      if (isRefusal(verdict)) return this.deniedToolRead(serverArg, tool, verdict);
+      if (isRefusal(verdict)) {
+        this.ledgerBlockedToolRead(serverArg, tool.name, verdict);
+        return this.deniedToolRead(serverArg, tool, verdict);
+      }
       return {
         content: [
           {
@@ -9310,7 +9549,10 @@ export class ConnectServer {
           // The transient connect just fetched the live definition, so the
           // verdict here is as final as the call gate's.
           const verdict = this.toolVerdictOf(serverArg, tool.name, tool);
-          if (isRefusal(verdict)) return this.deniedToolRead(serverArg, tool, verdict);
+          if (isRefusal(verdict)) {
+            this.ledgerBlockedToolRead(serverArg, tool.name, verdict);
+            return this.deniedToolRead(serverArg, tool, verdict);
+          }
           return {
             content: [
               {
@@ -9418,6 +9660,7 @@ export class ConnectServer {
       // string that used to stand in for one could not run.
       const configured = this.config?.servers.find((s) => s.namespace === serverArg);
       const refusal = configured ? this.spawnGateRefusal(configured, "report its secrets") : null;
+      if (refusal && configured) this.ledgerSpawnRefusal(configured, "secrets");
       if (refusal) return { content: [{ type: "text", text: refusal }], isError: true };
       return {
         content: [
@@ -10231,6 +10474,7 @@ export class ConnectServer {
         // server) is not a refusal yet; the step's own gate decides it.
         const verdict = this.toolVerdictForWire(step.tool);
         if (!isRefusal(verdict)) continue;
+        this.ledgerToolRefusal(step.tool, "exec", verdict);
         const key = stepBindingKey(step, i);
         const route = this.toolRoutes.get(step.tool);
         return {
@@ -10370,6 +10614,7 @@ export class ConnectServer {
       if (!serverConfig) continue;
       const gateRefusal = this.spawnGateRefusal(serverConfig, "activate");
       if (!gateRefusal) continue;
+      this.ledgerSpawnRefusal(serverConfig, "exec", route.originalName);
       const key = stepBindingKey(step, i);
       // Plain text, like all three siblings: the SHAPE is the phase marker.
       // The gate's own sentence is appended verbatim rather than reworded,
@@ -10861,6 +11106,13 @@ export class ConnectServer {
     // debounce and write state.json AFTER the final flush above. In the CLI
     // process exit masks that; in an embedded or test host nothing does.
     this.persistenceReady = false;
+
+    // Let the call ledger finish what it has queued, briefly: the lines are
+    // already on their way, and a stuck disk must not hold up the exit.
+    await settledWithin(
+      Promise.resolve().then(() => this.ledger.flush()),
+      ConnectServer.LEDGER_FLUSH_MS,
+    );
 
     // Close the downstream face BEFORE the upstream teardown below: closing
     // it answers any open 2026-07-28 subscriptions/listen with its graceful

@@ -32,6 +32,7 @@ import { parseImportArgs } from "../import-cmd.js";
 import { parseInstallArgs, parseUninstallArgs } from "../install-cmd.js";
 import { parseAddArgs, parseListArgs, parseRemoveArgs } from "../local-add-cmd.js";
 import { parseSetArgs, parseToggleArgs } from "../local-set-cmd.js";
+import { parseLogsArgs, parseStatsArgs } from "../logs-cmd.js";
 import { parsePolicyArgs } from "../policy-cmd.js";
 import { parseResetLearningArgs } from "../reset-learning-cmd.js";
 import { parseSearchArgs } from "../search-cmd.js";
@@ -548,6 +549,8 @@ const FLAG_PARSERS: Record<string, (argv: string[]) => ProbeResult> = {
   disable: (argv) => parseToggleArgs(argv, false),
   list: parseListArgs,
   status: parseStatusArgs,
+  logs: parseLogsArgs,
+  stats: parseStatsArgs,
   sidecars: parseSidecarsArgs,
   trust: parseTrustArgs,
   policy: parsePolicyArgs,
@@ -594,6 +597,7 @@ const PARSER_SOURCES = [
   "install-cmd.ts",
   "local-add-cmd.ts",
   "local-set-cmd.ts",
+  "logs-cmd.ts",
   "policy-cmd.ts",
   "reset-learning-cmd.ts",
   "search-cmd.ts",
@@ -674,7 +678,9 @@ describe("SUBCOMMAND_SPEC coverage", () => {
   });
 
   it("does not advertise the subcommands removed with the Yaw Team surface (45a3462)", () => {
-    for (const dead of ["login", "logout", "sync", "stats", "token", "set-active"]) {
+    // `stats` left this list when it came back as a different command: the
+    // local call-ledger summary (logs-cmd.ts), not the account-era one.
+    for (const dead of ["login", "logout", "sync", "token", "set-active"]) {
       expect(SUBCOMMAND_NAMES).not.toContain(dead);
       expect([...KNOWN_SUBCOMMANDS]).not.toContain(dead);
     }
