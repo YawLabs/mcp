@@ -2,6 +2,7 @@ import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { ToolSurface } from "./tool-pins.js";
 
 /** A server built from a git repository. Portable: every path is relative, so
  *  a committed bundles.json means the same thing on every machine. The loader
@@ -315,5 +316,14 @@ export interface UpstreamConnection {
    * model both halves answer.
    */
   instructions?: string;
+  /**
+   * Hash of the tool inventory in `tools` (tool-pins.ts computeToolSurface),
+   * recomputed whenever upstream.ts replaces that inventory. What the session
+   * server compares against the pinned surface to notice a server whose tool
+   * names, descriptions or schemas moved between sessions. Optional only
+   * because test doubles build connections by hand; a real connection always
+   * carries it.
+   */
+  toolSurface?: ToolSurface;
   status: ConnectionStatus;
 }

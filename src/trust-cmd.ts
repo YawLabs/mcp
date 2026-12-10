@@ -15,6 +15,8 @@
 //   yaw-mcp trust                approve the project found from cwd
 //   yaw-mcp trust --list         show approved projects (+ stale ones)
 //   yaw-mcp trust --revoke [p]   withdraw approval
+//   yaw-mcp trust tools [ns]     show upstream tool surfaces that changed
+//   yaw-mcp trust tools --accept <ns>|--all   re-pin them (tool-pins.ts)
 //
 // Exit codes: 0 success, 1 refused / aborted / nothing to approve,
 // 2 argv error (matching the sibling subcommands), 130 Ctrl+C at any of the
@@ -33,6 +35,7 @@ import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { withoutControls } from "./ascii.js";
+import type { FileLockOptions } from "./file-lock.js";
 import { scriptConsentConfirm } from "./git-consent-prompt.js";
 import {
   buildPinnedGitEntries,
@@ -42,7 +45,7 @@ import {
   parseGitSpec,
   recordGitPin,
 } from "./git-source.js";
-import { localBundlesPath, previewBundlesContent, probeProjectTrust } from "./local-bundles.js";
+import { localBundlesPath, NAMESPACE_RE, previewBundlesContent, probeProjectTrust } from "./local-bundles.js";
 import { createStreamWriter } from "./logger.js";
 import { isRegistrySpec, launcherBasename, specConstraint } from "./oam-spawn.js";
 import { CONFIG_DIRNAME, findProjectConfigDir, untrustedProjectDirReason } from "./paths.js";
@@ -54,6 +57,16 @@ import {
   type QuestionCancelled,
   type QuestionEof,
 } from "./readline-question.js";
+import {
+  acceptExpectKey,
+  acceptToolPins,
+  formatDiffCounts,
+  isToolPinningEnabled,
+  listToolDrift,
+  readToolPins,
+  TOOL_PINS_ENV,
+  toolPinsPath,
+} from "./tool-pins.js";
 import {
   grantTrust,
   hashTrustContent,
@@ -74,6 +87,8 @@ import { isRemoteEntry, type UpstreamServerConfig } from "./types.js";
 export const TRUST_USAGE = `Usage: yaw-mcp trust [--yes]
        yaw-mcp trust --list [--json]
        yaw-mcp trust --revoke [<path>] [--json]
+       yaw-mcp trust tools [<namespace>] [--json]
+       yaw-mcp trust tools --accept <namespace>|--all [--json]
 
   Approve the project-local .yaw-mcp/bundles.json found by walking up from
   the current directory, so yaw-mcp will load it.
@@ -108,11 +123,41 @@ export const TRUST_USAGE = `Usage: yaw-mcp trust [--yes]
 
   ${TRUST_BYPASS_ENV}=1 (or =true) in the environment skips the check entirely
   (CI/automation only -- it lets any repo you run inside spawn commands
-  as you).`;
+  as you).
+
+  trust tools -- upstream tool surfaces
+
+  The approval above pins a FILE. \`trust tools\` covers what the servers in
+  it then tell the model: the first time yaw-mcp loads a server it records a
+  hash of every tool it serves (name, description, input schema and
+  annotations; not title, output schema or _meta), silently. When a later
+  session sees a different set, the server is flagged -- in
+  mcp_connect_discover, once in the reply that loads it, and in
+  \`yaw-mcp doctor\` / \`status\` -- and stays flagged until it is accepted here
+  or goes back to what was pinned. It is a warning only: nothing is blocked,
+  and the changed tools stay callable.
+
+  tools [<namespace>]   Show the tools added (+), removed (-) and changed (~)
+                        since the pin, for one server or for all of them.
+  --accept <namespace>  Re-pin that server to the surface last seen. The flag
+                        is the consent: there is no prompt, so it works
+                        without a TTY.
+  --accept --all        Re-pin every server with a pending change.
+  --json                One compact JSON document on stdout.
+
+  ${TOOL_PINS_ENV}=0 (or =false) turns the recording and the warnings off.`;
 
 export interface TrustCommandOptions {
   /** Defaults to "grant". */
-  mode?: "grant" | "list" | "revoke";
+  mode?: "grant" | "list" | "revoke" | "tools";
+  /** `trust tools <namespace>`: show that server only. */
+  namespace?: string;
+  /** `trust tools --accept <namespace>`: re-pin that server. */
+  accept?: string;
+  /** `trust tools --accept --all`: re-pin every server with a pending change. */
+  all?: boolean;
+  /** Test hook: lock timing for the `trust tools --accept` write. */
+  toolPinsLock?: FileLockOptions;
   /** --revoke target; defaults to the project found from cwd. */
   path?: string;
   yes?: boolean;
@@ -141,10 +186,24 @@ export interface TrustCommandResult {
 export function parseTrustArgs(
   argv: string[],
 ): { ok: true; options: TrustCommandOptions } | { ok: false; error: string; help?: boolean } {
+  // `tools` is a sub-verb, recognized ONLY as the first token. Anywhere else a
+  // bare word is still the stray path the checks below reject, so nothing
+  // about `trust`, `trust --list` or `trust --revoke <path>` moves -- a path
+  // literally named "tools" is revoked as `trust --revoke tools`, where the
+  // word is not first.
+  if (argv[0] === "tools") return parseTrustToolsArgs(argv.slice(1));
   const opts: TrustCommandOptions = {};
   const positional: string[] = [];
   for (const a of argv) {
     if (a === "-h" || a === "--help") return { ok: false, error: TRUST_USAGE, help: true };
+    // Real flags, of the sub-verb only: named as misplaced rather than as
+    // unknown, since `trust --accept gh` is one word short of working.
+    if (a === "--accept" || a === "--all") {
+      return {
+        ok: false,
+        error: `yaw-mcp trust: ${a} belongs to \`trust tools\` (yaw-mcp trust tools --accept <namespace>|--all)\n\n${TRUST_USAGE}`,
+      };
+    }
     if (a === "--json") {
       opts.json = true;
       continue;
@@ -213,8 +272,76 @@ export function parseTrustArgs(
   return { ok: true, options: opts };
 }
 
+/** `trust tools ...` -- everything after the sub-verb. Cross-action flags are
+ *  refused rather than dropped, as in parseTrustArgs. */
+function parseTrustToolsArgs(
+  argv: string[],
+): { ok: true; options: TrustCommandOptions } | { ok: false; error: string; help?: boolean } {
+  const fail = (msg: string): { ok: false; error: string } => ({
+    ok: false,
+    error: `yaw-mcp trust tools: ${msg}\n\n${TRUST_USAGE}`,
+  });
+  const opts: TrustCommandOptions = { mode: "tools" };
+  const positional: string[] = [];
+  let acceptSeen = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-h" || a === "--help") return { ok: false, error: TRUST_USAGE, help: true };
+    if (a === "--json") {
+      opts.json = true;
+      continue;
+    }
+    if (a === "--all") {
+      opts.all = true;
+      continue;
+    }
+    if (a === "--accept") {
+      if (acceptSeen) return fail("--accept given more than once");
+      acceptSeen = true;
+      // Takes the next token as its namespace unless that token is a flag
+      // (`--accept --all`, `--accept --json`). An EMPTY value is refused here,
+      // not read as "no namespace": `--accept "$NS"` with $NS unset must not
+      // quietly turn into something else.
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        if (next.length === 0) return fail("empty namespace argument");
+        opts.accept = next;
+        i += 1;
+      }
+      continue;
+    }
+    if (a === "--yes" || a === "-y" || a === "--list" || a === "--revoke") {
+      return fail(`${a} does not apply to \`trust tools\``);
+    }
+    if (a.startsWith("-")) return fail(`unknown flag "${a}"`);
+    positional.push(a);
+  }
+  if (acceptSeen) {
+    if (positional.length > 0) {
+      return fail(`unexpected argument ${displayArg(positional[0])} (--accept takes one namespace)`);
+    }
+    if (opts.all && opts.accept !== undefined) return fail("--accept takes a namespace or --all, not both");
+    if (!opts.all && opts.accept === undefined) return fail("--accept needs a namespace, or --all");
+  } else {
+    if (opts.all) return fail("--all applies to --accept only (a bare `trust tools` already shows every server)");
+    if (positional.length > 1) return fail("expected at most one namespace");
+    if (positional.length === 1) {
+      if (positional[0].length === 0) return fail("empty namespace argument");
+      opts.namespace = positional[0];
+    }
+  }
+  // Validated against the same rule bundles.json entries are, so a typo'd or
+  // hostile operand is an argv error (exit 2) and never reaches the output.
+  const named = opts.accept ?? opts.namespace;
+  if (named !== undefined && !NAMESPACE_RE.test(named)) {
+    return fail(`${displayArg(named)} is not a valid namespace`);
+  }
+  return { ok: true, options: opts };
+}
+
 export async function runTrust(opts: TrustCommandOptions = {}): Promise<TrustCommandResult> {
   const mode = opts.mode ?? "grant";
+  if (mode === "tools") return runTrustTools(opts);
   if (mode === "list") return runTrustList(opts);
   if (mode === "revoke") return runTrustRevoke(opts);
   return runTrustGrant(opts);
@@ -1175,6 +1302,154 @@ async function runTrustRevoke(opts: TrustCommandOptions): Promise<TrustCommandRe
     print("Restart your MCP client (or yaw-mcp) to stop loading it.");
   }
   return { exitCode: 0 };
+}
+
+// --- tools ------------------------------------------------------------------
+//
+// The review surface for tool-surface pins (tool-pins.ts). Purely file based:
+// nothing is spawned and nothing is fetched, so what is shown is what the
+// SESSIONS recorded -- this command never asks a server for its tools itself.
+// Tool names are upstream-written text and go through displayArg; no
+// description or schema is ever printed (none is stored).
+
+async function runTrustTools(opts: TrustCommandOptions): Promise<TrustCommandResult> {
+  const out = opts.out ?? createStreamWriter(process.stdout);
+  const err = opts.err ?? createStreamWriter(process.stderr);
+  const print = (s = ""): void => out(`${s}\n`);
+  const printErr = (s: string): void => err(`${s}\n`);
+  const home = opts.home ?? homedir();
+  const env = opts.env ?? process.env;
+  const storePath = toolPinsPath(home);
+
+  // The opt-out changes what every line below means, like the trust bypass on
+  // --list: with it set no session records or reports anything, so the store
+  // is a snapshot of whenever it was last on. stderr, so stdout still parses.
+  const enabled = isToolPinningEnabled(env);
+  if (!enabled && !opts.json) {
+    printErr(
+      `yaw-mcp trust tools: warning -- ${TOOL_PINS_ENV} is off, so running sessions neither record nor report tool-surface changes. What is shown here is what was recorded before it was turned off.`,
+    );
+  }
+
+  const store = await readToolPins(home, { quiet: true });
+  const accepting = opts.all === true || opts.accept !== undefined;
+  const namespace = accepting ? opts.accept : opts.namespace;
+  if (namespace !== undefined && !Object.hasOwn(store.servers, namespace)) {
+    const msg = `no pin recorded for ${namespace} -- a server is pinned the first time a session loads it`;
+    if (opts.json) out(`${JSON.stringify({ ok: false, storePath, enabled, error: msg })}\n`);
+    else printErr(`yaw-mcp trust tools: ${msg}`);
+    return { exitCode: 1 };
+  }
+  const drift = listToolDrift(store, namespace);
+
+  if (!accepting) {
+    if (opts.json) {
+      out(
+        `${JSON.stringify({
+          storePath,
+          enabled,
+          drift: drift.map((d) => ({
+            namespace: d.namespace,
+            configKey: d.configKey,
+            pinnedAt: d.pinnedAt,
+            observedAt: d.observedAt,
+            added: d.diff.added,
+            removed: d.diff.removed,
+            changed: d.diff.changed,
+          })),
+        })}\n`,
+      );
+      return { exitCode: 0 };
+    }
+    if (drift.length === 0) {
+      print(
+        namespace === undefined
+          ? "No tool-surface changes pending."
+          : `No tool-surface changes pending for ${namespace}.`,
+      );
+      return { exitCode: 0 };
+    }
+    for (const d of drift) {
+      print(`${displayArg(d.namespace)}  (${formatDiffCounts(d.diff)})`);
+      print(`  pinned:   ${displaySafe(d.pinnedAt)}`);
+      print(`  observed: ${displaySafe(d.observedAt)}  (launch config ${displaySafe(d.configKey)})`);
+      for (const name of d.diff.added) print(`  + ${displayArg(name)}`);
+      for (const name of d.diff.removed) print(`  - ${displayArg(name)}`);
+      for (const name of d.diff.changed) print(`  ~ ${displayArg(name)}`);
+      print("");
+    }
+    print("+ added, - removed, ~ changed (description, input schema or annotations).");
+    print("Nothing is blocked. Read a changed tool's description before accepting it.");
+    print(
+      drift.length === 1
+        ? `Accept with: yaw-mcp trust tools --accept ${displayArg(drift[0].namespace)}`
+        : "Accept with: yaw-mcp trust tools --accept <namespace>   (or --accept --all)",
+    );
+    return { exitCode: 0 };
+  }
+
+  // Accept. No prompt: the flag is the consent (this must work from a script
+  // and from a pane with no TTY), and what it accepts is exactly the surface
+  // the read above found -- a server that changed AGAIN in between is skipped
+  // (the `expect` map), never pinned unseen.
+  if (drift.length === 0) {
+    if (opts.json) out(`${JSON.stringify({ ok: true, storePath, enabled, accepted: [], skipped: [] })}\n`);
+    else print(namespace === undefined ? "Nothing to accept." : `Nothing to accept for ${namespace}.`);
+    return { exitCode: 0 };
+  }
+  const expect = new Map(drift.map((d) => [acceptExpectKey(d.namespace, d.configKey), d.observedHash]));
+  let result: Awaited<ReturnType<typeof acceptToolPins>>;
+  try {
+    result = await acceptToolPins(namespace === undefined ? "all" : [namespace], {
+      home,
+      now: opts.now,
+      expect,
+      lock: opts.toolPinsLock,
+    });
+  } catch (e) {
+    const msg = `could not update ${storePath}: ${e instanceof Error ? e.message : String(e)} -- nothing was accepted`;
+    if (opts.json) out(`${JSON.stringify({ ok: false, storePath, enabled, error: msg })}\n`);
+    else printErr(`yaw-mcp trust tools: ${displaySentence(msg)}`);
+    return { exitCode: 1 };
+  }
+  // A record the read above showed that is gone by the time the lock is held
+  // (another terminal accepted it, or the server went back to its pin) is
+  // simply in neither list: there is nothing left to accept for it.
+  const exitCode = result.skipped.length > 0 ? 1 : 0;
+  if (opts.json) {
+    out(
+      `${JSON.stringify({
+        ok: exitCode === 0,
+        storePath,
+        enabled,
+        accepted: result.accepted.map((a) => ({
+          namespace: a.namespace,
+          configKey: a.configKey,
+          sha256: a.hash,
+          added: a.diff.added,
+          removed: a.diff.removed,
+          changed: a.diff.changed,
+        })),
+        skipped: result.skipped,
+      })}\n`,
+    );
+    return { exitCode };
+  }
+  for (const a of result.accepted) {
+    print(`Accepted ${displayArg(a.namespace)} (${formatDiffCounts(a.diff)})`);
+    print(`  pinned to sha256 ${a.hash}`);
+  }
+  for (const s of result.skipped) {
+    printErr(
+      `yaw-mcp trust tools: ${displayArg(s.namespace)} ${s.reason} -- NOT accepted. Re-run \`yaw-mcp trust tools\` to see the new change.`,
+    );
+  }
+  if (result.accepted.length === 0 && result.skipped.length === 0) print("Nothing to accept.");
+  if (result.accepted.length > 0) {
+    print(`  recorded in ${displaySafe(result.path)}`);
+    print("Running sessions drop the warning at their next mcp_connect_* call.");
+  }
+  return { exitCode };
 }
 
 // --- prompt -----------------------------------------------------------------

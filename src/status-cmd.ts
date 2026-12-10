@@ -62,6 +62,7 @@ import { collectSecretRefNames, loadVault, vaultPath } from "./secrets-vault.js"
 // The text table renders NAME straight out of bundles.json, a file a repo can
 // ship and a badge can write. IMPORTED, never re-spelled: a second hand-rolled
 // copy of the escape logic would drift from the one trust-cmd's tests cover.
+import { pendingToolDrift, readToolPins, toolPinConfigKey } from "./tool-pins.js";
 import { displaySafe } from "./trust-cmd.js";
 import { selectFlakyNamespaces } from "./usage-hints.js";
 import { rememberDays, rememberedUnlockLooksUsable, vaultUnlockPath } from "./vault-remember.js";
@@ -131,6 +132,12 @@ export interface StatusServer {
    *  computed by usage-hints' shared selector so this cannot drift from what
    *  `doctor` and `mcp_connect_health` call flaky. */
   flaky: boolean;
+  /** A session saw this server's tools (names, descriptions, input schemas,
+   *  annotations) differ from the surface pinned the first time it was loaded,
+   *  and nobody has accepted the change yet (tool-pins.ts). A warning, not a
+   *  fault: the server still loads, and `ok` does not move. Reviewed with
+   *  `yaw-mcp trust tools <namespace>`. Additive field. */
+  toolsChanged: boolean;
 }
 
 export interface StatusPayload {
@@ -335,7 +342,7 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
   // the vault's existsSync below, is synchronous and so sits outside the
   // Promise.all.
   let loaderThrew = false;
-  const [loaded, grades, state] = await Promise.all([
+  const [loaded, grades, state, toolPins] = await Promise.all([
     // A loader THROW (not a file it could not read or parse -- it reports
     // those itself, as a null config beside a path and a warning) is caught
     // here for the reason doctor catches the same call (collectOamRuntimeStatus
@@ -372,6 +379,9 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
     // straight to stderr. status reports a bad file itself, as
     // learning.readable false ("learning: unreadable" in text mode).
     loadStateClassified(learningPath, { quiet: true }),
+    // Never rejects and never logs (quiet): a missing or garbled
+    // tool-pins.json reads as an empty store, i.e. "nothing changed".
+    readToolPins(home, { quiet: true }),
   ]);
   const vaultFile = vaultPath(home);
   const vaultExists = existsSync(vaultFile);
@@ -427,6 +437,8 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
       successRate: successRateOf(usage),
       lastUsedAt: usage?.lastUsedAt ?? null,
       flaky: flaky.has(s.namespace),
+      // Under the entry's CURRENT launch config, the key a session uses.
+      toolsChanged: pendingToolDrift(toolPins, s.namespace, toolPinConfigKey(s)) !== null,
     };
   });
 
@@ -527,7 +539,7 @@ export async function runStatus(opts: StatusCommandOptions = {}): Promise<Status
     const cols: Array<[string, (s: StatusServer) => string]> = [
       ["NAMESPACE", (s) => s.namespace],
       ["NAME", (s) => displaySafe(s.name)],
-      ["STATUS", (s) => (s.active ? "active" : "disabled")],
+      ["STATUS", (s) => `${s.active ? "active" : "disabled"}${s.toolsChanged ? " !tools" : ""}`],
       ["GRADE", (s) => (s.grade ? displaySafe(s.grade) : "-")],
       ["CALLS", (s) => String(s.calls)],
       ["SUCCESS", (s) => (s.successRate === null ? "-" : `${Math.round(s.successRate * 100)}%${s.flaky ? " !" : ""}`)],
@@ -541,6 +553,11 @@ export async function runStatus(opts: StatusCommandOptions = {}): Promise<Status
         .trimEnd();
     print(fmt(cols.map(([h]) => h)));
     for (const r of rows) print(fmt(cols.map(([, get]) => get(r))));
+    // Legend for the `!tools` mark, only when a row carries it.
+    if (rows.some((r) => r.toolsChanged)) {
+      print();
+      print("!tools: tool surface changed since it was pinned (not blocked) -- review with `yaw-mcp trust tools`");
+    }
   }
 
   return { exitCode: payload.ok ? 0 : 1 };
