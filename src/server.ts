@@ -31,6 +31,7 @@ import {
   type Transport,
 } from "@modelcontextprotocol/server";
 import { type StdioServerHandle, StdioServerTransport, serveStdio } from "@modelcontextprotocol/server/stdio";
+import { withoutControls } from "./ascii.js";
 import { maybeAutoUpgrade } from "./auto-upgrade.js";
 import {
   activateServersCall,
@@ -42,6 +43,7 @@ import {
   topPartialBundles,
 } from "./bundles.js";
 import { bundlesFileHint } from "./bundles-hint.js";
+import { type CallLedger, type CallLedgerInput, defaultCallLedger, type LedgerVia } from "./call-ledger.js";
 import { formatShadowLine, installTargetForCli } from "./cli-shadows.js";
 import { canonicalJson } from "./client-config-values.js";
 import { classifyGrade, passesMinCompliance } from "./compliance.js";
@@ -210,8 +212,25 @@ import {
   resolveMinCompliance,
   spawnGateVerdict,
 } from "./spawn-gate.js";
+import {
+  confirmOffHint,
+  confirmWhy,
+  hidesFromLists,
+  isRefusal,
+  type KnownAnnotations,
+  nsToolPolicy,
+  type ToolVerdict,
+  toolRefusalReason,
+  toolVerdict,
+} from "./tool-policy.js";
 import { TransientConnectError, withTransientUpstream } from "./transient-upstream.js";
-import { type ConnectConfig, launchIdentity, type UpstreamConnection, type UpstreamServerConfig } from "./types.js";
+import {
+  type ConnectConfig,
+  launchIdentity,
+  type UpstreamConnection,
+  type UpstreamServerConfig,
+  type UpstreamToolDef,
+} from "./types.js";
 import {
   ActivationError,
   clearSessionVaultPassphrase,
@@ -536,6 +555,9 @@ const MAX_CREDENTIAL_PROMPTS = 2;
 /** The inputRequests key of a 2026-07-28 masked-entry prompt. One key is
  *  enough: a round carries at most one prompt (see InputLeg). */
 const SECRET_ASK_KEY = "yaw-mcp.secret";
+
+/** How much of a call's arguments a confirm-tier prompt shows. */
+const CONFIRM_ARGS_PREVIEW_CHARS = 300;
 
 /** How long a posted prompt, and the requestState naming it, can be redeemed
  *  by a retry. The page itself lives SECRET_ENTRY_PAGE_TTL_MS (3 min); the
@@ -1268,7 +1290,22 @@ interface SecretAskState {
  *  the activation it answers (credentialAskSubject / VAULT_ASK_SUBJECT). */
 type SecretAnswer =
   | { subject: string; kind: "credential"; entry: LoopbackEntryResult }
-  | { subject: string; kind: "vault"; outcome: VaultPromptOutcome };
+  | { subject: string; kind: "vault"; outcome: VaultPromptOutcome }
+  /** Not a secret at all: the user's yes/no to a confirm-tier tool call
+   *  (confirmGate). It rides the same carrier because the carrier is the one
+   *  way a 2026-07-28 call can ask anything. */
+  | { subject: string; kind: "confirm"; action: ElicitAction };
+
+/** One tool a confirm-tier prompt asks about. */
+interface ConfirmItem {
+  wire: string;
+  namespace: string;
+  toolName: string;
+  why: "destructive" | "confirmTools";
+}
+
+/** A tools/call result as the policy gates produce it. */
+type GateResult = { content: Array<{ type: string; text: string }>; isError: true };
 
 type ElicitAction = "accept" | "decline" | "cancel";
 
@@ -1510,6 +1547,14 @@ export class ConnectServer {
   // shell history or ~/.yaw-mcp/ state file.
   private nudgeHome: string = homedir();
   private nudgeEnv: NodeJS.ProcessEnv = process.env;
+  // The local call ledger (call-ledger.ts): one metadata line per proxied
+  // call, policy refusal, load and unload, read back by `yaw-mcp logs` and
+  // `yaw-mcp stats`. A no-op under a test harness unless a test injects one.
+  // Everything written goes through ledgerEvent below.
+  private ledger: CallLedger = defaultCallLedger();
+  // One id per broker process, so a reader can tell one client connection's
+  // calls from another pane's in the shared file.
+  private readonly ledgerSession = randomUUID();
   // Loaded YAW-MCP.md guides (user-global + project-local). Null until
   // start() has run the loader; fail-open if either file is missing,
   // unreadable, or empty.
@@ -1784,6 +1829,9 @@ export class ConnectServer {
   // comment in shutdown() for the arithmetic.
   private static readonly SHUTDOWN_DRAIN_MS = 2000;
 
+  // How long shutdown() waits for the call ledger's queued lines.
+  private static readonly LEDGER_FLUSH_MS = 500;
+
   constructor() {
     // The instance a test or embedded host reaches before start() serves a
     // connection; serving replaces it with the instance it pins.
@@ -1854,6 +1902,89 @@ export class ConnectServer {
     this.server = s;
     if (era !== undefined) this.servedEra = era;
     return s;
+  }
+
+  /** Record one event in the local call ledger, stamped with this session's
+   *  id and the client's name. Names, an outcome, a duration and a size only:
+   *  no caller passes an argument value, a result body or an error message,
+   *  and the event shape has no field for one. Wrapped whole, on top of the
+   *  ledger's own never-throws contract, because this sits on the tool-call
+   *  path and an injected ledger is not bound by that contract. */
+  private ledgerEvent(event: Omit<CallLedgerInput, "session" | "client">): void {
+    try {
+      this.ledger.record({
+        ...event,
+        session: this.ledgerSession,
+        client: this.clientSession().clientInfo?.name ?? null,
+      });
+    } catch {
+      // The ledger must never fail or slow a call.
+    }
+  }
+
+  /** Ledger a refusal by the spawn gate, naming WHICH gate (disabled /
+   *  profile / compliance / policy-invalid). Called only on the refusal path,
+   *  so re-deriving the verdict costs nothing on a call that goes through. */
+  private ledgerSpawnRefusal(server: UpstreamServerConfig, via: LedgerVia, tool: string | null = null): void {
+    try {
+      const verdict = spawnGateVerdict(server, this.profile, resolveMinCompliance(), this.config?.servers ?? [server]);
+      this.ledgerEvent({
+        kind: "refusal",
+        ns: server.namespace,
+        tool,
+        via,
+        outcome: "refused",
+        reason: verdict?.kind ?? "server-policy",
+      });
+    } catch {
+      // As ledgerEvent.
+    }
+  }
+
+  /** Ledger a refused call on a blocked tool, by its wire name. */
+  private ledgerBlockedTool(wireName: string, via: LedgerVia): void {
+    const route = this.toolRoutes.get(wireName);
+    this.ledgerEvent({
+      kind: "refusal",
+      ns: route?.namespace ?? null,
+      tool: route?.originalName ?? wireName,
+      via,
+      outcome: "refused",
+      reason: "blocked-tool",
+    });
+  }
+
+  /** The ledger's short reason for a tool-policy refusal, by the tier that
+   *  issued it: the deny-list keeps its established `blocked-tool`, and the
+   *  allow-list / read-only tiers name themselves. A "pending" verdict (a
+   *  dormant read-only server whose annotations are unknown) is refused at the
+   *  call path's second gate, so it names itself too. */
+  private ledgerRefusalReason(verdict: ToolVerdict): string {
+    switch (verdict.kind) {
+      case "blocked":
+        return "blocked-tool";
+      case "not-allowed":
+        return "not-allowed";
+      case "read-only":
+        return "read-only";
+      default:
+        return "pending";
+    }
+  }
+
+  /** Ledger a tool the tool policy refused outright, by its wire name, naming
+   *  the tier. One record per refusal: the call path's two gates never both
+   *  fire for one call (the first returns for any verdict it can decide). */
+  private ledgerToolRefusal(wireName: string, via: LedgerVia, verdict: ToolVerdict): void {
+    const route = this.toolRoutes.get(wireName);
+    this.ledgerEvent({
+      kind: "refusal",
+      ns: route?.namespace ?? null,
+      tool: route?.originalName ?? wireName,
+      via,
+      outcome: "refused",
+      reason: this.ledgerRefusalReason(verdict),
+    });
   }
 
   /** The downstream client as every identity reader sees it: exposure, the
@@ -2018,7 +2149,9 @@ export class ConnectServer {
               // an earlier retry consumed the ask (below), or its drop timer
               // fired. The second is reachable with a state the codec still
               // accepts -- see postSecretAsk.
-              text: "That secret-entry prompt is no longer open: a retry already answered it, or it expired. Call the tool again.",
+              // "prompt", not "secret-entry prompt": a confirm-tier question
+              // (confirmGate) rides the same carrier.
+              text: "That prompt is no longer open: a retry already answered it, or it expired. Call the tool again.",
             },
           ],
           isError: true,
@@ -2155,7 +2288,8 @@ export class ConnectServer {
         // route instead would make a call by name return `Unknown tool`,
         // which reads as a typo and sends the model hunting for a name that
         // is right there.
-        (wireName) => this.isToolDenied(wireName) || this.toolRouteRefusal(wireName) !== null,
+        // A confirm-tier tool stays listed: it is callable, after a question.
+        (wireName) => this.toolHidden(wireName) || this.toolRouteRefusal(wireName) !== null,
       );
       // The installed servers ride on dispatch's description (find_tool's
       // under lite), not in SERVER_INSTRUCTIONS: initialize is answered
@@ -2219,7 +2353,17 @@ export class ConnectServer {
       // carries (the SDK sends a thrown handler error's `code`/`message`
       // verbatim). InvalidRequest, not InvalidParams: the params are valid --
       // the broker refuses to route the request at all.
-      if (resourceRefusal) throw new ProtocolError(ProtocolErrorCode.InvalidRequest, resourceRefusal);
+      if (resourceRefusal) {
+        this.ledgerEvent({
+          kind: "refusal",
+          ns: resourceNamespace ?? null,
+          tool: null,
+          via: "resource",
+          outcome: "refused",
+          reason: "server-policy",
+        });
+        throw new ProtocolError(ProtocolErrorCode.InvalidRequest, resourceRefusal);
+      }
       return (await routeResourceRead(
         request.params.uri,
         this.resourceRoutes,
@@ -2246,7 +2390,17 @@ export class ConnectServer {
       const promptRefusal = promptNamespace ? this.serverPolicyRefusal(promptNamespace) : null;
       // Error, not a user-role message the client would read as conversation
       // content (#230) -- same reasoning as resources/read above.
-      if (promptRefusal) throw new ProtocolError(ProtocolErrorCode.InvalidRequest, promptRefusal);
+      if (promptRefusal) {
+        this.ledgerEvent({
+          kind: "refusal",
+          ns: promptNamespace ?? null,
+          tool: null,
+          via: "prompt",
+          outcome: "refused",
+          reason: "server-policy",
+        });
+        throw new ProtocolError(ProtocolErrorCode.InvalidRequest, promptRefusal);
+      }
       return (await routePromptGet(
         request.params.name,
         request.params.arguments as Record<string, string> | undefined,
@@ -3192,7 +3346,7 @@ export class ConnectServer {
       // Same teardown as an explicit deactivate -- one copy, so the four
       // teardown sites can never drift over what survives an unload, nor
       // over the identity check that keeps a re-activation's child alive.
-      this.forgetNamespace(namespace, connection);
+      this.forgetNamespace(namespace, connection, "config");
       deactivated++;
     }
     this.bundlesReconcilePending = deferred;
@@ -3406,6 +3560,9 @@ export class ConnectServer {
         allow: this.profile.servers,
         block: this.profile.blocked,
         blockedTools: this.profile.blockedTools,
+        toolPolicy: this.profile.toolPolicy,
+        confirmDestructive: this.profile.confirmDestructive,
+        confirmTools: this.profile.confirmTools,
       });
     }
     // Resolve the shadow-driven install-nudge gate once, from the env
@@ -3916,7 +4073,7 @@ export class ConnectServer {
               // for the next load of the same namespace. A prewarm
               // connection has no sessionActivated / toolFilters entry to
               // lose: prewarm never advertises or filters.
-              this.forgetNamespace(server.namespace, conn);
+              this.forgetNamespace(server.namespace, conn, "prewarm");
             }
             anyPopulated = true;
           } catch (err) {
@@ -4013,7 +4170,17 @@ export class ConnectServer {
     // inputLeg is the 2026-07-28 round this call runs as (callToolCarryingInput).
     // Its reporter replaces the one made here: a second reporter on the same
     // progress token would restart the count, and progress must only rise.
-    opts?: { deferLearning?: boolean; deferIdleTracking?: boolean; inputLeg?: InputLeg },
+    //
+    // confirmed is set ONLY for an exec step: the wire names the pipeline's
+    // up-front confirmation prompt covered (handleExec). Its presence is also
+    // what marks the call as a step, which never asks on its own -- see the
+    // confirm tier at the second policy gate below.
+    opts?: {
+      deferLearning?: boolean;
+      deferIdleTracking?: boolean;
+      inputLeg?: InputLeg;
+      confirmed?: ReadonlySet<string>;
+    },
     // `text` optional, matching routeToolCall (proxy.ts): the proxy path
     // returns the UPSTREAM's body, and an image / audio / resource content
     // block carries no text. The meta-tool branches below all produce text and
@@ -4185,7 +4352,7 @@ export class ConnectServer {
       return observe(nudge(await this.handleFindTool(q, limit)));
     }
     if (name === META_TOOLS.exec.name) {
-      const result = await this.handleExec(args, ctx?.mcpReq?.signal);
+      const result = await this.handleExec(args, ctx?.mcpReq?.signal, opts?.inputLeg);
       return nudge(result);
     }
     if (name === META_TOOLS.bundles.name) {
@@ -4204,7 +4371,17 @@ export class ConnectServer {
     // A known route resolves to itself; an unknown name stays as typed and
     // reaches routeToolCall's "Unknown tool" exactly as before.
     const resolved = this.resolveToolName(name);
+    // Call-ledger bookkeeping for the proxied path. `via` is how the call got
+    // here: handleExec is the only caller that sets deferLearning. A fault is
+    // yaw-mcp failing to route the call, so it carries no duration or size. A
+    // 2026-07-28 round that posted a prompt is not recorded: its reply is
+    // never read and the client's retry runs this again (see awaitingInput).
+    const via: LedgerVia = opts?.deferLearning ? "exec" : "direct";
+    const ledgerFault = (ns: string | null, tool: string): void => {
+      if (!awaitingInput()) this.ledgerEvent({ kind: "call", ns, tool, via, outcome: "fault" });
+    };
     if (resolved.kind === "ambiguous") {
+      ledgerFault(null, name);
       return brandRoutingFault({
         content: [{ type: "text", text: ConnectServer.ambiguousToolText(name, resolved.candidates) }],
         isError: true,
@@ -4227,6 +4404,7 @@ export class ConnectServer {
     // own policy. The exec preflight normally keeps this path unreachable from
     // exec, but that is a UX layer a refactor could reorder.
     if (this.isToolDenied(name)) {
+      this.ledgerBlockedTool(name, via);
       return brandRoutingFault({
         content: [
           {
@@ -4237,11 +4415,33 @@ export class ConnectServer {
         isError: true,
       });
     }
+    // The allow-list and read-only tiers, at the same position and for the
+    // same reason: both can be decided before anything is spawned. A read-only
+    // server that is not connected yet answers "pending" (its annotations are
+    // unknown) and falls through; the second gate below, which runs once the
+    // tool's live definition is in hand, is the authority for it.
+    const earlyVerdict = this.toolVerdictForWire(name);
+    if (isRefusal(earlyVerdict)) {
+      this.ledgerToolRefusal(name, via, earlyVerdict);
+      return brandRoutingFault({
+        content: [{ type: "text", text: this.toolRefusalText(name, earlyVerdict) }],
+        isError: true,
+      });
+    }
     // The same position, for a tool whose whole SERVER is refused. A connection
     // can outlive the decision: a bundles.json reload can reveal that a running
     // server shares its launch identity with a blocked one.
     const serverRefusal = this.toolRouteRefusal(name);
     if (serverRefusal) {
+      const refused = this.toolRoutes.get(name);
+      this.ledgerEvent({
+        kind: "refusal",
+        ns: refused?.namespace ?? null,
+        tool: refused?.originalName ?? name,
+        via,
+        outcome: "refused",
+        reason: "server-policy",
+      });
       return brandRoutingFault({ content: [{ type: "text", text: serverRefusal }], isError: true });
     }
 
@@ -4266,6 +4466,7 @@ export class ConnectServer {
       // `route` (which can go undefined). The messages downstream must
       // name the namespace we activated, matching the reconnect path.
       const deferredNs = route.namespace;
+      const deferredTool = route.originalName;
       // Sampled BEFORE activateOne, exactly like the reconnect path below:
       // false means this call STARTS the activation (its initiator), true
       // means it JOINS one already in flight, so only the initiator sends
@@ -4278,6 +4479,7 @@ export class ConnectServer {
       progress?.(`Loading "${deferredNs}" on first tools/call…`);
       const activation = await this.activateOne(deferredNs, progress);
       if (!activation.ok) {
+        ledgerFault(deferredNs, deferredTool);
         return brandRoutingFault({
           content: [
             {
@@ -4304,6 +4506,7 @@ export class ConnectServer {
       routes = this.toolRoutes;
       route = routes.get(name);
       if (!route || route.deferred) {
+        ledgerFault(deferredNs, deferredTool);
         return brandRoutingFault({
           content: [
             {
@@ -4323,6 +4526,7 @@ export class ConnectServer {
       // reconnected is invariant across the re-snapshot, so a stable local
       // keeps the in-block references correctly typed.
       const ns = route.namespace;
+      const reconnectTool = route.originalName;
       const conn = this.connections.get(ns);
       if (conn && conn.status === "error") {
         const serverConfig = this.config?.servers.find((s) => s.namespace === ns);
@@ -4370,6 +4574,7 @@ export class ConnectServer {
             await disconnectFromUpstream(staleConn);
             staleConn.status = "error";
             log("error", "Auto-reconnect failed", { namespace: ns, error: activation.message });
+            ledgerFault(ns, reconnectTool);
             return brandRoutingFault({
               content: [
                 {
@@ -4407,6 +4612,7 @@ export class ConnectServer {
           routes = this.toolRoutes;
           route = routes.get(name);
           if (!route || route.deferred) {
+            ledgerFault(ns, reconnectTool);
             return brandRoutingFault({
               content: [
                 {
@@ -4418,6 +4624,45 @@ export class ConnectServer {
             });
           }
         }
+      }
+    }
+
+    // Second tool-policy gate, immediately before the call is routed. By now a
+    // dormant server has been loaded and a dead one reconnected, so the tool's
+    // LIVE annotations are in hand: this is the gate that decides read-only
+    // for a server the first gate could only call "pending", and the one
+    // place the confirm tier asks. Asking here rather than before the load
+    // costs a spawn the spawn gate already allowed, and buys a prompt that
+    // names the real tool -- destructiveHint cannot be read off a cache that
+    // keeps names only. Refusals are branded for the same reason as above.
+    if (route) {
+      const verdict = this.toolVerdictForWire(name);
+      if (isRefusal(verdict) || verdict.kind === "pending") {
+        this.ledgerToolRefusal(name, via, verdict);
+        return brandRoutingFault({
+          content: [{ type: "text", text: this.toolRefusalText(name, verdict) }],
+          isError: true,
+        });
+      }
+      if (verdict.kind === "confirm" && !opts?.confirmed?.has(name)) {
+        const item: ConfirmItem = {
+          wire: name,
+          namespace: route.namespace,
+          toolName: route.originalName,
+          why: verdict.why,
+        };
+        // An exec step never asks: the pipeline asked once, before step 0,
+        // for every step it could see needed it (handleExec). A need that
+        // only shows up mid-pipeline is refused rather than raised between
+        // side effects, where a "no" would leave the earlier steps done.
+        const refusal =
+          opts?.confirmed !== undefined
+            ? this.confirmRefusal(
+                [item],
+                `mcp_connect_exec asks before its first step, and this step's tool was not known to need it then (its server was not loaded). Call "${name}" directly so the user can be asked.`,
+              )
+            : await this.confirmGate([item], args, opts?.inputLeg);
+        if (refusal) return refusal;
       }
     }
 
@@ -4468,6 +4713,37 @@ export class ConnectServer {
     }
     const latencyMs = Date.now() - startMs;
 
+    // Measured once, here, for both readers: the call ledger just below and
+    // the result-byte accounting further down (see "measurement half").
+    const upstreamBytes = measureResultBytes(result);
+    // One ledger line for every call that reached routeToolCall, the
+    // unknown-tool miss included (no route: a fault with no server). Taken
+    // BEFORE the prune and the size cap rewrite the body, so `bytes` is what
+    // the upstream sent. Only the size and, for an error, its category are
+    // kept -- the category is derived from the error text here in memory and
+    // the text itself goes nowhere.
+    {
+      const failed = result.isError === true;
+      const outcome =
+        failed && isCancelledResult(result)
+          ? "cancelled"
+          : failed && isRoutingFaultResult(result)
+            ? "fault"
+            : failed
+              ? "error"
+              : "ok";
+      this.ledgerEvent({
+        kind: "call",
+        ns: route?.namespace ?? null,
+        tool: route?.originalName ?? name,
+        via,
+        outcome,
+        ...(outcome === "error" ? { category: classifyError(firstResultText(result)) } : {}),
+        ms: latencyMs,
+        bytes: upstreamBytes,
+      });
+    }
+
     if (route) {
       // yaw-mcp's own routing faults (stale toolCache, dropped connection,
       // failed auto-reconnect, failed deferred load) say nothing about the
@@ -4512,8 +4788,9 @@ export class ConnectServer {
       // two numbers only mean anything as a pair -- the claim being measured
       // is the DELTA between what the upstream sent and what left this broker,
       // and splitting the booking across two sites is how a pair drifts apart.
-      // So the reading is taken here, where it has to be (the pruner rewrites
-      // result.content a few lines down), and both halves are written at the
+      // So the reading (`upstreamBytes`, taken just above this block, where the
+      // call ledger shares it) precedes the pruner, which rewrites
+      // result.content a few lines down, and both halves are written at the
       // one site below.
       //
       // Deliberately UNCONDITIONAL, so that the whole rule about what may be
@@ -4522,7 +4799,6 @@ export class ConnectServer {
       // excludes -- a routing fault, a cancel, a vanished connection -- and all
       // three carry a sentence of error text, so the serialize it costs is a
       // few hundred bytes on a path that is already an error.
-      const upstreamBytes = measureResultBytes(result);
 
       // Snapshot for an exec step BEFORE either rewrite below touches
       // `content` (see the return type). Both passes build a new array and
@@ -4766,7 +5042,7 @@ export class ConnectServer {
   private callableExample(namespace: string, names: readonly string[]): string | undefined {
     for (const name of names) {
       const wire = `${namespace}_${name}`;
-      if (this.isToolDenied(wire)) continue;
+      if (this.toolHidden(wire)) continue;
       if (this.toolRoutes.get(wire)?.namespace === namespace) return wire;
     }
     return undefined;
@@ -4923,6 +5199,201 @@ export class ConnectServer {
     return isToolDenied(wireName, this.policy()?.blockedTools);
   }
 
+  /** The tool-policy verdict (tool-policy.ts) for one server's tool, by the
+   *  server's namespace and the tool's own bare name. `live` is the tool's
+   *  definition when the caller already holds it (read_tool's transient
+   *  connect); otherwise the annotations come from the live connection, and
+   *  are "unknown" for a server that is not connected -- the persisted tool
+   *  cache keeps names and descriptions only. Read on every call, so an
+   *  upstream that changes its annotations (list_changed) is judged on what
+   *  it says now. */
+  private toolVerdictOf(namespace: string, toolName: string, live?: UpstreamToolDef): ToolVerdict {
+    const policy = this.policy();
+    if (!policy) return { kind: "allow" };
+    let annotations: KnownAnnotations = "unknown";
+    if (live) {
+      annotations = live.annotations;
+    } else if (
+      nsToolPolicy(policy, namespace)?.readOnly ||
+      nsToolPolicy(policy, namespace)?.confirmDestructive ||
+      policy.confirmDestructive
+    ) {
+      // Only looked up when a rule reads it: the list surfaces ask once per
+      // tool, and this is a scan of the server's tool list.
+      const conn = this.connections.get(namespace);
+      const def = conn?.status === "connected" ? conn.tools.find((t) => t.name === toolName) : undefined;
+      if (def) annotations = def.annotations;
+    }
+    return toolVerdict(policy, namespace, toolName, annotations);
+  }
+
+  /** The same verdict for a flattened wire name, through its ROUTE -- never by
+   *  splitting the name, which is ambiguous when a namespace contains `_`. A
+   *  name with no route can only be judged by the wire-name deny-list; it
+   *  reaches routeToolCall's "Unknown tool" otherwise, exactly as before. */
+  private toolVerdictForWire(wireName: string): ToolVerdict {
+    const route = this.toolRoutes.get(wireName);
+    if (!route) return this.isToolDenied(wireName) ? { kind: "blocked" } : { kind: "allow" };
+    return this.toolVerdictOf(route.namespace, route.originalName);
+  }
+
+  /** Is this wire name left out of tools/list by the tool policy? */
+  private toolHidden(wireName: string): boolean {
+    return hidesFromLists(this.toolVerdictForWire(wireName));
+  }
+
+  /** The `[blocked]` / `[confirm]` suffix the text surfaces (discover, health,
+   *  find_tool) put after a tool name, or "". `[blocked]` covers every tier
+   *  that refuses outright; a "pending" tool gets no label, because nothing is
+   *  known about it until its server loads. */
+  private toolPolicyLabel(namespace: string, toolName: string): "" | " [blocked]" | " [confirm]" {
+    const verdict = this.toolVerdictOf(namespace, toolName);
+    return isRefusal(verdict) ? " [blocked]" : verdict.kind === "confirm" ? " [confirm]" : "";
+  }
+
+  /** The refusal a tools/call (or an exec step) gets from the tool policy.
+   *  `blocked` keeps the deny-list's own established wording. */
+  private toolRefusalText(wireName: string, verdict: ToolVerdict): string {
+    const trailer = " Report the refusal to the user instead of routing around it (a shell command, another server).";
+    const route = this.toolRoutes.get(wireName);
+    if (verdict.kind === "blocked" || !route) {
+      return `Tool "${wireName}" is blocked by the "blockedTools" list in ${this.blockedToolsSource()}. Report the block to the user instead of routing around it (a shell command, another server); if it should be callable, the entry must be removed and this MCP client restarted.`;
+    }
+    if (verdict.kind === "pending") {
+      return `Tool "${wireName}" is refused: the tool policy for server "${route.namespace}" depends on the tool's annotations (${verdict.why === "read-only" ? "readOnly" : "confirmDestructive"}), and they could not be read because the server is not connected right now. Load it with mcp_connect_activate and call the tool again.`;
+    }
+    if (isRefusal(verdict)) {
+      return toolRefusalReason(this.profile, route.namespace, route.originalName, verdict) + trailer;
+    }
+    return `Tool "${wireName}" is refused by the tool policy.${trailer}`;
+  }
+
+  /** The refusal for confirm-tier tools that were not confirmed: `reason`
+   *  says why not (declined, cannot be asked, ...). */
+  private confirmRefusal(items: readonly ConfirmItem[], reason: string): GateResult {
+    const names = items.map((i) => `"${i.wire}"`).join(", ");
+    const plural = items.length > 1;
+    const why = [...new Set(items.map((i) => confirmWhy(i.why)))].join("; or ");
+    return brandRoutingFault({
+      content: [
+        {
+          type: "text",
+          text: `${plural ? "Tools" : "Tool"} ${names} ${plural ? "require" : "requires"} the user's confirmation before ${plural ? "they run" : "it runs"} (${plural ? "each is refused because " : ""}${why}). ${reason}`,
+        },
+      ],
+      isError: true,
+    });
+  }
+
+  /** How to stop asking, for a refusal that could not ask at all. */
+  private confirmOffHints(items: readonly ConfirmItem[]): string {
+    return [...new Set(items.map((i) => confirmOffHint(this.profile, i.namespace, i.toolName, i.why)))].join(" ");
+  }
+
+  /**
+   * The confirm tier: ask the user whether these tools may run. Returns null
+   * when they said yes, otherwise the result the call must return -- a
+   * refusal, or (2026-07-28) the stand-in for a call that now answers
+   * input_required.
+   *
+   * 2025 protocol: a form-mode elicitation pushed to the client, with NO
+   * field -- a yes/no consent, the same shape the secret-entry path uses. A
+   * client that declares no form elicitation, or whose request fails or times
+   * out, is refused: no answer is not a yes.
+   *
+   * 2026-07-28: nothing can be pushed, so the question is posted on the
+   * calling round (InputLeg) and the call answers input_required; the
+   * client's retry brings the answer back and the call re-runs to this point.
+   * The carrier's args digest binds the answer to this exact tool and
+   * arguments, and it consumes the prompt, so a "yes" cannot be replayed onto
+   * another call. A call with no round to carry a prompt is refused.
+   */
+  private async confirmGate(
+    items: readonly ConfirmItem[],
+    args: unknown,
+    leg: InputLeg | undefined,
+    // True when the question covers an mcp_connect_exec pipeline (`args` is
+    // then its steps), false for one direct tool call.
+    pipeline = false,
+  ): Promise<GateResult | null> {
+    const cannotAsk = (): GateResult =>
+      this.confirmRefusal(
+        items,
+        `This MCP client cannot be asked (it does not support form-mode elicitation here), so the call is refused. ${this.confirmOffHints(items)} Report this to the user instead of routing around it.`,
+      );
+    const declined = (action: ElicitAction): GateResult => {
+      log("info", "User did not confirm a tool call", { tools: items.map((i) => i.wire).join(","), action });
+      return this.confirmRefusal(
+        items,
+        `The user ${action === "cancel" ? "dismissed the prompt without answering" : "declined"}, so nothing was run. Do not retry it or route around it (a shell command, another server); tell the user it was not run.`,
+      );
+    };
+    const message = this.confirmMessage(items, args, pipeline);
+    const requestedSchema = { type: "object" as const, properties: {} };
+
+    if (leg) {
+      const subject = `confirm:${createHash("sha256")
+        .update(canonicalJson(items.map((i) => i.wire)))
+        .digest("base64url")}`;
+      const answer = this.takeSecretAnswer(leg, subject);
+      if (answer?.kind === "confirm") return answer.action === "accept" ? null : declined(answer.action);
+      const waiting: GateResult = brandRoutingFault({
+        content: [{ type: "text", text: "Waiting for the user to answer a prompt that is still open." }],
+        isError: true,
+      });
+      // A round carries one prompt. Another one (a credential for the server
+      // this call just loaded) is already on it: this question waits for the
+      // retry, which re-runs the call back to here.
+      if (leg.ask || leg.askClaimed) return waiting;
+      if (!getSupportedElicitationModes(leg.capabilities?.elicitation).supportsFormMode) return cannotAsk();
+      leg.askClaimed = true;
+      const ask = this.postSecretAsk(leg, subject, inputRequired.elicit({ message, requestedSchema }));
+      ask.settled = ask.decision.then((action): SecretAnswer => ({ subject, kind: "confirm", action }));
+      return waiting;
+    }
+    if (this.noRequestToAskOn(leg)) return cannotAsk();
+    if (!getSupportedElicitationModes(this.pushCapabilities()?.elicitation).supportsFormMode) return cannotAsk();
+    let result: { action: ElicitAction };
+    try {
+      result = await this.server.elicitInput({ message, requestedSchema });
+    } catch (err) {
+      log("warn", "Tool confirmation elicitation failed", {
+        tools: items.map((i) => i.wire).join(","),
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return this.confirmRefusal(
+        items,
+        "The confirmation prompt could not be shown or was not answered in time, so nothing was run. Tell the user, and call the tool again when they are ready to answer.",
+      );
+    }
+    return result.action === "accept" ? null : declined(result.action);
+  }
+
+  /** The words of a confirmation prompt. Everything in it that came from
+   *  outside this process (tool names off an upstream, arguments off the
+   *  model) goes through withoutControls: this text is rendered by the
+   *  client's own dialog, and a control or bidi character there could repaint
+   *  what the user is agreeing to. The argument preview is capped -- a prompt
+   *  is read, not scrolled. */
+  private confirmMessage(items: readonly ConfirmItem[], args: unknown, pipeline: boolean): string {
+    const client = withoutControls(this.clientSession().clientInfo?.name ?? "this MCP client");
+    let preview: string;
+    try {
+      preview = JSON.stringify(args ?? {}) ?? "{}";
+    } catch {
+      preview = "(arguments could not be shown)";
+    }
+    if (preview.length > CONFIRM_ARGS_PREVIEW_CHARS)
+      preview = `${preview.slice(0, CONFIRM_ARGS_PREVIEW_CHARS)}... (truncated)`;
+    preview = withoutControls(preview);
+    if (!pipeline && items.length === 1) {
+      const [item] = items;
+      return `Allow ${client} to run ${withoutControls(item.wire)} on "${item.namespace}"? yaw-mcp asks first because ${confirmWhy(item.why)}. Arguments: ${preview}. Accept to run it, decline to refuse.`;
+    }
+    const steps = items.map((i) => `${withoutControls(i.wire)} (${confirmWhy(i.why)})`).join("; ");
+    return `Allow ${client} to run an mcp_connect_exec pipeline that includes: ${steps}? yaw-mcp asks first for those tools. Pipeline: ${preview}. Accept to run the whole pipeline, decline to refuse it.`;
+  }
+
   /** The profile as enforced against the servers configured right now (see
    *  effectiveProfile). Memoized on its inputs: tool lists ask once per tool,
    *  and a bundles.json reload installs a new server array. */
@@ -4971,6 +5442,18 @@ export class ConnectServer {
     return blockedToolsSource(this.profile);
   }
 
+  /** Ledger read_tool withholding a refused tool's schema, naming the tier. */
+  private ledgerBlockedToolRead(namespace: string, tool: string, verdict: ToolVerdict): void {
+    this.ledgerEvent({
+      kind: "refusal",
+      ns: namespace,
+      tool,
+      via: "read_tool",
+      outcome: "refused",
+      reason: this.ledgerRefusalReason(verdict),
+    });
+  }
+
   /** read_tool's answer for a denied tool.
    *
    *  A schema is an invitation to call, and on a dormant server read_tool ends
@@ -4978,16 +5461,25 @@ export class ConnectServer {
    *  tool the gate will refuse sends the model down a path that cannot work.
    *  It refuses in the gate's own words instead, which is also the wording
    *  that names the file to edit. */
-  private deniedToolRead(wireName: string): { content: Array<{ type: string; text: string }>; isError: boolean } {
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Tool "${wireName}" is blocked by the "blockedTools" list in ${this.blockedToolsSource()}. Its schema is withheld because a call would be refused. Report the block to the user instead of routing around it.`,
-        },
-      ],
-      isError: true,
-    };
+  private deniedToolRead(
+    namespace: string,
+    tool: UpstreamToolDef,
+    verdict: Extract<ToolVerdict, { kind: "blocked" | "not-allowed" | "read-only" }>,
+  ): { content: Array<{ type: string; text: string }>; isError: boolean } {
+    const text =
+      verdict.kind === "blocked"
+        ? `Tool "${tool.namespacedName}" is blocked by the "blockedTools" list in ${this.blockedToolsSource()}. Its schema is withheld because a call would be refused. Report the block to the user instead of routing around it.`
+        : `${toolRefusalReason(this.profile, namespace, tool.name, verdict)} Its schema is withheld because a call would be refused. Report the refusal to the user instead of routing around it.`;
+    return { content: [{ type: "text", text }], isError: true };
+  }
+
+  /** The line read_tool appends for a confirm-tier tool: the schema is still
+   *  returned (the tool is callable), with the fact that a call stops for a
+   *  question, so the model can tell the user before it calls. */
+  private confirmReadNote(verdict: ToolVerdict): string {
+    return verdict.kind === "confirm"
+      ? `\n\nPolicy: a call to this tool requires user confirmation first (${confirmWhy(verdict.why)}). The user is asked when it is called; if this client cannot ask, the call is refused.`
+      : "";
   }
 
   private handleDiscover(
@@ -5745,8 +6237,7 @@ export class ConnectServer {
             // Annotated, not omitted. This list describes what the SERVER
             // offers, and a tool quietly missing from it reads as a yaw-mcp
             // bug rather than as the policy the user themselves wrote.
-            const label = (t: { name: string }): string =>
-              this.isToolDenied(`${server.namespace}_${t.name}`) ? `${t.name} [blocked]` : t.name;
+            const label = (t: { name: string }): string => `${t.name}${this.toolPolicyLabel(server.namespace, t.name)}`;
             const hidden = names.length - shown.length;
             if (hidden > 0) omittedToolNames = true;
             const more = hidden > 0 ? ` (+${hidden} more)` : "";
@@ -6021,6 +6512,14 @@ export class ConnectServer {
         const capDecision = this.evaluateCapFor(namespace);
         if (!capDecision.allow) {
           this.prewarmNamespaces.add(namespace);
+          this.ledgerEvent({
+            kind: "refusal",
+            ns: namespace,
+            tool: null,
+            via: "activate",
+            outcome: "refused",
+            reason: "cap",
+          });
           return Promise.resolve({
             ok: false,
             isChanged: false,
@@ -6087,6 +6586,29 @@ export class ConnectServer {
     });
     if (fromPrewarm) this.prewarmActivations.add(promise);
     this.activationInflight.set(namespace, promise);
+    // Ledger the load once, from the call that STARTED it: a joiner returned
+    // above and never reaches here. Recorded when a connection was made or an
+    // attempt on a configured server failed; an already-loaded no-op, a
+    // refusal (ledgered where it is issued) and a name that is not installed
+    // are not loads.
+    const activationStart = Date.now();
+    void promise.then(
+      (r) => {
+        const attempted = r.ok ? r.isChanged : !r.refused && !r.capped;
+        if (!attempted) return;
+        if (!r.ok && !this.config?.servers.some((sc) => sc.namespace === namespace)) return;
+        this.ledgerEvent({
+          kind: "activation",
+          ns: namespace,
+          tool: null,
+          outcome: r.ok ? "ok" : "error",
+          ...(r.ok ? {} : { category: classifyError(r.message) }),
+          ms: Date.now() - activationStart,
+          reason: fromPrewarm ? "prewarm" : "request",
+        });
+      },
+      () => undefined,
+    );
     return promise;
   }
 
@@ -6288,7 +6810,7 @@ export class ConnectServer {
    *  filter BEFORE the connect loop runs. One predicate, one place. */
   private visibleTools<T extends { name: string }>(namespace: string, tools: T[]): T[] {
     const f = this.toolFilters.get(namespace);
-    return tools.filter((t) => (!f || f.has(t.name)) && !this.isToolDenied(`${namespace}_${t.name}`));
+    return tools.filter((t) => (!f || f.has(t.name)) && !hidesFromLists(this.toolVerdictOf(namespace, t.name)));
   }
 
   /** Which of a namespace's VISIBLE tools it actually SERVES, and which ones
@@ -6483,6 +7005,9 @@ export class ConnectServer {
     // floor (see passesMinCompliance).
     const gateRefusal = this.spawnGateRefusal(serverConfig, "activate");
     if (gateRefusal) {
+      // Not for pre-warm: nobody asked for that load, so its refusal is not
+      // an event a person looking at `logs` did anything to cause.
+      if (!fromPrewarm) this.ledgerSpawnRefusal(serverConfig, "activate");
       return { ok: false, isChanged: false, refused: true, message: gateRefusal };
     }
 
@@ -6514,6 +7039,14 @@ export class ConnectServer {
     if (!fromPrewarm && !skipCap) {
       const capDecision = this.evaluateCapFor(namespace);
       if (!capDecision.allow) {
+        this.ledgerEvent({
+          kind: "refusal",
+          ns: namespace,
+          tool: null,
+          via: "activate",
+          outcome: "refused",
+          reason: "cap",
+        });
         return {
           ok: false,
           isChanged: false,
@@ -8629,7 +9162,11 @@ export class ConnectServer {
   // Nothing else is cleared on that path: the first teardown cleared it all,
   // and an activation in flight may already have installed its toolFilters
   // entry ahead of its connections.set.
-  private forgetNamespace(namespace: string, connection: UpstreamConnection): boolean {
+  private forgetNamespace(
+    namespace: string,
+    connection: UpstreamConnection,
+    reason: "explicit" | "idle" | "config" | "prewarm",
+  ): boolean {
     const current = this.connections.get(namespace);
     if (current === undefined) return true;
     if (current !== connection) {
@@ -8647,6 +9184,9 @@ export class ConnectServer {
     // LATER dispatch-driven activation would re-advertise the whole
     // namespace without the client ever asking for it.
     this.sessionActivated.delete(namespace);
+    // Ledgered here, at the one point the entry actually leaves the map, so
+    // two overlapping teardowns of one connection record one unload.
+    this.ledgerEvent({ kind: "deactivation", ns: namespace, tool: null, outcome: "ok", reason });
     return true;
   }
 
@@ -8690,7 +9230,7 @@ export class ConnectServer {
       // A re-activation that landed during the close keeps its connection
       // (and its advertised / filter state); say so rather than claiming the
       // tools left the context when they are about to be re-listed.
-      if (this.forgetNamespace(namespace, connection)) {
+      if (this.forgetNamespace(namespace, connection, "explicit")) {
         results.push(`Unloaded "${namespace}". Tools removed from context.`);
       } else {
         results.push(`"${namespace}" was re-loaded while it was being unloaded -- still loaded.`);
@@ -8864,7 +9404,7 @@ export class ConnectServer {
       // Same teardown as an explicit deactivate -- one copy, so the four
       // teardown sites can never drift over what survives an unload, nor
       // over the identity check that keeps a re-activation's child alive.
-      this.forgetNamespace(ns, connection);
+      this.forgetNamespace(ns, connection, "idle");
       deactivated++;
     }
 
@@ -8946,6 +9486,7 @@ export class ConnectServer {
     // the profile before it reaches a server.
     const gateRefusal = this.spawnGateRefusal(serverConfig, "inspect its tools");
     if (gateRefusal) {
+      this.ledgerSpawnRefusal(serverConfig, "read_tool");
       return { content: [{ type: "text", text: gateRefusal }], isError: true };
     }
 
@@ -8962,12 +9503,16 @@ export class ConnectServer {
           isError: true,
         };
       }
-      if (this.isToolDenied(tool.namespacedName)) return this.deniedToolRead(tool.namespacedName);
+      const verdict = this.toolVerdictOf(serverArg, tool.name, tool);
+      if (isRefusal(verdict)) {
+        this.ledgerBlockedToolRead(serverArg, tool.name, verdict);
+        return this.deniedToolRead(serverArg, tool, verdict);
+      }
       return {
         content: [
           {
             type: "text",
-            text: formatReadToolOutput({ tool, server: serverConfig, loaded: true }),
+            text: formatReadToolOutput({ tool, server: serverConfig, loaded: true }) + this.confirmReadNote(verdict),
           },
         ],
       };
@@ -9013,12 +9558,19 @@ export class ConnectServer {
               isError: true,
             };
           }
-          if (this.isToolDenied(tool.namespacedName)) return this.deniedToolRead(tool.namespacedName);
+          // The transient connect just fetched the live definition, so the
+          // verdict here is as final as the call gate's.
+          const verdict = this.toolVerdictOf(serverArg, tool.name, tool);
+          if (isRefusal(verdict)) {
+            this.ledgerBlockedToolRead(serverArg, tool.name, verdict);
+            return this.deniedToolRead(serverArg, tool, verdict);
+          }
           return {
             content: [
               {
                 type: "text",
-                text: formatReadToolOutput({ tool, server: serverConfig, loaded: false }),
+                text:
+                  formatReadToolOutput({ tool, server: serverConfig, loaded: false }) + this.confirmReadNote(verdict),
               },
             ],
           };
@@ -9120,6 +9672,7 @@ export class ConnectServer {
       // string that used to stand in for one could not run.
       const configured = this.config?.servers.find((s) => s.namespace === serverArg);
       const refusal = configured ? this.spawnGateRefusal(configured, "report its secrets") : null;
+      if (refusal && configured) this.ledgerSpawnRefusal(configured, "secrets");
       if (refusal) return { content: [{ type: "text", text: refusal }], isError: true };
       return {
         content: [
@@ -9249,6 +9802,22 @@ export class ConnectServer {
       // profile and then displays none of the policy it is enforcing --
       // exactly the surface the Profile.blockedTools doc comment points at.
       if (this.profile.blockedTools?.length) lines.push(`  block tools: ${this.profile.blockedTools.join(", ")}`);
+      // The other tool tiers, per server, from the ENFORCED policy so a rule
+      // that reached a server through its launch identity is shown where it
+      // applies. An allow-list is printed per declaring scope: a tool has to
+      // be on every one of them.
+      const toolPolicy = (enforced ?? this.profile).toolPolicy ?? {};
+      for (const namespace of Object.keys(toolPolicy).sort()) {
+        const p = toolPolicy[namespace];
+        for (const list of p.allowLists ?? []) {
+          lines.push(`  allow tools (${namespace}): ${list.join(", ") || "(nothing)"}`);
+        }
+        if (p.readOnly) lines.push(`  read-only: ${namespace} (only tools annotated readOnlyHint=true)`);
+        if (p.confirmDestructive) lines.push(`  confirm: ${namespace} (tools annotated destructiveHint=true)`);
+        if (p.confirmTools?.length) lines.push(`  confirm tools (${namespace}): ${p.confirmTools.join(", ")}`);
+      }
+      if (this.profile.confirmDestructive) lines.push("  confirm: every server (tools annotated destructiveHint=true)");
+      if (this.profile.confirmTools?.length) lines.push(`  confirm tools: ${this.profile.confirmTools.join(", ")}`);
       lines.push("");
     }
 
@@ -9273,11 +9842,12 @@ export class ConnectServer {
         // several KB of every health reply. The count stays exact, and a
         // blocked tool hidden by the cap is still counted in the tail so the
         // deny never goes unreported.
-        const label = (t: { name: string }): string =>
-          this.isToolDenied(`${namespace}_${t.name}`) ? `${t.name} [blocked]` : t.name;
+        const label = (t: { name: string }): string => `${t.name}${this.toolPolicyLabel(namespace, t.name)}`;
         const shownTools = conn.tools.slice(0, ConnectServer.DISCOVER_TOOL_NAME_CAP);
         const hiddenTools = conn.tools.slice(shownTools.length);
-        const hiddenBlocked = hiddenTools.filter((t) => this.isToolDenied(`${namespace}_${t.name}`)).length;
+        const hiddenBlocked = hiddenTools.filter(
+          (t) => this.toolPolicyLabel(namespace, t.name) === " [blocked]",
+        ).length;
         const moreTools =
           hiddenTools.length > 0
             ? ` (+${hiddenTools.length} more${hiddenBlocked > 0 ? `, ${hiddenBlocked} [blocked]` : ""})`
@@ -9482,8 +10052,21 @@ export class ConnectServer {
     // left: slicing the raw ranking let high-ranked blocked tools crowd every
     // usable match past the cutoff, dropping the activate pointer -- and at
     // the limit ceiling no `limit` could reach them.
-    const usableRanked = ranked.filter((h) => !this.isToolDenied(`${h.namespace}_${h.name}`));
-    const blockedRanked = ranked.filter((h) => this.isToolDenied(`${h.namespace}_${h.name}`));
+    //
+    // "Blocked" here is every tier that refuses outright -- the deny-list,
+    // an allow-list the tool is not on, a read-only server's write tool. A
+    // confirm-tier tool is usable (labelled `[confirm]`), and so is a tool
+    // whose verdict waits on annotations a dormant server has not sent yet.
+    const refused = (h: { namespace: string; name: string }): boolean =>
+      isRefusal(this.toolVerdictOf(h.namespace, h.name));
+    const usableRanked = ranked.filter((h) => !refused(h));
+    const blockedRanked = ranked.filter(refused);
+    // What the two "all blocked" sentences below name as the reason: the
+    // deny-list by its key when that is the whole story, the tool policy in
+    // general once an allow-list or read-only is among the reasons.
+    const blockedBy = blockedRanked.every((h) => this.toolVerdictOf(h.namespace, h.name).kind === "blocked")
+      ? 'the profile\'s "blockedTools" list'
+      : "the profile's tool policy";
     const usable = usableRanked.slice(0, cap);
     const blockedShown = blockedRanked.slice(0, cap - usable.length);
     const shownCount = usable.length + blockedShown.length;
@@ -9492,7 +10075,8 @@ export class ConnectServer {
       const connection = this.connections.get(hit.namespace);
       const live = connection?.status === "connected" ? connection.tools.find((t) => t.name === hit.name) : undefined;
       const bundled = unseen.bundled.includes(hit.namespace);
-      lines.push(`  ${hit.namespace}_${hit.name}${live ? " [loaded]" : bundled ? " [bundled list]" : ""}`);
+      const confirm = this.toolPolicyLabel(hit.namespace, hit.name);
+      lines.push(`  ${hit.namespace}_${hit.name}${live ? " [loaded]" : bundled ? " [bundled list]" : ""}${confirm}`);
       if (hit.description) lines.push(`    ${hit.description}`);
       if (live) {
         lines.push(`    input schema: ${JSON.stringify(live.inputSchema)}`);
@@ -9512,7 +10096,7 @@ export class ConnectServer {
       const hiddenBlocked = blockedRanked.length - blockedShown.length;
       const more =
         hiddenBlocked === hidden
-          ? `${hidden} more match, all blocked by the profile's "blockedTools" list`
+          ? `${hidden} more match, all blocked by ${blockedBy}`
           : hiddenBlocked > 0
             ? `${hidden} more match (${hiddenBlocked} of them blocked)`
             : `${hidden} more match`;
@@ -9535,7 +10119,7 @@ export class ConnectServer {
     lines.push(
       "",
       primary === undefined
-        ? 'Every match shown is blocked by the profile\'s "blockedTools" list.'
+        ? `Every match shown is blocked by ${blockedBy}.`
         : alsoTry.length > 0
           ? `To use one: mcp_connect_activate with server "${primary}" (or ${alsoTry.join(", ")}).`
           : `To use one: mcp_connect_activate with server "${primary}".`,
@@ -9791,6 +10375,9 @@ export class ConnectServer {
     // cancelled pipeline actually stops. Deliberately NOT the whole `ctx`:
     // see the step dispatch below for why exec withholds the progress half.
     signal?: AbortSignal,
+    // The 2026-07-28 round this exec runs as, when it has one: the only thing
+    // that can carry the pipeline's confirm-tier prompt there (confirmGate).
+    inputLeg?: InputLeg,
   ): Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }> {
     const validation = validateExecRequest(args);
     if (!validation.ok) {
@@ -9902,13 +10489,23 @@ export class ConnectServer {
       }
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i];
-        if (!this.isToolDenied(step.tool)) continue;
+        // Every tier that refuses outright, not the deny-list alone: an
+        // allow-list miss and a read-only server's write tool are just as
+        // knowable before step 0. A "pending" verdict (a dormant read-only
+        // server) is not a refusal yet; the step's own gate decides it.
+        const verdict = this.toolVerdictForWire(step.tool);
+        if (!isRefusal(verdict)) continue;
+        this.ledgerToolRefusal(step.tool, "exec", verdict);
         const key = stepBindingKey(step, i);
+        const route = this.toolRoutes.get(step.tool);
         return {
           content: [
             {
               type: "text",
-              text: `exec: step "${key}": tool "${step.tool}" is blocked by the "blockedTools" list in ${this.blockedToolsSource()}; no step ran.`,
+              text:
+                verdict.kind === "blocked" || !route
+                  ? `exec: step "${key}": tool "${step.tool}" is blocked by the "blockedTools" list in ${this.blockedToolsSource()}; no step ran.`
+                  : `exec: step "${key}": ${toolRefusalReason(this.profile, route.namespace, route.originalName, verdict)} No step ran.`,
             },
           ],
           isError: true,
@@ -10054,6 +10651,7 @@ export class ConnectServer {
       if (!serverConfig) continue;
       const gateRefusal = this.spawnGateRefusal(serverConfig, "activate");
       if (!gateRefusal) continue;
+      this.ledgerSpawnRefusal(serverConfig, "exec", route.originalName);
       const key = stepBindingKey(step, i);
       // Plain text, like all three siblings: the SHAPE is the phase marker.
       // The gate's own sentence is appended verbatim rather than reworded,
@@ -10180,6 +10778,41 @@ export class ConnectServer {
         },
       };
       return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
+    }
+
+    // The confirm tier, asked ONCE for the whole pipeline and before step 0:
+    // a question raised between two steps could only be refused after the
+    // earlier ones had already run. Every step whose need is knowable now is
+    // on the one prompt -- a connected server's destructiveHint tools, and
+    // any `confirmTools` match. A step whose need only appears mid-pipeline
+    // (its server loads at an earlier step) is refused at that step's own
+    // gate instead; `confirmed` is what tells the steps apart.
+    const confirmed = new Set<string>();
+    const confirmItems: ConfirmItem[] = [];
+    for (const step of steps) {
+      const route = this.toolRoutes.get(step.tool);
+      if (!route || confirmItems.some((c) => c.wire === step.tool)) continue;
+      const verdict = this.toolVerdictForWire(step.tool);
+      if (verdict.kind !== "confirm") continue;
+      confirmItems.push({
+        wire: step.tool,
+        namespace: route.namespace,
+        toolName: route.originalName,
+        why: verdict.why,
+      });
+    }
+    if (confirmItems.length > 0) {
+      const refusal = await this.confirmGate(confirmItems, { steps: args.steps }, inputLeg, true);
+      if (refusal) {
+        // Plain text with the `exec:` lead, like every preflight refusal.
+        return {
+          content: [
+            { type: "text", text: `exec: ${refusal.content[0]?.text ?? "confirmation refused."} No step ran.` },
+          ],
+          isError: true,
+        };
+      }
+      for (const item of confirmItems) confirmed.add(item.wire);
     }
 
     // Two views of every step's output. `bindings` is what later steps' $refs
@@ -10347,15 +10980,26 @@ export class ConnectServer {
         // could not see it. No-op when it is already pinned.
         pinNamespace(stepNs);
       }
-      const stepResult = await this.handleToolCall(
-        step.tool,
-        resolvedArgs,
-        { mcpReq: { signal } },
-        {
-          deferLearning: true,
-          deferIdleTracking: true,
-        },
-      );
+      let stepResult: Awaited<ReturnType<ConnectServer["handleToolCall"]>>;
+      try {
+        stepResult = await this.handleToolCall(
+          step.tool,
+          resolvedArgs,
+          { mcpReq: { signal } },
+          {
+            deferLearning: true,
+            deferIdleTracking: true,
+            confirmed,
+          },
+        );
+      } catch (err) {
+        // Every ordinary exit from this method settles idle tracking (and
+        // with it releases the pins). An unexpected throw must not be the
+        // one path that leaves them held for the rest of the session, which
+        // would make the reaper skip these namespaces forever.
+        await settleIdleTracking();
+        throw err;
+      }
 
       if (stepResult.isError) {
         const errText = stepResult.content?.[0]?.text ?? "unknown error";
@@ -10743,6 +11387,13 @@ export class ConnectServer {
     // debounce and write state.json AFTER the final flush above. In the CLI
     // process exit masks that; in an embedded or test host nothing does.
     this.persistenceReady = false;
+
+    // Let the call ledger finish what it has queued, briefly: the lines are
+    // already on their way, and a stuck disk must not hold up the exit.
+    await settledWithin(
+      Promise.resolve().then(() => this.ledger.flush()),
+      ConnectServer.LEDGER_FLUSH_MS,
+    );
 
     // Close the downstream face BEFORE the upstream teardown below: closing
     // it answers any open 2026-07-28 subscriptions/listen with its graceful
