@@ -99,7 +99,13 @@ import {
 } from "./client-config.js";
 import { scrubStoredGitUrl } from "./git-source.js";
 import { scrubForWarning } from "./health-score.js";
-import { deepEqualJson, describeEntryDiff, resolveInstallSite } from "./install-cmd.js";
+import {
+  moveCredentialsToVault,
+  type VaultMoveItem,
+  type VaultMoveOptions,
+  type VaultMoveResult,
+} from "./import-vault.js";
+import { deepEqualJson, describeEntryDiff, detectClients, resolveInstallSite, samePathKey } from "./install-cmd.js";
 import {
   blockedContainerFix,
   type ClientEnvValues,
@@ -126,11 +132,13 @@ import {
 import { createStreamWriter } from "./logger.js";
 import { userConfigDir } from "./paths.js";
 import { askYesNo, isInteractivePrompt, QUESTION_CANCELLED, questionOrEmpty } from "./readline-question.js";
+import { serverIdentity, sharedIdentity } from "./server-identity.js";
 import { displayArg, displaySafe } from "./trust-cmd.js";
 import { TRIAL_ENTRY_PREFIX } from "./try-cmd.js";
 import type { UpstreamServerConfig } from "./types.js";
 
 export const IMPORT_USAGE = `Usage: yaw-mcp import <client> [flags]
+       yaw-mcp import --all [flags]
 
   Read the MCP servers a client already has configured and add them to your
   local ~/.yaw-mcp/bundles.json, so yaw-mcp serves the servers you already had
@@ -138,17 +146,38 @@ export const IMPORT_USAGE = `Usage: yaw-mcp import <client> [flags]
 
   <client> is one of: ${clientChoices("import").join(", ")}.
 
+  --all imports from every client DETECTED on this machine (the ones
+  \`yaw-mcp install --list\` finds a config file for), each at its user scope,
+  as ONE plan. A server two clients define identically is imported once and
+  listed "also in: <client>". When two clients define the same server with
+  different settings, or different servers under one namespace, that is a
+  CONFLICT: the first client's copy is kept, the other is NOT imported, and
+  both are named on stderr -- nothing is merged. Other scopes that hold
+  servers are listed with the command that imports each. One client whose
+  file cannot be read does not stop the others; the run then exits 1.
+
   yaw-mcp's own entry is never imported, under any of its names. Each server's
   command, args, url, headers and env come across as they are -- an import that
   dropped the env would produce servers that cannot start -- so a credential
-  sitting in your client config lands in bundles.json (file mode 0600 on
-  macOS/Linux; on Windows only as private as your user profile's ACL). Move an
-  env credential into the vault afterwards with
-  \`yaw-mcp set <server> env.KEY --secret\`, which asks for the value again (a
-  no-echo prompt, or piped stdin), stores it, and replaces the plain value
-  with the \${secret:NAME} reference in one step. A header credential takes two:
-  \`yaw-mcp secrets set NAME\`, then put \${secret:NAME} in that server's
-  "headers" in bundles.json by hand.
+  sitting in your client config would land in bundles.json as plain text
+  (file mode 0600 on macOS/Linux; on Windows only as private as your user
+  profile's ACL). So before anything is written, the import OFFERS TO MOVE inline
+  credentials into the encrypted vault instead: an env value or header whose
+  name reads as a credential (TOKEN, API_KEY, Authorization, ...) or whose
+  value has the shape of an API key. Each one moved is stored as
+  <namespace>_<key> (lowercased) and the entry gets the \${secret:NAME}
+  reference -- a header keeps its scheme, "Bearer \${secret:NAME}". On a
+  terminal it asks (a bare Enter is NO); --yes moves them without asking,
+  --no-vault never does, and off a terminal with neither they stay plain and
+  the run says so. The vault passphrase comes from YAW_MCP_VAULT_PASSPHRASE or
+  a no-echo prompt, asked once. A name the vault already holds is never
+  replaced, and a value whose vault write fails stays plain. A reference
+  bundles.json already holds is kept: a second import does not write the
+  client's plain value back over it. Move one later with
+  \`yaw-mcp set <server> env.KEY --secret\` (or \`headers.NAME --secret\` for a
+  remote server), which asks for the value again (a no-echo prompt, or piped
+  stdin), stores it, and replaces the plain value with the reference in one
+  step.
 
   A server already in bundles.json is MERGED, with the client's copy winning,
   so the plan names every entry that would be replaced and shows the launch
@@ -180,6 +209,12 @@ export const IMPORT_USAGE = `Usage: yaw-mcp import <client> [flags]
   reach them.
 
 Flags:
+  --all                Import from every detected client instead of one. Takes
+                       no <client>, --scope or --project-dir.
+  --yes                Move inline credentials into the vault without asking.
+                       Answers that question only.
+  --no-vault           Never move a credential into the vault; import them as
+                       plain values without asking.
   --scope <s>          user | project | local, for clients that have more than
                        one config file. Defaults to the client's user scope.
   --project-dir <dir>  Project root for a project/workspace scope
@@ -204,6 +239,29 @@ export interface ImportCommandOptions {
   /** Overwrite every bundles.json entry the import would change, without
    *  asking -- the only way past that question off a TTY. */
   force?: boolean;
+  /** `--all`: import from every DETECTED client (install-cmd.ts's
+   *  detectClients) at its user scope, as one merged plan. No `clientId`. */
+  all?: boolean;
+  /** The vault offer's answer given up front: "yes" (`--yes`) moves every
+   *  inline credential into the vault without asking, "no" (`--no-vault`)
+   *  never moves one. Unset, a terminal run asks and a run off one moves
+   *  nothing and says so. See import-vault.ts. */
+  vault?: "yes" | "no";
+  /** The vault passphrase, handed to `secrets set` as its embedder/test
+   *  hook. The CLI parser never sets it: YAW_MCP_VAULT_PASSPHRASE or a
+   *  no-echo prompt does. */
+  passphrase?: string;
+  /** The environment the vault's AI-agent check reads (see
+   *  SecretsCommandOptions.env); process.env when absent. */
+  env?: NodeJS.ProcessEnv;
+  /** Set by `yaw-mcp init --json`: stdout is one JSON document, so no
+   *  question is asked (the vault offer is treated as off a terminal). */
+  quietPrompts?: boolean;
+  /** Set by `yaw-mcp init`, for `--all` only: leave the originals step out of
+   *  this run and hand it back as `pendingOriginals`, so init can run it
+   *  AFTER install has wired the clients (the removal is refused while a
+   *  client has no yaw-mcp entry). */
+  deferOriginals?: boolean;
   home?: string;
   cwd?: string;
   appData?: string;
@@ -298,6 +356,10 @@ interface ImportCandidate {
    *  when the merge would leave it as it is, or when the write could not be
    *  previewed -- and only a present one is asked about. */
   changes?: string[];
+  /** `env.KEY` / `headers.NAME` fields where bundles.json already holds a
+   *  `${secret:...}` reference and the client a plain value: the stored
+   *  reference was kept in `entry` (see previewCandidates). */
+  keptRefs?: string[];
 }
 
 /** A raw `env` / `headers` block from a client config, reduced to the
@@ -1076,6 +1138,8 @@ export function parseImportArgs(
   if (argv.length === 0) return { ok: false, error: IMPORT_USAGE };
   const opts: ImportCommandOptions = {};
   const positional: string[] = [];
+  let yes = false;
+  let noVault = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = (): string | undefined => argv[++i];
@@ -1111,6 +1175,18 @@ export function parseImportArgs(
       case "--force":
         opts.force = true;
         break;
+      case "--all":
+        opts.all = true;
+        break;
+      // The vault offer's two up-front answers. --yes answers THAT question
+      // only: the overwrite question keeps --force and the originals question
+      // keeps its own pair, so one flag never consents to three things.
+      case "--yes":
+        yes = true;
+        break;
+      case "--no-vault":
+        noVault = true;
+        break;
       case "-h":
       case "--help":
         return { ok: false, error: IMPORT_USAGE, help: true };
@@ -1127,6 +1203,35 @@ export function parseImportArgs(
       ok: false,
       error: `yaw-mcp import: --remove-originals and --keep-originals are opposites -- pass one.\n${IMPORT_USAGE}`,
     };
+  }
+  if (yes && noVault) {
+    return {
+      ok: false,
+      error: `yaw-mcp import: --yes and --no-vault are opposites -- pass one.\n${IMPORT_USAGE}`,
+    };
+  }
+  if (yes) opts.vault = "yes";
+  if (noVault) opts.vault = "no";
+  if (opts.all) {
+    // --all names its own clients and reads each at its user scope, so each of
+    // these would be accepted and dropped -- the class install refuses for
+    // `--all --scope`.
+    if (positional.length > 0) {
+      return { ok: false, error: `yaw-mcp import: --all does not take a client argument.\n${IMPORT_USAGE}` };
+    }
+    if (opts.scope !== undefined) {
+      return {
+        ok: false,
+        error: `yaw-mcp import: --all reads every detected client at its user scope and cannot honor --scope. Import the client you want at a specific scope individually.\n${IMPORT_USAGE}`,
+      };
+    }
+    if (opts.projectDir !== undefined) {
+      return {
+        ok: false,
+        error: `yaw-mcp import: --all reads every detected client at its user scope, so --project-dir would be dropped. Import a workspace file directly: \`yaw-mcp import <client> --scope project --project-dir <path>\`.\n${IMPORT_USAGE}`,
+      };
+    }
+    return { ok: true, options: opts };
   }
   if (positional.length !== 1) {
     return { ok: false, error: `yaw-mcp import: expected exactly one client.\n${IMPORT_USAGE}` };
@@ -1371,36 +1476,46 @@ function unremovableNote(outcome: string, file: string, unremovable: string[], l
   return `yaw-mcp import: ${outcome} from ${file}: ${unremovable.join("; ")}. Remove ${one ? "that entry" : "those entries"} by hand; ${label} would otherwise keep launching ${one ? "it" : "them"} alongside yaw-mcp.`;
 }
 
-export async function runImport(opts: ImportCommandOptions): Promise<ImportCommandResult> {
-  const out = opts.out ?? createStreamWriter(process.stdout);
-  const errOut = opts.err ?? createStreamWriter(process.stderr);
-  const print = (s = ""): void => out(`${s}\n`);
-  const printErr = (s: string): void => errOut(`${s}\n`);
+/** One client config, read for import: where it is, the container the
+ *  servers came out of, and every server in it sorted into "a candidate" or
+ *  one of the skip lists. What `yaw-mcp import <client>` reads once and
+ *  `import --all` reads once per detected client. */
+interface ImportSource {
+  site: ImportSite;
+  /** The one site the file was read at (`site.sites[0]`). */
+  targetSite: ConfigSite;
+  /** The whole FILE as read for the plan. */
+  view: ClientConfigView;
+  /** The server CONTAINER the candidates came out of. */
+  source: ClientConfigView;
+  /** The container address actually read -- a drive-case sibling included. */
+  sourcePath: string[];
+  candidates: ImportCandidate[];
+  skippedSelf: string[];
+  unusable: string[];
+  /** Servers refused over a `${...}` this importer cannot resolve, already
+   *  rendered as "  <key>: <spans>" lines. */
+  unresolvable: string[];
+  /** Where the spans of those servers sit, which picks the hand-add hints. */
+  unresolvedSites: Set<UnresolvedSite>;
+  /** Servers the target's `forImport` hook says cannot be imported at all
+   *  (`ImportView.skipReason`), already rendered as "  <key>: <reason>"
+   *  lines. */
+  notImportable: string[];
+}
 
-  const home = opts.home ?? homedir();
-  // %APPDATA% is chosen ONCE, from the CALLER's `home` and not the defaulted
-  // one above: resolveAppDataDir reads the ambient %APPDATA% only when no home
-  // was overridden, so handing it `home` made that branch unreachable and a
-  // box with %APPDATA% redirected away from <home>\AppData\Roaming was read at
-  // the home-derived path ("does not exist") while install wrote the real one.
-  const appData = resolveAppDataDir({ appData: opts.appData, home: opts.home });
-  const site = resolveInstallSite("import", { ...opts, home, appData }, printErr);
-  if (!site) return { exitCode: 2, written: [] };
+/** What reading one client config came to. Nothing is printed here: the two
+ *  non-`ok` outcomes carry the line their caller prints -- `failed` on stderr
+ *  (exit 1), `nothing` on stdout (exit 0). */
+type CollectedSource =
+  | { kind: "failed"; message: string }
+  | { kind: "nothing"; message: string }
+  | { kind: "ok"; source: ImportSource };
+
+/** Read the client config `site` names and sort its servers. Reads one file;
+ *  writes nothing and prints nothing. */
+async function collectImportSource(site: ImportSite, home: string): Promise<CollectedSource> {
   const { target, resolved } = site;
-
-  // bundles.json's own read diagnostics reach this command twice per candidate
-  // -- once from the plan's preview, once from the write. Printed once each,
-  // so a malformed `defaultRuntime` does not appear twelve times for a
-  // six-server import.
-  const reportedWarnings = new Set<string>();
-  const warnOnce = (w: string): void => {
-    if (reportedWarnings.has(w)) return;
-    reportedWarnings.add(w);
-    printErr(`warning: ${w}`);
-  };
-
-  print(`Source: ${target.label} (${site.scope})`);
-  print(`File:   ${displaySafe(resolved.absolute)}`);
 
   // The source file is read THROUGH THE CORE: one reader for every syntax,
   // the strictness the site declared, and the entries handed back by the
@@ -1409,8 +1524,10 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
   const view = await readClientConfigFile(targetSite, { transform: target.entry });
   const read = view.read;
   if (read.kind === "unreadable") {
-    printErr(`yaw-mcp import: cannot read ${displaySafe(resolved.absolute)}: ${read.message}`);
-    return { exitCode: 1, written: [] };
+    return {
+      kind: "failed",
+      message: `yaw-mcp import: cannot read ${displaySafe(resolved.absolute)}: ${read.message}`,
+    };
   }
   if (read.kind === "absent") {
     // `raw` is null for a file that is not there and the empty string for one
@@ -1423,12 +1540,13 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
     // client with no config file is the same expected state as one whose file
     // holds no server container, and exiting 1 for it failed a setup script
     // that imports from every client on the first one the user does not have.
-    print(
-      view.raw === null
-        ? `\nNothing to import: ${displaySafe(resolved.absolute)} does not exist -- ${target.label} has no MCP servers configured at this scope.`
-        : `\nNothing to import: ${displaySafe(resolved.absolute)} is empty -- ${target.label} has no MCP servers configured at this scope.`,
-    );
-    return { exitCode: 0, written: [] };
+    return {
+      kind: "nothing",
+      message:
+        view.raw === null
+          ? `\nNothing to import: ${displaySafe(resolved.absolute)} does not exist -- ${target.label} has no MCP servers configured at this scope.`
+          : `\nNothing to import: ${displaySafe(resolved.absolute)} is empty -- ${target.label} has no MCP servers configured at this scope.`,
+    };
   }
   // `read.syntax` is the adapter's own name for the file's language: "JSON"
   // for every JSON-family client, where both lines are byte-identical to the
@@ -1437,12 +1555,13 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
   // config.toml that does not parse is reported as TOML here, as in
   // readContainer above.
   if (read.kind === "malformed") {
-    printErr(
-      read.reason === "root"
-        ? `yaw-mcp import: ${displaySafe(resolved.absolute)} is not a ${read.syntax} object.`
-        : `yaw-mcp import: ${displaySafe(resolved.absolute)} is not valid ${read.syntax} (${read.detail}).`,
-    );
-    return { exitCode: 1, written: [] };
+    return {
+      kind: "failed",
+      message:
+        read.reason === "root"
+          ? `yaw-mcp import: ${displaySafe(resolved.absolute)} is not a ${read.syntax} object.`
+          : `yaw-mcp import: ${displaySafe(resolved.absolute)} is not valid ${read.syntax} (${read.detail}).`,
+    };
   }
 
   // The client's OWN container -- `mcpServers` for most clients, `servers` for
@@ -1478,8 +1597,10 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
     if (at.count() > 0) break;
   }
   if (source === null) {
-    print(`\nNothing to import: no "${resolved.containerPath.join(".")}" object in ${displaySafe(resolved.absolute)}.`);
-    return { exitCode: 0, written: [] };
+    return {
+      kind: "nothing",
+      message: `\nNothing to import: no "${resolved.containerPath.join(".")}" object in ${displaySafe(resolved.absolute)}.`,
+    };
   }
 
   // A row that declares `hooks.importVariables` has its `${...}` spans
@@ -1570,22 +1691,193 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
       plannedNamespace: built.entry.namespace as string,
     });
   }
-
-  /** Everything skipped, on stderr, in one place -- so a run whose candidate
-   *  list came out empty still says why. */
-  const reportSkips = (): void => {
-    if (unusable.length > 0) {
-      printErr(`Skipped (no command or url to launch): ${unusable.map(displayArg).join(", ")}`);
-    }
-    if (notImportable.length > 0) {
-      printErr(`Skipped (${target.label} says these cannot be imported):\n${notImportable.join("\n")}`);
-    }
-    if (unresolvable.length > 0) {
-      printErr(
-        `Skipped (${target.label} expands these variables itself and yaw-mcp does not, so the entry would launch with the literal text):\n${unresolvable.join("\n")}\n${unresolvedHint(unresolvedSites)}`,
-      );
-    }
+  return {
+    kind: "ok",
+    source: {
+      site,
+      targetSite,
+      view,
+      source,
+      sourcePath,
+      candidates,
+      skippedSelf,
+      unusable,
+      unresolvable,
+      unresolvedSites,
+      notImportable,
+    },
   };
+}
+
+/** Everything one source skipped, on stderr, in one place -- so a run whose
+ *  candidate list came out empty still says why. */
+function reportImportSkips(src: ImportSource, printErr: (s: string) => void): void {
+  const { unusable, notImportable, unresolvable, unresolvedSites } = src;
+  const { target } = src.site;
+  if (unusable.length > 0) {
+    printErr(`Skipped (no command or url to launch): ${unusable.map(displayArg).join(", ")}`);
+  }
+  if (notImportable.length > 0) {
+    printErr(`Skipped (${target.label} says these cannot be imported):\n${notImportable.join("\n")}`);
+  }
+  if (unresolvable.length > 0) {
+    printErr(
+      `Skipped (${target.label} expands these variables itself and yaw-mcp does not, so the entry would launch with the literal text):\n${unresolvable.join("\n")}\n${unresolvedHint(unresolvedSites)}`,
+    );
+  }
+}
+
+/**
+ * Preview each candidate's write against bundles.json as it is on disk, and
+ * record on the candidate what the plan needs: the namespace the file will
+ * hold, the launch it would replace, and what it would change. Returns the
+ * candidates whose write could not be previewed.
+ *
+ * ONE THING IS DECIDED HERE rather than reported: a stored value that is a
+ * vault reference is KEPT. Once a credential has been moved into the vault,
+ * bundles.json holds `${secret:NAME}` while the client config still holds the
+ * plain value (the originals stay unless the user removes them) -- so a second
+ * import of the same client would otherwise plan to write the plain value
+ * back over the reference, and ask about it. The client's copy winning is the
+ * rule for everything else; for this one field it would undo the move. The
+ * kept keys are recorded on the candidate (`keptRefs`) and named in the plan.
+ */
+async function previewCandidates(
+  candidates: readonly ImportCandidate[],
+  home: string,
+  warnOnce: (w: string) => void,
+): Promise<Set<ImportCandidate>> {
+  const unpreviewed = new Set<ImportCandidate>();
+  for (const c of candidates) {
+    try {
+      let preview = await previewUpsertUserBundle(c.entry, { home });
+      if (
+        preview.replaced &&
+        preview.namespace !== undefined &&
+        (await keepStoredSecretRefs(c, preview.namespace, home))
+      ) {
+        preview = await previewUpsertUserBundle(c.entry, { home });
+      }
+      for (const w of preview.warnings) warnOnce(w);
+      c.plannedNamespace = preview.namespace ?? c.namespace;
+      c.replacing = preview.replaced ? preview.replacing : undefined;
+      // Never throws, so a failed comparison cannot land this candidate in
+      // `unpreviewed` below.
+      if (preview.replaced) c.changes = (await storedEntryChanges(preview, home, warnOnce)) ?? undefined;
+    } catch (e) {
+      // A bundles.json that is present but unparseable. The write below throws
+      // the same error and reports it per candidate; the plan just falls back
+      // to the derived namespace rather than aborting a run that has not
+      // touched anything yet.
+      unpreviewed.add(c);
+      warnOnce(`could not preview the write against bundles.json: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return unpreviewed;
+}
+
+/** Where the stored entry under `namespace` holds a `${secret:...}` reference
+ *  and the candidate holds a plain value for the same env key or header, put
+ *  the stored reference into the candidate. True when anything was kept. */
+async function keepStoredSecretRefs(c: ImportCandidate, namespace: string, home: string): Promise<boolean> {
+  const stored = (await previewUpsertUserBundle({ namespace }, { home })).entry as Record<string, unknown>;
+  const kept: string[] = [];
+  for (const field of ["env", "headers"] as const) {
+    const mine = (c.entry as Record<string, unknown>)[field];
+    const theirs = stored[field];
+    if (!mine || typeof mine !== "object" || !theirs || typeof theirs !== "object") continue;
+    for (const [k, v] of Object.entries(mine as Record<string, unknown>)) {
+      const storedValue = (theirs as Record<string, unknown>)[k];
+      if (typeof storedValue !== "string" || !storedValue.includes("${secret:")) continue;
+      if (typeof v !== "string" || v.includes("${")) continue;
+      (mine as Record<string, string>)[k] = storedValue;
+      kept.push(`${field}.${k}`);
+    }
+  }
+  if (kept.length > 0) c.keptRefs = kept;
+  return kept.length > 0;
+}
+
+/** One server's lines in the "Servers to import" plan. `suffix` rides the
+ *  first line -- `import --all` names the client each server came from. */
+function printCandidatePlan(c: ImportCandidate, clientLabel: string, print: (s?: string) => void, suffix = ""): void {
+  print(`  ${displayArg(c.key)} -> ${c.plannedNamespace}${suffix}`);
+  print(`    ${renderLaunch(c.entry)}`);
+  if (c.inactive) {
+    print(
+      `    inactive: ${clientLabel} has it switched off, so it lands "isActive": false and does not load -- \`yaw-mcp enable ${c.plannedNamespace}\` turns it on`,
+    );
+  }
+  // Key NAMES only. A client config is where the credentials are, and this
+  // transcript goes on a terminal and into bug reports.
+  if (c.credentialKeys.length > 0) {
+    print(`    carries: ${c.credentialKeys.map(displayArg).join(", ")} (values copied, not shown)`);
+  }
+  if (c.keptRefs !== undefined) {
+    print(
+      `    keeps: ${c.keptRefs.map(displayArg).join(", ")} (bundles.json already holds the vault reference, so ${clientLabel}'s plain value is not copied over it)`,
+    );
+  }
+  // An imported entry carries no catalog slug, so upsertUserBundle's
+  // cross-slug refusal can never fire for it: EVERY match merges, with the
+  // client's copy winning. Naming what the write would overwrite -- and,
+  // below the plan, asking before a write that would change it -- is what
+  // stands between "adopt the servers I already had" and "replace the launch
+  // command of one of them", which is arbitrary command execution on the
+  // next activate.
+  if (c.replacing) {
+    print(`    REPLACES the "${c.plannedNamespace}" entry already in bundles.json:`);
+    print(`      was: ${renderLaunch(c.replacing)}`);
+  }
+}
+
+/** bundles.json's own read diagnostics reach an import twice per candidate --
+ *  once from the plan's preview, once from the write. Printed once each, so a
+ *  malformed `defaultRuntime` does not appear twelve times for a six-server
+ *  import. */
+function warnOnceThrough(printErr: (s: string) => void): (w: string) => void {
+  const reported = new Set<string>();
+  return (w: string): void => {
+    if (reported.has(w)) return;
+    reported.add(w);
+    printErr(`warning: ${w}`);
+  };
+}
+
+export async function runImport(opts: ImportCommandOptions): Promise<ImportCommandResult> {
+  if (opts.all) return runImportAll(opts);
+  const out = opts.out ?? createStreamWriter(process.stdout);
+  const errOut = opts.err ?? createStreamWriter(process.stderr);
+  const print = (s = ""): void => out(`${s}\n`);
+  const printErr = (s: string): void => errOut(`${s}\n`);
+
+  const home = opts.home ?? homedir();
+  // %APPDATA% is chosen ONCE, from the CALLER's `home` and not the defaulted
+  // one above: resolveAppDataDir reads the ambient %APPDATA% only when no home
+  // was overridden, so handing it `home` made that branch unreachable and a
+  // box with %APPDATA% redirected away from <home>\AppData\Roaming was read at
+  // the home-derived path ("does not exist") while install wrote the real one.
+  const appData = resolveAppDataDir({ appData: opts.appData, home: opts.home });
+  const site = resolveInstallSite("import", { ...opts, home, appData }, printErr);
+  if (!site) return { exitCode: 2, written: [] };
+  const { target, resolved } = site;
+  const warnOnce = warnOnceThrough(printErr);
+
+  print(`Source: ${target.label} (${site.scope})`);
+  print(`File:   ${displaySafe(resolved.absolute)}`);
+
+  const collected = await collectImportSource(site, home);
+  if (collected.kind === "failed") {
+    printErr(collected.message);
+    return { exitCode: 1, written: [] };
+  }
+  if (collected.kind === "nothing") {
+    print(collected.message);
+    return { exitCode: 0, written: [] };
+  }
+  const src = collected.source;
+  const { targetSite, view, source, sourcePath, candidates, skippedSelf, unusable, notImportable, unresolvable } = src;
+  const reportSkips = (): void => reportImportSkips(src, printErr);
 
   if (candidates.length === 0) {
     // "Beyond yaw-mcp's own entry" is true only when nothing else was skipped:
@@ -1610,25 +1902,7 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
   /** Candidates whose write could not be previewed. The real run's write of
    *  each throws the same error and skips it, so none of them is imported --
    *  which is what a dry run's removal preview needs to know. */
-  const unpreviewed = new Set<ImportCandidate>();
-  for (const c of candidates) {
-    try {
-      const preview = await previewUpsertUserBundle(c.entry, { home });
-      for (const w of preview.warnings) warnOnce(w);
-      c.plannedNamespace = preview.namespace ?? c.namespace;
-      c.replacing = preview.replaced ? preview.replacing : undefined;
-      // Never throws, so a failed comparison cannot land this candidate in
-      // `unpreviewed` below.
-      if (preview.replaced) c.changes = (await storedEntryChanges(preview, home, warnOnce)) ?? undefined;
-    } catch (e) {
-      // A bundles.json that is present but unparseable. The write below throws
-      // the same error and reports it per candidate; the plan just falls back
-      // to the derived namespace rather than aborting a run that has not
-      // touched anything yet.
-      unpreviewed.add(c);
-      warnOnce(`could not preview the write against bundles.json: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
+  const unpreviewed = await previewCandidates(candidates, home, warnOnce);
 
   // Two client keys can derive ONE namespace ("my-tool" and "My Tool" both
   // land on "mytool"), and the second write silently replaces the first. The
@@ -1647,31 +1921,7 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
 
   print("");
   print(`Servers to import (${candidates.length}):`);
-  for (const c of candidates) {
-    print(`  ${displayArg(c.key)} -> ${c.plannedNamespace}`);
-    print(`    ${renderLaunch(c.entry)}`);
-    if (c.inactive) {
-      print(
-        `    inactive: ${target.label} has it switched off, so it lands "isActive": false and does not load -- \`yaw-mcp enable ${c.plannedNamespace}\` turns it on`,
-      );
-    }
-    // Key NAMES only. A client config is where the credentials are, and this
-    // transcript goes on a terminal and into bug reports.
-    if (c.credentialKeys.length > 0) {
-      print(`    carries: ${c.credentialKeys.map(displayArg).join(", ")} (values copied, not shown)`);
-    }
-    // An imported entry carries no catalog slug, so upsertUserBundle's
-    // cross-slug refusal can never fire for it: EVERY match merges, with the
-    // client's copy winning. Naming what the write would overwrite -- and,
-    // below the plan, asking before a write that would change it -- is what
-    // stands between "adopt the servers I already had" and "replace the launch
-    // command of one of them", which is arbitrary command execution on the
-    // next activate.
-    if (c.replacing) {
-      print(`    REPLACES the "${c.plannedNamespace}" entry already in bundles.json:`);
-      print(`      was: ${renderLaunch(c.replacing)}`);
-    }
-  }
+  for (const c of candidates) printCandidatePlan(c, target.label, print);
   if (skippedSelf.length > 0) print(`\nSkipped yaw-mcp's own entries: ${skippedSelf.map(displayArg).join(", ")}`);
   reportSkips();
   // Named, never dropped in silence: the loader warns for both shapes and
@@ -1758,10 +2008,151 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
         }
       }
     }
+    // The vault offer, previewed by NAME: which values a real run would offer
+    // to move, and the reference each would become.
+    await moveCredentialsToVault(vaultItems(candidates), vaultOptions(opts, home), print, printErr);
     print("\n--- dry run: nothing was written ---");
     return { exitCode: 0, written: [] };
   }
 
+  const gate = await resolveBundleCollisions(changing, opts, home, print, printErr);
+  if ("exitCode" in gate) return { exitCode: gate.exitCode, written: [] };
+  const declined = gate.declined;
+  const toWrite = candidates.filter((c) => !declined.has(c));
+  if (toWrite.length === 0) {
+    print(
+      `\nNothing imported: every server was skipped, so bundles.json and ${displaySafe(resolved.absolute)} are unchanged.`,
+    );
+    return { exitCode: 0, written: [] };
+  }
+
+  // ----- the vault offer ---------------------------------------------------
+  //
+  // After every other question is answered and BEFORE the first write, so a
+  // moved credential never reaches bundles.json as a plain value at all. See
+  // import-vault.ts.
+  const vault = await moveCredentialsToVault(vaultItems(toWrite), vaultOptions(opts, home), print, printErr);
+  if (vault.exitCode !== 0) {
+    printErr("yaw-mcp import: Cancelled. Nothing was written.");
+    return { exitCode: vault.exitCode, written: [] };
+  }
+
+  const { written, results, updated } = await writeCandidates(toWrite, home, warnOnce, printErr);
+
+  // Only the LAST writer of a namespace is actually in bundles.json; an
+  // earlier candidate that landed on the same one was overwritten by it and is
+  // NOT imported, however cleanly its own upsert returned. Counting it anyway
+  // and then removing it from the client config deleted a working server from
+  // both sides at once -- gone from bundles.json (overwritten) and gone from
+  // the client (removed).
+  const owners = new Map<string, ImportedEntry>();
+  for (const r of results) owners.set(r.landed, r);
+  const imported = [...owners.values()];
+  const overwritten = results.filter((r) => owners.get(r.landed) !== r);
+
+  if (imported.length === 0) {
+    printErr("yaw-mcp import: nothing was imported.");
+    return { exitCode: 1, written };
+  }
+
+  print("");
+  print(
+    `Imported ${imported.length} server${imported.length === 1 ? "" : "s"} into ${displaySafe(written[0] ?? "bundles.json")}${updated > 0 ? ` (${updated} updated, ${imported.length - updated} added)` : ""}.`,
+  );
+  const inactive = imported.filter((r) => r.candidate.inactive);
+  if (inactive.length > 0) {
+    const one = inactive.length === 1;
+    print(
+      `Imported inactive, because ${target.label} has ${one ? "it" : "them"} switched off: ${inactive.map((r) => r.landed).join(", ")}. ${one ? "It does" : "They do"} not load until turned on with \`yaw-mcp enable <namespace>\`.`,
+    );
+  }
+  if (overwritten.length > 0) {
+    const lost = overwritten
+      .map((r) => {
+        const winner = owners.get(r.landed)?.candidate.key ?? "";
+        return `${displayArg(r.candidate.key)} -- "${r.landed}" went to ${displayArg(winner)}`;
+      })
+      .join(", ");
+    printErr(
+      `Not imported (another key that derives the same namespace overwrote it): ${lost}. Left in ${displaySafe(resolved.absolute)} so nothing is lost: rename one of them there and re-run, or add it by hand with \`yaw-mcp add\`.`,
+    );
+  }
+  printPlainCredentialHints(imported, print);
+
+  const originals = await handleOriginals(src, imported, opts, home, appData, print, printErr);
+  if (originals.wrote !== null) written.push(originals.wrote);
+  return { exitCode: originals.exitCode, written };
+}
+
+/** The vault step's view of a candidate list: each entry under the namespace
+ *  it will be stored as. */
+function vaultItems(candidates: readonly ImportCandidate[]): VaultMoveItem[] {
+  return candidates.map((c) => ({ namespace: c.plannedNamespace, entry: c.entry }));
+}
+
+/** The vault step's options, off an import's own. */
+function vaultOptions(opts: ImportCommandOptions, home: string): VaultMoveOptions {
+  return {
+    vault: opts.vault,
+    dryRun: opts.dryRun,
+    json: opts.quietPrompts,
+    home,
+    cwd: opts.cwd,
+    env: opts.env,
+    passphrase: opts.passphrase,
+    isTTY: opts.isTTY,
+    promptAnswer: opts.promptAnswer,
+    io: opts.io,
+  };
+}
+
+/** The key NAMES still holding a plain value after the vault step, and the
+ *  one command that moves each. A key whose value is now a `${secret:...}`
+ *  reference -- moved in this run, or kept from bundles.json -- is not named. */
+function printPlainCredentialHints(imported: readonly ImportedEntry[], print: (s?: string) => void): void {
+  // A local server's credentials are env keys and a remote server's are
+  // headers; `set` moves either into the vault in one step (it reads the value
+  // afresh from a prompt or stdin, never from the stored entry).
+  const isRemote = (r: ImportedEntry): boolean => r.candidate.entry.type === "remote";
+  const plain = (r: ImportedEntry): string[] => {
+    const map = (r.candidate.entry as Record<string, unknown>)[isRemote(r) ? "headers" : "env"] as
+      | Record<string, unknown>
+      | undefined;
+    return r.candidate.credentialKeys.filter((k) => {
+      const v = map?.[k];
+      return !(typeof v === "string" && v.includes("${secret:"));
+    });
+  };
+  const envKeys = [...new Set(imported.filter((r) => !isRemote(r)).flatMap(plain))];
+  const headerKeys = [...new Set(imported.filter(isRemote).flatMap(plain))];
+  if (envKeys.length > 0) {
+    print(
+      `Credentials came across as plain values: ${envKeys.map(displayArg).join(", ")}. Move each one into the vault with \`yaw-mcp set <server> env.KEY --secret\`, which asks for the value again (a no-echo prompt, or piped stdin), stores it, and replaces the plain value with the \${secret:NAME} reference in one step.`,
+    );
+  }
+  if (headerKeys.length > 0) {
+    print(
+      `Header credentials came across as plain values: ${headerKeys.map(displayArg).join(", ")}. Move each one into the vault with \`yaw-mcp set <server> headers.NAME --secret\`, which asks for the credential again (a no-echo prompt, or piped stdin), stores it, and replaces it with the \${secret:NAME} reference, keeping any scheme in front of it (Authorization: "Bearer \${secret:NAME}"; X-Api-Key and its kind take the bare \${secret:NAME}).`,
+    );
+  }
+}
+
+/** What the bundles.json overwrite question came to: the candidates answered
+ *  [s]kip, or the exit code of a run that stops here having written nothing. */
+type CollisionGate = { declined: Set<ImportCandidate> } | { exitCode: number };
+
+/**
+ * Ask about (or, under --force, announce) every entry bundles.json already
+ * holds that this import would change. Prints its own refusal, abort and
+ * cancel lines.
+ */
+async function resolveBundleCollisions(
+  changing: readonly ImportCandidate[],
+  opts: ImportCommandOptions,
+  home: string,
+  print: (s?: string) => void,
+  printErr: (s: string) => void,
+): Promise<CollisionGate> {
   // ----- entries bundles.json already holds that this import would change --
   //
   // Decided BEFORE the first write, so [a]bort, Ctrl+C and the off-TTY refusal
@@ -1795,18 +2186,18 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
             `${blocks.join("\n")}\n` +
             `  Re-run with --force to overwrite ${one ? "it" : "them"}, or --dry-run to preview.`,
         );
-        return { exitCode: 2, written: [] };
+        return { exitCode: 2 };
       }
       const asked = await askBundleCollisions(changing, bundlesFile, opts.io, opts.promptAnswer);
       if (asked === "abort") {
         printErr("yaw-mcp import: Aborted. Nothing was written.");
-        return { exitCode: 1, written: [] };
+        return { exitCode: 1 };
       }
       if (asked === "cancelled") {
         // Ctrl+C at the question: exit 130, the convention every other prompt
         // in the product follows.
         printErr("yaw-mcp import: Cancelled. Nothing was written.");
-        return { exitCode: 130, written: [] };
+        return { exitCode: 130 };
       }
       answers = asked;
     }
@@ -1829,14 +2220,17 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
       }
     }
   }
-  const toWrite = candidates.filter((c) => !declined.has(c));
-  if (toWrite.length === 0) {
-    print(
-      `\nNothing imported: every server was skipped, so bundles.json and ${displaySafe(resolved.absolute)} are unchanged.`,
-    );
-    return { exitCode: 0, written: [] };
-  }
+  return { declined };
+}
 
+/** Write each candidate to bundles.json, one upsert at a time. A candidate
+ *  whose write throws is reported and skipped, never fatal. */
+async function writeCandidates(
+  toWrite: readonly ImportCandidate[],
+  home: string,
+  warnOnce: (w: string) => void,
+  printErr: (s: string) => void,
+): Promise<{ written: string[]; results: ImportedEntry[]; updated: number }> {
   const written: string[] = [];
   const results: ImportedEntry[] = [];
   /** Namespaces THIS run has already written, so a collision is not counted as
@@ -1883,62 +2277,43 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
       printErr(`yaw-mcp import: skipped "${displayArg(c.key)}": ${e instanceof Error ? e.message : String(e)}`);
     }
   }
+  return { written, results, updated };
+}
 
-  // Only the LAST writer of a namespace is actually in bundles.json; an
-  // earlier candidate that landed on the same one was overwritten by it and is
-  // NOT imported, however cleanly its own upsert returned. Counting it anyway
-  // and then removing it from the client config deleted a working server from
-  // both sides at once -- gone from bundles.json (overwritten) and gone from
-  // the client (removed).
-  const owners = new Map<string, ImportedEntry>();
-  for (const r of results) owners.set(r.landed, r);
-  const imported = [...owners.values()];
-  const overwritten = results.filter((r) => owners.get(r.landed) !== r);
+/** What the originals step did to one client config. */
+interface OriginalsOutcome {
+  /** 0, or 130 for a Ctrl+C at the removal question. */
+  exitCode: number;
+  /** The client config path when it was rewritten, else null. */
+  wrote: string | null;
+  /** The keys taken out of it. */
+  removed: string[];
+}
 
-  if (imported.length === 0) {
-    printErr("yaw-mcp import: nothing was imported.");
-    return { exitCode: 1, written };
-  }
-
-  print("");
-  print(
-    `Imported ${imported.length} server${imported.length === 1 ? "" : "s"} into ${displaySafe(written[0] ?? "bundles.json")}${updated > 0 ? ` (${updated} updated, ${imported.length - updated} added)` : ""}.`,
-  );
-  const inactive = imported.filter((r) => r.candidate.inactive);
-  if (inactive.length > 0) {
-    const one = inactive.length === 1;
-    print(
-      `Imported inactive, because ${target.label} has ${one ? "it" : "them"} switched off: ${inactive.map((r) => r.landed).join(", ")}. ${one ? "It does" : "They do"} not load until turned on with \`yaw-mcp enable <namespace>\`.`,
-    );
-  }
-  if (overwritten.length > 0) {
-    const lost = overwritten
-      .map((r) => {
-        const winner = owners.get(r.landed)?.candidate.key ?? "";
-        return `${displayArg(r.candidate.key)} -- "${r.landed}" went to ${displayArg(winner)}`;
-      })
-      .join(", ");
-    printErr(
-      `Not imported (another key that derives the same namespace overwrote it): ${lost}. Left in ${displaySafe(resolved.absolute)} so nothing is lost: rename one of them there and re-run, or add it by hand with \`yaw-mcp add\`.`,
-    );
-  }
-  // A local server's credentials are env keys, which `set --secret` puts into
-  // the vault in one step (it reads the value afresh from a prompt or stdin,
-  // never from the stored entry). A remote server's are headers, and `set` has no
-  // header path, so those keep the two-step form and a hand edit.
-  const isRemote = (r: (typeof imported)[number]): boolean => r.candidate.entry.type === "remote";
-  const envKeys = [...new Set(imported.filter((r) => !isRemote(r)).flatMap((r) => r.candidate.credentialKeys))];
-  const headerKeys = [...new Set(imported.filter(isRemote).flatMap((r) => r.candidate.credentialKeys))];
-  if (envKeys.length > 0) {
-    print(
-      `Credentials came across as plain values: ${envKeys.map(displayArg).join(", ")}. Move each one into the vault with \`yaw-mcp set <server> env.KEY --secret\`, which asks for the value again (a no-echo prompt, or piped stdin), stores it, and replaces the plain value with the \${secret:NAME} reference in one step.`,
-    );
-  }
-  if (headerKeys.length > 0) {
-    print(
-      `Header credentials came across as plain values: ${headerKeys.map(displayArg).join(", ")}. Store each one with \`yaw-mcp secrets set NAME\`, then replace the credential in that server's "headers" in bundles.json with \${secret:NAME}, keeping any scheme in front of it (Authorization: "Bearer \${secret:NAME}"; X-Api-Key and its kind take the bare \${secret:NAME}).`,
-    );
-  }
+/**
+ * The originals step for ONE client config: say that the client still
+ * launches what was imported, then -- by flag, by question, or not at all --
+ * take the imported keys back out of it. `imported` is the candidates of THIS
+ * source that bundles.json now holds.
+ */
+async function handleOriginals(
+  src: ImportSource,
+  imported: readonly ImportedEntry[],
+  opts: ImportCommandOptions,
+  home: string,
+  appData: string,
+  print: (s?: string) => void,
+  printErr: (s: string) => void,
+  rereadWiring = false,
+): Promise<OriginalsOutcome> {
+  const { site, targetSite, source, sourcePath } = src;
+  const { target, resolved } = site;
+  const written: string[] = [];
+  const done = (exitCode: number, removed: string[] = []): OriginalsOutcome => ({
+    exitCode,
+    wrote: written[0] ?? null,
+    removed,
+  });
 
   // ----- the duplicate-run trap -----------------------------------------
   //
@@ -1963,17 +2338,29 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
 
   if (opts.keepOriginals) {
     print(`Left ${displaySafe(resolved.absolute)} alone (--keep-originals).`);
-    return { exitCode: 0, written };
+    return done(0);
   }
 
   // Where a yaw-mcp entry could be, across every scope of the client -- see
   // searchForBroker. With none, removing the originals is never right, and
   // the reason and the step to take are removalRefusal's.
-  const search = await searchForBroker(site, siteAt(targetSite, sourcePath), source, opts, home, appData);
+  //
+  // `source` is the plan's view, which is the file as the import read it. A
+  // DEFERRED step (`yaw-mcp init`, which wires the client in between the
+  // import and this) must not judge the wiring from it: the yaw-mcp entry
+  // install just wrote is not in those bytes, and the removal would be refused
+  // for the one reason the deferral exists to remove. So it reads the file
+  // again for the search -- the splice below re-reads it once more either way.
+  let wiringView = source;
+  if (rereadWiring) {
+    const now = await readClientConfigFile(siteAt(targetSite, sourcePath), { transform: target.entry });
+    if (now.read.kind === "ok") wiringView = now;
+  }
+  const search = await searchForBroker(site, siteAt(targetSite, sourcePath), wiringView, opts, home, appData);
   const wiredIn = search.wiredIn;
   if (!wiredIn) {
     printErr(`Not removing the originals: ${removalRefusal(search, target)}`);
-    return { exitCode: 0, written };
+    return done(0);
   }
   if (wiredIn !== search.searched[0]) {
     print(`Reached through the yaw-mcp entry in ${describeContainer(wiredIn)}.`);
@@ -1986,7 +2373,7 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
       printErr(
         `Left ${displaySafe(resolved.absolute)} alone -- there is no terminal to ask on. Re-run with --remove-originals to drop ${imported.length === 1 ? "that entry" : "those entries"}, or --keep-originals to stop being asked.`,
       );
-      return { exitCode: 0, written };
+      return done(0);
     }
     const answer = await askYesNo(
       opts,
@@ -1994,11 +2381,11 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
     );
     if (answer === QUESTION_CANCELLED) {
       printErr("yaw-mcp import: Cancelled. The servers were imported; the client config is unchanged.");
-      return { exitCode: 130, written };
+      return done(130);
     }
     if (answer !== "y" && answer !== "yes") {
       print(`Left ${displaySafe(resolved.absolute)} alone. Remove those entries by hand when you are ready.`);
-      return { exitCode: 0, written };
+      return done(0);
     }
   }
 
@@ -2017,7 +2404,7 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
     printErr(
       `yaw-mcp import: ${displaySafe(resolved.absolute)} changed while this was running and no longer reads as a config with those entries; nothing was removed from it. The servers are imported either way -- check the file and remove the entries by hand.`,
     );
-    return { exitCode: 0, written };
+    return done(0);
   }
   // The wiring was judged from the plan's view too, and the window that let
   // the client rewrite the entries let it drop the yaw-mcp entry as well --
@@ -2029,7 +2416,7 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
     printErr(
       `Not removing the originals: the yaw-mcp entry in ${describeContainer(wiredIn)} is no longer there -- ${removalRefusal(recheck, target)}`,
     );
-    return { exitCode: 0, written };
+    return done(0);
   }
   const still: string[] = [];
   const changedSince: string[] = [];
@@ -2064,7 +2451,7 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
     printErr(
       `yaw-mcp import: nothing was removed from ${displaySafe(resolved.absolute)}; it was left unchanged. The servers are imported either way.`,
     );
-    return { exitCode: 0, written };
+    return done(0);
   }
   try {
     await atomicWriteFile(resolved.absolute, terminateWithNewline(splice.next));
@@ -2072,11 +2459,545 @@ export async function runImport(opts: ImportCommandOptions): Promise<ImportComma
     printErr(
       `yaw-mcp import: could not write ${displaySafe(resolved.absolute)} (${(e as Error).message}). It was left unchanged; the servers are imported either way.`,
     );
-    return { exitCode: 0, written };
+    return done(0);
   }
   written.push(resolved.absolute);
   print(
     `Removed ${removed} entr${removed === 1 ? "y" : "ies"} from ${displaySafe(resolved.absolute)}. Restart ${target.label} so it picks up the change.`,
   );
-  return { exitCode: 0, written };
+  return done(0, splice.removed);
+}
+
+// ---------------------------------------------------------------------------
+// `yaw-mcp import --all`
+//
+// The single-client import, over every DETECTED client at once -- the same
+// reader (collectImportSource), the same preview, the same overwrite
+// question, the same write and the same originals step, with ONE thing added
+// between the reads and the plan: the merge. Two clients very often hold the
+// same server (the GitHub MCP in both Claude Code and Cursor), and importing
+// each client in turn would ask about the second copy as a "change" to the
+// first. So:
+//
+//   * a server two clients define IDENTICALLY is one plan line, "also in:
+//     <client>", and its original is each client's to remove;
+//   * the same server with DIFFERENT settings (another env key, another arg),
+//     or the same namespace on a DIFFERENT server, is a CONFLICT: the first
+//     client's copy is kept (clients are read in INSTALL_TARGETS order, so
+//     "first" is the same on every run), the other is NOT imported, and both
+//     are named in a block on stderr. Nothing is merged field by field: a
+//     server assembled from two clients' halves is one neither of them runs.
+//
+// "The same server" is server-identity.ts's answer (serverIdentity /
+// sharedIdentity), never a path or package comparison made here.
+//
+// User scope only, like `install --all`: a project or local scope belongs to
+// one directory, and a run that swept this directory's workspace file into
+// the user-global bundles.json would make it load everywhere. Other scopes
+// that hold servers are LISTED with the command that imports each.
+// ---------------------------------------------------------------------------
+
+/** One detected client, as `import --all` read it. */
+export interface ImportAllClient {
+  clientId: InstallClientId;
+  label: string;
+  scope: InstallScope;
+  /** The config file read (absolute), or "" when no path resolved. */
+  file: string;
+  /** "imported": at least one of its servers is in bundles.json now (or, in
+   *  a dry run, would be). "nothing": no server to import. "shared": it reads
+   *  the same file as an earlier client. "failed": unreadable or malformed. */
+  status: "imported" | "nothing" | "shared" | "failed";
+  /** Namespaces of its servers that bundles.json holds after the run. */
+  imported: string[];
+  /** How many of its servers were skipped (no launch, a client variable, the
+   *  client's own refusal) -- yaw-mcp's own entry not counted. */
+  skipped: number;
+}
+
+/** Two clients that disagree about one server. The first was kept. */
+export interface ImportConflict {
+  /** "same-server": one launch identity, different settings.
+   *  "same-namespace": one namespace, different servers. */
+  kind: "same-server" | "same-namespace";
+  namespace: string;
+  kept: { clientId: InstallClientId; key: string };
+  dropped: { clientId: InstallClientId; key: string };
+  /** What differs, by FIELD NAME only (`env.API_KEY`, `args`). */
+  differs: string[];
+}
+
+/** The originals step of one client, handed back un-run (`deferOriginals`). */
+export interface PendingOriginals {
+  clientId: InstallClientId;
+  label: string;
+  file: string;
+  /** The client-config keys that were imported from it. */
+  keys: string[];
+  /** Run the step now, with single-client semantics. */
+  remove: (opts: ImportCommandOptions) => Promise<{ exitCode: number; wrote: string | null; removed: string[] }>;
+}
+
+export interface ImportAllResult extends ImportCommandResult {
+  /** Every detected client id, in the order read. */
+  detected: InstallClientId[];
+  clients: ImportAllClient[];
+  /** The servers bundles.json holds because of this run (in a dry run: would
+   *  hold), each with the client its copy came from. */
+  servers: Array<{ namespace: string; key: string; clientId: InstallClientId; action: "added" | "updated" }>;
+  conflicts: ImportConflict[];
+  /** Credentials moved into the vault -- names only. */
+  secretsMoved: VaultMoveResult["moved"];
+  /** Inline credentials left as plain values -- names only. */
+  secretsUnmoved: VaultMoveResult["unmoved"];
+  originalsRemoved: Array<{ clientId: InstallClientId; file: string; keys: string[] }>;
+  /** Set only under `deferOriginals`. */
+  pendingOriginals: PendingOriginals[];
+  /** The launch of each server in `servers`, by namespace -- what
+   *  fallback-tools.ts identifies a known server from. Kept apart from
+   *  `servers` so it never rides into a JSON report: args can hold a
+   *  credential. */
+  launches: Map<string, { command?: string; args?: string[] }>;
+  /** True when the USER ended the run before anything was written: [a]bort
+   *  or Ctrl+C at a question. (The off-terminal refusal, exit 2, is not
+   *  that -- nobody said stop.) */
+  stopped?: boolean;
+}
+
+/** An entry less the three fields that say what it is CALLED rather than what
+ *  it runs: two clients naming one server differently still hold one server. */
+function comparableEntry(entry: Partial<UpstreamServerConfig>): Record<string, unknown> {
+  const { id: _id, name: _name, namespace: _namespace, ...rest } = entry as Record<string, unknown>;
+  return rest;
+}
+
+/** What differs between two entries, by field NAME: `env.KEY` / `headers.NAME`
+ *  for a differing map key, the bare field otherwise. Never a value -- the
+ *  usual difference between two clients' copies is a credential. */
+function entryDiffFields(a: Partial<UpstreamServerConfig>, b: Partial<UpstreamServerConfig>): string[] {
+  const left = comparableEntry(a);
+  const right = comparableEntry(b);
+  const isMap = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const out: string[] = [];
+  for (const field of [...new Set([...Object.keys(left), ...Object.keys(right)])].sort()) {
+    const l = left[field];
+    const r = right[field];
+    if (deepEqualJson(l, r)) continue;
+    if ((field === "env" || field === "headers") && isMap(l ?? {}) && isMap(r ?? {})) {
+      const lm = (l ?? {}) as Record<string, unknown>;
+      const rm = (r ?? {}) as Record<string, unknown>;
+      for (const k of [...new Set([...Object.keys(lm), ...Object.keys(rm)])].sort()) {
+        if (!deepEqualJson(lm[k], rm[k])) out.push(`${field}.${k}`);
+      }
+      continue;
+    }
+    out.push(field);
+  }
+  return out;
+}
+
+export async function runImportAll(opts: ImportCommandOptions): Promise<ImportAllResult> {
+  const out = opts.out ?? createStreamWriter(process.stdout);
+  const errOut = opts.err ?? createStreamWriter(process.stderr);
+  const print = (s = ""): void => out(`${s}\n`);
+  const printErr = (s: string): void => errOut(`${s}\n`);
+  const home = opts.home ?? homedir();
+  const appData = resolveAppDataDir({ appData: opts.appData, home: opts.home });
+  const warnOnce = warnOnceThrough(printErr);
+
+  const result: ImportAllResult = {
+    exitCode: 0,
+    written: [],
+    detected: [],
+    clients: [],
+    servers: [],
+    conflicts: [],
+    secretsMoved: [],
+    secretsUnmoved: [],
+    originalsRemoved: [],
+    pendingOriginals: [],
+    launches: new Map(),
+  };
+
+  // ----- detect -----------------------------------------------------------
+  const detected = await detectClients({ ...opts, projectDir: undefined });
+  result.detected = detected.clientIds;
+  if (detected.clientIds.length === 0) {
+    print(
+      "No MCP clients detected: none of the supported clients has a config file on this machine (`yaw-mcp install --list` shows where each was looked for).",
+    );
+    print("Nothing to import.");
+    return result;
+  }
+
+  // ----- read each client's user scope --------------------------------------
+  const sources: ImportSource[] = [];
+  /** The client row behind each source, for the per-client report. */
+  const rowOf = new Map<ImportSource, ImportAllClient>();
+  /** file + container address -> the label of the client that read it first. */
+  const readBy = new Map<string, string>();
+  let anyFailed = false;
+  const n = detected.clientIds.length;
+  print(`Detected ${n} client${n === 1 ? "" : "s"}; reading each one's user-scope config:`);
+  for (const clientId of detected.clientIds) {
+    const siteErrs: string[] = [];
+    const site = resolveInstallSite(
+      "import",
+      { ...opts, clientId, scope: "user", projectDir: undefined, home, appData },
+      (s) => siteErrs.push(s),
+    );
+    if (!site) {
+      anyFailed = true;
+      printErr(siteErrs.join("\n"));
+      result.clients.push({
+        clientId,
+        label: clientId,
+        scope: "user",
+        file: "",
+        status: "failed",
+        imported: [],
+        skipped: 0,
+      });
+      continue;
+    }
+    const label = site.target.label;
+    const file = site.resolved.absolute;
+    const row: ImportAllClient = {
+      clientId,
+      label,
+      scope: site.scope,
+      file,
+      status: "nothing",
+      imported: [],
+      skipped: 0,
+    };
+    result.clients.push(row);
+    const collected = await collectImportSource(site, home);
+    if (collected.kind === "failed") {
+      anyFailed = true;
+      row.status = "failed";
+      print(`  ${label}: ${displaySafe(file)} -- could not be read (see below)`);
+      printErr(collected.message);
+      continue;
+    }
+    if (collected.kind === "nothing") {
+      print(`  ${label}: ${collected.message.trim().replace(/^Nothing to import: /, "nothing to import -- ")}`);
+      continue;
+    }
+    const src = collected.source;
+    const address = `${samePathKey(file)}\u0000${src.sourcePath.join("\u0001")}`;
+    const first = readBy.get(address);
+    if (first !== undefined) {
+      // Two rows that read ONE server list. Reading it twice would import
+      // every server once and then report it as a duplicate of itself.
+      row.status = "shared";
+      print(`  ${label}: reads the same server list as ${first} (${displaySafe(file)}), so it is not read twice`);
+      continue;
+    }
+    readBy.set(address, label);
+    row.skipped = src.unusable.length + src.notImportable.length + src.unresolvable.length;
+    const count = src.candidates.length;
+    print(`  ${label}: ${displaySafe(file)} -- ${count} server${count === 1 ? "" : "s"}`);
+    sources.push(src);
+    rowOf.set(src, row);
+  }
+
+  // ----- the scopes this run does not read ----------------------------------
+  const otherScopes: string[] = [];
+  for (const p of detected.probes) {
+    if (p.scope === "user" || p.unavailable || !p.exists) continue;
+    const others = p.containerEntries - (p.hasMcpEntry ? 1 : 0) - (p.hasLegacyEntry ? 1 : 0);
+    if (others <= 0) continue;
+    const line = `  yaw-mcp import ${p.clientId} --scope ${p.scope}    (${displaySafe(p.path)})`;
+    if (!otherScopes.includes(line)) otherScopes.push(line);
+  }
+  if (otherScopes.length > 0) {
+    print("");
+    print(
+      "Not read: `import --all` takes each client's user scope only, and these other scopes hold servers too. Import one with:",
+    );
+    for (const line of otherScopes) print(line);
+  }
+
+  /** Everything each source skipped, under the client's name. */
+  const reportAllSkips = (): void => {
+    for (const src of sources) {
+      const label = src.site.target.label;
+      if (src.skippedSelf.length > 0) {
+        print(`\nSkipped yaw-mcp's own entries in ${label}: ${src.skippedSelf.map(displayArg).join(", ")}`);
+      }
+      if (src.unusable.length + src.notImportable.length + src.unresolvable.length > 0) {
+        printErr(`${label} (${displaySafe(src.site.resolved.absolute)}):`);
+        reportImportSkips(src, printErr);
+      }
+      for (const c of src.candidates) {
+        for (const note of c.discarded) printErr(`warning: ${displaySafe(src.site.resolved.absolute)}: ${note}`);
+      }
+    }
+  };
+
+  // ----- merge ---------------------------------------------------------------
+  interface Kept {
+    c: ImportCandidate;
+    src: ImportSource;
+    alsoIn: ImportSource[];
+  }
+  const kept: Kept[] = [];
+  /** A candidate identical to an earlier client's -> that earlier candidate. */
+  const sameAs = new Map<ImportCandidate, ImportCandidate>();
+  for (const src of sources) {
+    for (const c of src.candidates) {
+      // Only against OTHER clients' servers: two keys in one file are that
+      // file's own business, and the namespace-collision warning below covers
+      // them exactly as a single-client import does.
+      const others = kept.filter((k) => k.src !== src);
+      const mine = comparableEntry(c.entry);
+      const duplicate = others.find((k) => deepEqualJson(comparableEntry(k.c.entry), mine));
+      if (duplicate) {
+        if (!duplicate.alsoIn.includes(src)) duplicate.alsoIn.push(src);
+        sameAs.set(c, duplicate.c);
+        continue;
+      }
+      const identity = serverIdentity(c.entry);
+      const sameServer = others.find((k) => sharedIdentity(serverIdentity(k.c.entry), identity) !== null);
+      const clash = sameServer ?? others.find((k) => k.c.namespace === c.namespace);
+      if (clash) {
+        result.conflicts.push({
+          kind: sameServer ? "same-server" : "same-namespace",
+          namespace: clash.c.namespace,
+          kept: { clientId: clash.src.site.target.clientId, key: clash.c.key },
+          dropped: { clientId: src.site.target.clientId, key: c.key },
+          differs: entryDiffFields(clash.c.entry, c.entry),
+        });
+        continue;
+      }
+      kept.push({ c, src, alsoIn: [] });
+    }
+  }
+  const labelOf = (clientId: InstallClientId): string =>
+    result.clients.find((r) => r.clientId === clientId)?.label ?? clientId;
+  const reportConflicts = (): void => {
+    if (result.conflicts.length === 0) return;
+    const lines = result.conflicts.map((x) => {
+      const why =
+        x.kind === "same-server"
+          ? `the same server with different settings (${x.differs.map(displayArg).join(", ") || "see both files"})`
+          : `a different server under the same namespace (${x.differs.map(displayArg).join(", ") || "see both files"})`;
+      return `  "${displaySafe(x.namespace)}": kept ${labelOf(x.kept.clientId)}'s ${displayArg(x.kept.key)}; ${labelOf(x.dropped.clientId)}'s ${displayArg(x.dropped.key)} is NOT imported -- ${why}`;
+    });
+    printErr(
+      `Conflicts (${result.conflicts.length}) -- two clients define one server differently. The first client's copy is kept, the other is NOT imported, and nothing is merged:\n${lines.join("\n")}\n` +
+        "  To take the other copy instead, import that client on its own (`yaw-mcp import <client>`): it shows what would change and asks first.",
+    );
+  };
+
+  const candidates = kept.map((k) => k.c);
+  if (candidates.length === 0) {
+    const skippedAny = sources.some((s) => s.unusable.length + s.notImportable.length + s.unresolvable.length > 0);
+    print(
+      skippedAny
+        ? "\nNothing imported: every server found was skipped (see the reasons below)."
+        : "\nNothing to import: none of those clients has a server beyond yaw-mcp's own entry.",
+    );
+    reportAllSkips();
+    result.exitCode = anyFailed ? 1 : 0;
+    return result;
+  }
+
+  const unpreviewed = await previewCandidates(candidates, home, warnOnce);
+  const byNamespace = new Map<string, Kept[]>();
+  for (const k of kept) byNamespace.set(k.c.plannedNamespace, [...(byNamespace.get(k.c.plannedNamespace) ?? []), k]);
+
+  print("");
+  print(`Servers to import (${candidates.length}):`);
+  for (const k of kept) {
+    const from = `from ${k.src.site.target.label}`;
+    const also = k.alsoIn.length > 0 ? `; also in: ${k.alsoIn.map((s) => s.site.target.label).join(", ")}` : "";
+    printCandidatePlan(k.c, k.src.site.target.label, print, `   (${from}${also})`);
+  }
+  reportAllSkips();
+  for (const [ns, group] of byNamespace) {
+    if (group.length < 2) continue;
+    printErr(
+      `warning: namespace collision -- ${group.map((k) => `${displayArg(k.c.key)} (${k.src.site.target.label})`).join(" and ")} both derive "${ns}", so only the last one imported keeps that namespace. Rename one in its client config and re-run, or edit the namespace in bundles.json.`,
+    );
+  }
+  reportConflicts();
+
+  const changing = candidates.filter((c) => c.changes !== undefined);
+  const srcOf = new Map(kept.map((k) => [k.c, k.src] as const));
+  const planServers = (list: readonly ImportCandidate[], landed: (c: ImportCandidate) => string): void => {
+    result.servers = list.map((c) => ({
+      namespace: landed(c),
+      key: c.key,
+      clientId: (srcOf.get(c) as ImportSource).site.target.clientId,
+      action: c.replacing !== undefined ? "updated" : "added",
+    }));
+    result.launches = new Map(list.map((c) => [landed(c), { command: c.entry.command, args: c.entry.args }] as const));
+  };
+
+  if (opts.dryRun) {
+    if (changing.length > 0) print("");
+    for (const c of changing) {
+      const how = opts.force ? "--force" : "a real run asks first, and off a terminal needs --force";
+      print(`Would overwrite the "${displaySafe(c.plannedNamespace)}" entry in bundles.json (${how}):`);
+      for (const d of c.changes ?? []) print(`  ${d}`);
+    }
+    const vault = await moveCredentialsToVault(vaultItems(candidates), vaultOptions(opts, home), print, printErr);
+    result.secretsMoved = vault.wouldOffer;
+    // The last candidate PLANNED onto each namespace, less any whose write
+    // could not be previewed -- the single-client dry run's own prediction.
+    const planned = new Map<string, ImportCandidate>();
+    for (const c of candidates) if (!unpreviewed.has(c)) planned.set(c.plannedNamespace, c);
+    planServers([...planned.values()], (c) => c.plannedNamespace);
+    for (const src of sources) {
+      const row = rowOf.get(src) as ImportAllClient;
+      const mine = src.candidates.filter((c) => {
+        const rep = sameAs.get(c) ?? c;
+        return planned.get(rep.plannedNamespace) === rep;
+      });
+      row.imported = mine.map((c) => (sameAs.get(c) ?? c).plannedNamespace);
+      if (mine.length === 0) continue;
+      row.status = "imported";
+      if (opts.deferOriginals) {
+        // Named for the caller's preview; a dry run removes nothing.
+        result.pendingOriginals.push({
+          clientId: src.site.target.clientId,
+          label: src.site.target.label,
+          file: src.site.resolved.absolute,
+          keys: mine.map((c) => c.key),
+          remove: async () => ({ exitCode: 0, wrote: null, removed: [] }),
+        });
+      }
+    }
+    if (opts.removeOriginals && !opts.keepOriginals) {
+      print(
+        "\n--remove-originals is previewed one client at a time: `yaw-mcp import <client> --dry-run --remove-originals` names every key it would take out.",
+      );
+    }
+    // A caller that runs more phases after this one (`yaw-mcp init`) closes
+    // the dry run itself; this line mid-transcript would read as the end.
+    if (!opts.deferOriginals) print("\n--- dry run: nothing was written ---");
+    result.exitCode = anyFailed ? 1 : 0;
+    return result;
+  }
+
+  const gate = await resolveBundleCollisions(changing, opts, home, print, printErr);
+  if ("exitCode" in gate) {
+    result.exitCode = gate.exitCode;
+    result.stopped = gate.exitCode !== 2;
+    return result;
+  }
+  const toWrite = candidates.filter((c) => !gate.declined.has(c));
+  if (toWrite.length === 0) {
+    print("\nNothing imported: every server was skipped, so bundles.json and the client configs are unchanged.");
+    result.exitCode = anyFailed ? 1 : 0;
+    return result;
+  }
+
+  const vault = await moveCredentialsToVault(vaultItems(toWrite), vaultOptions(opts, home), print, printErr);
+  if (vault.exitCode !== 0) {
+    printErr("yaw-mcp import: Cancelled. Nothing was written.");
+    result.exitCode = vault.exitCode;
+    result.stopped = true;
+    return result;
+  }
+  result.secretsMoved = vault.moved;
+  result.secretsUnmoved = vault.unmoved;
+
+  const { written, results, updated } = await writeCandidates(toWrite, home, warnOnce, printErr);
+  result.written = written;
+  // The last writer of a namespace owns it -- see runImport.
+  const owners = new Map<string, ImportedEntry>();
+  for (const r of results) owners.set(r.landed, r);
+  const imported = [...owners.values()];
+  const overwritten = results.filter((r) => owners.get(r.landed) !== r);
+  if (imported.length === 0) {
+    printErr("yaw-mcp import: nothing was imported.");
+    result.exitCode = 1;
+    return result;
+  }
+  const landedOf = new Map(imported.map((r) => [r.candidate, r.landed] as const));
+  planServers(
+    imported.map((r) => r.candidate),
+    (c) => landedOf.get(c) as string,
+  );
+
+  print("");
+  print(
+    `Imported ${imported.length} server${imported.length === 1 ? "" : "s"} into ${displaySafe(written[0] ?? "bundles.json")}${updated > 0 ? ` (${updated} updated, ${imported.length - updated} added)` : ""}.`,
+  );
+  const inactive = imported.filter((r) => r.candidate.inactive);
+  if (inactive.length > 0) {
+    const one = inactive.length === 1;
+    print(
+      `Imported inactive, because the client has ${one ? "it" : "them"} switched off: ${inactive.map((r) => r.landed).join(", ")}. ${one ? "It does" : "They do"} not load until turned on with \`yaw-mcp enable <namespace>\`.`,
+    );
+  }
+  if (overwritten.length > 0) {
+    const lost = overwritten
+      .map((r) => {
+        const winner = owners.get(r.landed)?.candidate.key ?? "";
+        return `${displayArg(r.candidate.key)} -- "${r.landed}" went to ${displayArg(winner)}`;
+      })
+      .join(", ");
+    printErr(
+      `Not imported (another key that derives the same namespace overwrote it): ${lost}. Left in its client config so nothing is lost: rename one of them there and re-run, or add it by hand with \`yaw-mcp add\`.`,
+    );
+  }
+  printPlainCredentialHints(imported, print);
+
+  // ----- the originals, one client at a time ---------------------------------
+  //
+  // Each client's own keys, with single-client semantics: an identical copy
+  // that was folded into another client's plan line is still THAT client's
+  // original, and it launches it just the same.
+  for (const src of sources) {
+    const row = rowOf.get(src) as ImportAllClient;
+    const mine: ImportedEntry[] = [];
+    for (const c of src.candidates) {
+      const landed = landedOf.get(sameAs.get(c) ?? c);
+      if (landed !== undefined) mine.push({ candidate: c, landed });
+    }
+    row.imported = mine.map((r) => r.landed);
+    if (mine.length === 0) continue;
+    row.status = "imported";
+    const { target, resolved } = src.site;
+    const run = (o: ImportCommandOptions, p: (s?: string) => void, pe: (s: string) => void, deferred = false) =>
+      handleOriginals(src, mine, o, home, appData, p, pe, deferred);
+    if (opts.deferOriginals) {
+      result.pendingOriginals.push({
+        clientId: target.clientId,
+        label: target.label,
+        file: resolved.absolute,
+        keys: mine.map((r) => r.candidate.key),
+        remove: (o) => {
+          const o2 = o.out ?? createStreamWriter(process.stdout);
+          const e2 = o.err ?? createStreamWriter(process.stderr);
+          return run(
+            o,
+            (s = "") => o2(`${s}\n`),
+            (s) => e2(`${s}\n`),
+            true,
+          );
+        },
+      });
+      continue;
+    }
+    print("");
+    print(`-- ${target.label} --`);
+    const outcome = await run(opts, print, printErr);
+    if (outcome.wrote !== null) {
+      result.written.push(outcome.wrote);
+      result.originalsRemoved.push({ clientId: target.clientId, file: outcome.wrote, keys: outcome.removed });
+    }
+    if (outcome.exitCode !== 0) {
+      // Ctrl+C at a client's removal question ends the run there, as it ends
+      // an `install --all`: the clients after it are not asked.
+      result.exitCode = outcome.exitCode;
+      return result;
+    }
+  }
+  result.exitCode = anyFailed ? 1 : 0;
+  return result;
 }

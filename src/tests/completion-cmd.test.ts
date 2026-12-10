@@ -29,6 +29,7 @@ import { parseDoctorArgs } from "../doctor-cmd.js";
 import { parseFoundryArgs } from "../foundry-cmd.js";
 import { parseHealArgs } from "../heal-cmd.js";
 import { parseImportArgs } from "../import-cmd.js";
+import { parseInitArgs } from "../init-cmd.js";
 import { parseInstallArgs, parseUninstallArgs } from "../install-cmd.js";
 import { parseAddArgs, parseListArgs, parseRemoveArgs } from "../local-add-cmd.js";
 import { parseSetArgs, parseToggleArgs } from "../local-set-cmd.js";
@@ -538,6 +539,7 @@ const FLAG_PARSERS: Record<string, (argv: string[]) => ProbeResult> = {
   uninstall: parseUninstallArgs,
   add: parseAddArgs,
   import: parseImportArgs,
+  init: parseInitArgs,
   remove: parseRemoveArgs,
   call: parseCallArgs,
   search: parseSearchArgs,
@@ -594,6 +596,7 @@ const PARSER_SOURCES = [
   "foundry-cmd.ts",
   "heal-cmd.ts",
   "import-cmd.ts",
+  "init-cmd.ts",
   "install-cmd.ts",
   "local-add-cmd.ts",
   "local-set-cmd.ts",
