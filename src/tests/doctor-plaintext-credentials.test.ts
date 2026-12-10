@@ -315,11 +315,12 @@ describe("SECRET VAULT -- plaintext credentials", () => {
     expect(txt).toContain("      yaw-mcp secrets set tailscale\n");
   });
 
-  // `yaw-mcp set` / `yaw-mcp add` edit only the user-global bundles.json
+  // A bare `yaw-mcp set` / `yaw-mcp add` edits the user-global bundles.json
   // (local-set-cmd.ts), but an approved PROJECT bundles.json wins the load.
-  // `set` never creates an entry, so suggesting it for a project server either
-  // failed ("no server named ...") or edited a same-namespace entry in the
-  // global file; either way the plaintext the project file sends stayed put.
+  // A bare `set` for a project server either failed ("no server named ...")
+  // or edited a same-namespace entry in the global file; either way the
+  // plaintext the project file sends stayed put. So every command printed for
+  // a project file's entry carries --project.
   it("names the user-global file and offers set commands when that is the file loaded", async () => {
     writeBundles([tailscale({ TAILSCALE_API_KEY: TS_KEY })]);
     const { txt } = await text();
@@ -331,7 +332,7 @@ describe("SECRET VAULT -- plaintext credentials", () => {
     expect(parsed.vault.bundlesUserGlobal).toBe(true);
   });
 
-  it("names an approved PROJECT file and suggests a hand edit of it, never `set` or `add`", async () => {
+  it("names an approved PROJECT file, and every command it offers carries --project", async () => {
     const projectPath = join(cwd, ".yaw-mcp", "bundles.json");
     mkdirSync(join(cwd, ".yaw-mcp"), { recursive: true });
     writeFileSync(
@@ -356,17 +357,22 @@ describe("SECRET VAULT -- plaintext credentials", () => {
 
     const { txt, exitCode } = await text();
     expect(txt).toContain(`plaintext:  credentials stored IN THE CLEAR in ${projectPath} (names only, never values):`);
-    expect(txt).toContain("a PROJECT bundles.json: `yaw-mcp set` and `yaw-mcp add` edit only the");
+    expect(txt).toContain("a PROJECT bundles.json: `yaw-mcp set` and `yaw-mcp add` edit your");
+    expect(txt).toContain("user-global ~/.yaw-mcp/bundles.json unless given --project, so the");
     expect(txt).toContain("      yaw-mcp secrets set tailscale\n");
+    expect(txt).toContain("      yaw-mcp set tailscale env.TAILSCALE_API_KEY='${secret:tailscale}' --project\n");
     expect(txt).toContain(
-      `      then make "env"."TAILSCALE_API_KEY" in ${projectPath} reference \${secret:tailscale}\n`,
+      "(or in one step: yaw-mcp set tailscale env.TAILSCALE_API_KEY --secret --secret-name tailscale --project)",
     );
     expect(txt).toContain("      yaw-mcp secrets set linear\n");
     expect(txt).toContain(`      then make "headers"."Authorization" in ${projectPath} reference \${secret:linear}\n`);
-    expect(txt).toContain('        (e.g. "Bearer ${secret:linear}")\n');
-    // Neither verb edits the project file, so neither is offered.
-    expect(txt).not.toContain("yaw-mcp set ");
-    expect(txt).not.toContain("yaw-mcp add ");
+    expect(txt).toContain(
+      "        (e.g. \"Bearer ${secret:linear}\"), or re-add with `yaw-mcp add linear --url <url> --header 'Authorization: ...' --project`\n",
+    );
+    // A bare `set` or `add` would edit the user-global file: never offered.
+    for (const line of txt.split("\n").filter((l) => /yaw-mcp (set|add) /.test(l))) {
+      expect(line, line).toContain(" --project");
+    }
     expect(txt).not.toContain(TS_KEY);
     expect(txt).not.toContain(BEARER);
     expect(exitCode).toBe(0);
@@ -398,7 +404,7 @@ describe("SECRET VAULT -- plaintext credentials: fix-line shapes", () => {
     return projectPath;
   }
 
-  it("offers the pasteable re-add on a user-global remote, and drops it for a project file", async () => {
+  it("offers the pasteable re-add on a user-global remote, and with --project for a project file", async () => {
     writeBundles([remote("linear", { Authorization: BEARER })]);
     const { txt } = await text();
     expect(txt).toContain(
@@ -410,8 +416,9 @@ describe("SECRET VAULT -- plaintext credentials: fix-line shapes", () => {
     const projectPath = await writeTrustedProject([remote("linear", { Authorization: BEARER })]);
     const project = await text();
     expect(project.txt).toContain(`in ${projectPath} reference \${secret:linear}\n`);
-    expect(project.txt).toContain('        (e.g. "Bearer ${secret:linear}")\n');
-    expect(project.txt).not.toContain("or re-add");
+    expect(project.txt).toContain(
+      "        (e.g. \"Bearer ${secret:linear}\"), or re-add with `yaw-mcp add linear --url <url> --header 'Authorization: ...' --project`\n",
+    );
   });
 
   it("gives each of a local server's plaintext env keys its own derived <ns>_<key> entry", async () => {
@@ -452,17 +459,51 @@ describe("SECRET VAULT -- plaintext credentials: fix-line shapes", () => {
     expect(lone.txt).not.toContain("named for the server");
   });
 
-  it("on a project file with a matching entry, says make (not then make) with the not-this-value caveat", async () => {
+  it("on a project file with a matching entry, offers the set with --project and the not-this-value caveat", async () => {
     writeVault(["tailscale"]);
-    const projectPath = await writeTrustedProject([tailscale({ TAILSCALE_API_KEY: TS_KEY })]);
+    await writeTrustedProject([tailscale({ TAILSCALE_API_KEY: TS_KEY })]);
     const { txt } = await text();
     expect(txt).toContain('the vault already holds "tailscale"');
-    expect(txt).toContain(`      make "env"."TAILSCALE_API_KEY" in ${projectPath} reference \${secret:tailscale}\n`);
+    expect(txt).toContain("      yaw-mcp set tailscale env.TAILSCALE_API_KEY='${secret:tailscale}' --project\n");
     expect(txt).toContain("        (first `yaw-mcp secrets set tailscale` if the stored value is not this one)\n");
-    expect(txt).not.toContain("then make");
     expect(txt).not.toContain("      yaw-mcp secrets set tailscale\n");
-    expect(txt).not.toContain("yaw-mcp set ");
+    // The one-step --secret form would REPLACE the stored entry: not offered.
+    expect(txt).not.toContain("--secret-name");
     expect(txt).not.toContain(TS_KEY);
+  });
+
+  // Under "extends": "user" the rows come from two files, and each is worded
+  // for its own: the inherited one is the user's, so its command is bare.
+  it("under extends, words each row for the file it is in", async () => {
+    writeBundles([tailscale({ TAILSCALE_API_KEY: TS_KEY })]);
+    const projectPath = join(cwd, ".yaw-mcp", "bundles.json");
+    mkdirSync(join(cwd, ".yaw-mcp"), { recursive: true });
+    writeFileSync(
+      projectPath,
+      JSON.stringify({
+        version: 1,
+        extends: "user",
+        servers: [{ namespace: "team", name: "Team", command: "node", env: { TEAM_API_KEY: GH_TOKEN } }],
+      }),
+    );
+    const { grantTrust } = await import("../trust.js");
+    await grantTrust(projectPath, readFileSync(projectPath), { home });
+    const userPath = join(home, ".yaw-mcp", "bundles.json");
+
+    const { txt } = await text();
+    expect(txt).toContain(`    tailscale: env.TAILSCALE_API_KEY  (inherited from ${userPath})\n`);
+    expect(txt).toContain("      yaw-mcp set tailscale env.TAILSCALE_API_KEY='${secret:tailscale}'\n");
+    expect(txt).toContain("    team: env.TEAM_API_KEY\n");
+    expect(txt).toContain("      yaw-mcp set team env.TEAM_API_KEY='${secret:team}' --project\n");
+    expect(txt).not.toContain(TS_KEY);
+    expect(txt).not.toContain(GH_TOKEN);
+
+    const { parsed } = await json();
+    expect(parsed.vault.bundlesUserPath).toBe(userPath);
+    expect(parsed.vault.plaintext).toEqual([
+      { namespace: "tailscale", channel: "env", keys: ["TAILSCALE_API_KEY"], vaultEntries: [], source: "user" },
+      { namespace: "team", channel: "env", keys: ["TEAM_API_KEY"], vaultEntries: [], source: "project" },
+    ]);
   });
 
   it("still lists plaintext when the vault cannot be read, claiming nothing about its entries", async () => {

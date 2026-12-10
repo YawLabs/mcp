@@ -185,7 +185,7 @@ describe("parseSetArgs -- --secret", () => {
   it("refuses every other malformed --secret shape before any prompt", () => {
     const cases: Array<[string[], string]> = [
       [["gh", "env.A", "env.B", "--secret"], "exactly one env.KEY"],
-      [["gh", "isActive", "--secret"], "env.KEY only"],
+      [["gh", "isActive", "--secret"], "env.KEY or a headers.NAME only"],
       [["gh", "env.9X", "--secret"], "not a valid environment variable name"],
       [["gh", "env.A", "--secret", "--secret-name", "has space"], "invalid secret name"],
       [["gh", "env.A", "--secret-name", "n"], "only applies with --secret"],

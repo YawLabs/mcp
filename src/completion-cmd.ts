@@ -94,6 +94,23 @@ const INSTALL_CLIENTS = clientChoices("install");
 // non-`help` dispatched subcommand appears here, so drift fails the build.
 export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
   // Setup -- connect a client to yaw-mcp.
+  // One-command onboarding: no positional (it works on every detected
+  // client). Mirrors parseInitArgs in src/init-cmd.ts.
+  {
+    name: "init",
+    description: "Detect clients, import their servers and wire yaw-mcp in",
+    flags: [
+      "--dry-run",
+      "--json",
+      "--yes",
+      "--no-vault",
+      "--remove-originals",
+      "--force",
+      "--repair",
+      "--skip",
+      "--help",
+    ],
+  },
   {
     name: "install",
     description: "Connect an MCP client to yaw-mcp",
@@ -116,6 +133,7 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
       "--dry-run",
       "--list",
       "--all",
+      "--detected",
       // parseInstallArgs accepts --help/-h, so it completes here like every
       // other subcommand.
       "--help",
@@ -175,7 +193,21 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     name: "import",
     description: "Adopt the MCP servers a client already has into bundles.json",
     positional: [[...INSTALL_CLIENTS]],
-    flags: ["--scope", "--project-dir", "--dry-run", "--remove-originals", "--keep-originals", "--force", "--help"],
+    flags: [
+      "--scope",
+      "--project-dir",
+      "--dry-run",
+      "--remove-originals",
+      "--keep-originals",
+      "--force",
+      // --all takes no client, so like install's --list / --all it has to be
+      // completable at the client slot; --yes / --no-vault answer the vault
+      // offer, which off a terminal has no other answer.
+      "--all",
+      "--yes",
+      "--no-vault",
+      "--help",
+    ],
   },
   // --force / --yes gate the destructive removal (confirm on a TTY, refuse off
   // one), so they MUST be completable -- a user who cannot tab --force will not
@@ -185,7 +217,7 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     name: "remove",
     description: "Remove a local server",
     positional: [["<slug-or-namespace>"]],
-    flags: ["--force", "--yes", "--keep-checkout", "--help"],
+    flags: ["--force", "--yes", "--keep-checkout", "--project", "--help"],
   },
   // The shell door onto a configured server. Its flags are the only way to
   // pass a JSON argument object without fighting shell quoting, so hiding them
@@ -211,19 +243,30 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     name: "set",
     description: "Change a per-server field in bundles.json",
     positional: [["<slug-or-namespace>"], ["<key=value>"]],
-    flags: ["--json", "--force", "--yes", "--secret", "--secret-name", "--stdin", "--no-recovery", "--help"],
+    flags: [
+      "--json",
+      "--force",
+      "--yes",
+      "--secret",
+      "--secret-name",
+      "--scheme",
+      "--stdin",
+      "--no-recovery",
+      "--project",
+      "--help",
+    ],
   },
   {
     name: "enable",
     description: "Mark a server loadable -- isActive true",
     positional: [["<slug-or-namespace>"]],
-    flags: ["--json", "--help"],
+    flags: ["--json", "--project", "--help"],
   },
   {
     name: "disable",
     description: "Keep a server out of the loaded set -- isActive false",
     positional: [["<slug-or-namespace>"]],
-    flags: ["--json", "--help"],
+    flags: ["--json", "--project", "--help"],
   },
   { name: "list", description: "List the servers yaw-mcp loads locally", flags: ["--json", "--help"] },
   // Positional is the literal subcommand, not a placeholder -- `install` is
@@ -244,6 +287,14 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     description: "Approve a project-local bundles.json",
     positional: [["tools"]],
     flags: ["--yes", "--list", "--revoke", "--accept", "--all", "--json", "--help"],
+  },
+  // Per-tool policy. Slot 2 is `set`'s rule word; flags mirror
+  // parsePolicyArgs in src/policy-cmd.ts -- keep them in sync.
+  {
+    name: "policy",
+    description: "Show or edit the per-tool policy",
+    positional: [["show", "set"], ["<namespace>"], ["read-only", "allow", "block", "confirm"]],
+    flags: ["--scope", "--remove", "--json", "--help"],
   },
   {
     name: "try",
@@ -266,6 +317,18 @@ export const SUBCOMMAND_SPEC: SubcommandSpec[] = [
     name: "status",
     description: "Print a read-only snapshot of servers, vault and learning",
     flags: ["--json", "--help"],
+  },
+  // The call-ledger readers. Flags mirror parseLogsArgs / parseStatsArgs in
+  // src/logs-cmd.ts -- keep them in sync.
+  {
+    name: "logs",
+    description: "Show recorded tool calls from the local call ledger",
+    flags: ["--server", "--tool", "--errors", "--since", "--limit", "--json", "--follow", "--help"],
+  },
+  {
+    name: "stats",
+    description: "Summarize recorded tool calls per server",
+    flags: ["--since", "--json", "--help"],
   },
   { name: "doctor", description: "Print diagnostic of yaw-mcp setup", flags: ["--json", "--help"] },
   {

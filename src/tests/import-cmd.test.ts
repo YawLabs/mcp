@@ -284,13 +284,13 @@ describe("runImport -- reading a client config", () => {
     expect(all).toContain("GITHUB_TOKEN");
     expect(all).not.toContain("ghp_x");
     expect(all).not.toContain("lin_x");
-    // env keys get the one-step `set --secret`; a remote server's header
-    // cannot take that path, so it keeps the two-step form.
+    // env keys get the one-step `set env.KEY --secret`, and a remote server's
+    // header the same step under its own key.
     expect(all).toContain(
       "plain values: GITHUB_TOKEN. Move each one into the vault with `yaw-mcp set <server> env.KEY --secret`",
     );
     expect(all).toContain(
-      "Header credentials came across as plain values: Authorization. Store each one with `yaw-mcp secrets set NAME`",
+      "Header credentials came across as plain values: Authorization. Move each one into the vault with `yaw-mcp set <server> headers.NAME --secret`",
     );
   });
 
@@ -2257,6 +2257,9 @@ describe("runImport -- the removal question shows the config path the way every 
       cwd: synthCwd,
       isTTY: true,
       io: { stdin, stdout, terminal: false },
+      // The vault offer is a [y/N] of its own and would take the one scripted
+      // answer; this test is about the removal question.
+      vault: "no",
       ...cap,
     });
     expect(r.exitCode).toBe(0);

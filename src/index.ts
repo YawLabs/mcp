@@ -10,10 +10,13 @@ import { parseDoctorArgs, runDoctor } from "./doctor-cmd.js";
 import { parseFoundryArgs, runFoundryExport } from "./foundry-cmd.js";
 import { parseHealArgs, runHeal } from "./heal-cmd.js";
 import { parseImportArgs, runImport } from "./import-cmd.js";
+import { parseInitArgs, runInit } from "./init-cmd.js";
 import { parseInstallArgs, parseUninstallArgs, runInstall, runUninstall } from "./install-cmd.js";
 import { parseAddArgs, parseListArgs, parseRemoveArgs, runAdd, runList, runRemove } from "./local-add-cmd.js";
 import { parseSetArgs, parseToggleArgs, runEnableDisable, runSet } from "./local-set-cmd.js";
 import { log, setLogSurface } from "./logger.js";
+import { parseLogsArgs, parseStatsArgs, runLogs, runStats } from "./logs-cmd.js";
+import { parsePolicyArgs, runPolicy } from "./policy-cmd.js";
 import { parseResetLearningArgs, RESET_LEARNING_USAGE, runResetLearning } from "./reset-learning-cmd.js";
 import { parseSearchArgs, runSearch } from "./search-cmd.js";
 import { parseSecretsArgs, runSecrets } from "./secrets-cmd.js";
@@ -269,6 +272,14 @@ if (subcommand === "compliance") {
   run("import", parseImportArgs(process.argv.slice(3)), (options) =>
     runImport({ ...options, claudeConfigDir: clientEnv.claudeConfigDir, clientEnv }),
   );
+} else if (subcommand === "init") {
+  // detect -> import --all -> install --detected in one run, so it reads and
+  // writes the same client files those two verbs do and takes the env from
+  // the same one reader.
+  const clientEnv = clientEnvForVerb();
+  run("init", parseInitArgs(process.argv.slice(3)), (options) =>
+    runInit({ ...options, claudeConfigDir: clientEnv.claudeConfigDir, clientEnv }),
+  );
 } else if (subcommand === "call") {
   // Under --json every failure leaves ONE {ok:false,error,exitCode} document
   // on stdout, in run()'s pretty layout: run() above writes it for an argv
@@ -295,6 +306,12 @@ if (subcommand === "compliance") {
   // every neighbour here it is safe for a GUI to spawn on a timer -- see the
   // contract at the top of status-cmd.ts.
   run("status", parseStatusArgs(process.argv.slice(3)), runStatus);
+} else if (subcommand === "logs") {
+  // The two readers of the local call ledger (call-ledger.ts). Read-only, like
+  // status: the ledger is written by the server process, never by these.
+  run("logs", parseLogsArgs(process.argv.slice(3)), runLogs);
+} else if (subcommand === "stats") {
+  run("stats", parseStatsArgs(process.argv.slice(3)), runStats);
 } else if (subcommand === "secrets") {
   // Compact: every other `secrets --json` envelope is one line, and the parser
   // hands the plain message over as `jsonError` (its `error` is the stderr
@@ -302,6 +319,8 @@ if (subcommand === "compliance") {
   run("secrets", parseSecretsArgs(process.argv.slice(3)), runSecrets, "compact");
 } else if (subcommand === "trust") {
   run("trust", parseTrustArgs(process.argv.slice(3)), runTrust);
+} else if (subcommand === "policy") {
+  run("policy", parsePolicyArgs(process.argv.slice(3)), runPolicy);
 } else if (subcommand === "--help" || subcommand === "-h" || subcommand === "help") {
   process.stdout.write(`
   yaw-mcp -- one install, every MCP server, managed from one place.
@@ -312,6 +331,14 @@ if (subcommand === "compliance") {
     3. Add a server         yaw-mcp add <slug>   (browse https://yaw.sh/mcp/catalog/)
 
   Setup (connect a client to yaw-mcp):
+    init                     One-command onboarding: detect the clients on this
+                             machine, adopt the servers they already have
+                             (\`import --all\`), offer to move their inline
+                             credentials into the vault, and wire yaw-mcp into
+                             each one (\`install --detected\`). Removes nothing
+                             from a client unless you pass --remove-originals.
+                             --dry-run, --json, --yes, --no-vault, --force,
+                             --repair, --skip.
     install <client>         Connect one MCP client to yaw-mcp. This wires the
                              aggregator into the client; it does NOT add a
                              server (for that, see \`add\` below). <client> is
@@ -360,6 +387,9 @@ if (subcommand === "compliance") {
                              what you have installed (--list is the detecting
                              one), so it may create a config for a client that
                              is not on this machine.
+    install --detected       Install into every client --list finds a config
+                             file for -- --all, narrowed to the clients this
+                             machine actually has.
     uninstall <client>       Unwire a client: removes the yaw-mcp entry (and,
                              for Claude Code and typed, the permissions.allow
                              grant they share -- kept, and named, while the
@@ -382,6 +412,12 @@ if (subcommand === "compliance") {
                              has in another form is asked about first, and
                              off a terminal needs --force. --dry-run, --scope,
                              --remove-originals, --keep-originals, --force.
+                             An inline credential is offered to the vault
+                             before it is written (--yes / --no-vault).
+    import --all             The same, from every detected client at once, as
+                             one merged plan: a server two clients share is
+                             imported once, and one they define differently is
+                             reported as a conflict (first kept, never merged).
     remove <slug>            Remove a server (by slug, namespace or name) from
                              bundles.json. Shows the server and the command it
                              launches, then confirms; --force skips the prompt
@@ -391,7 +427,10 @@ if (subcommand === "compliance") {
                              before you add it. --json, --limit <n>.
     set <target> k=v ...     Change per-server fields in bundles.json without
                              hand-editing it: isActive, pinned, runtime,
-                             connectTimeoutMs, description, env.KEY.
+                             connectTimeoutMs, description, env.KEY, and
+                             headers.NAME on a remote server. \`env.KEY
+                             --secret\` / \`headers.NAME --secret\` stores the
+                             value in the vault and writes the reference.
                              \`pinned=true\` exempts a server from the idle
                              reaper -- worth it when the server is expensive
                              to start and a re-spawn costs more than the
@@ -407,8 +446,10 @@ if (subcommand === "compliance") {
                              speaking MCP. The server is spawned for the call
                              and torn down again. Honours the same policy a
                              proxied call gets: a disabled server, a profile
-                             block, the compliance floor and \`blockedTools\`
-                             all refuse it. --args, --args-stdin, --json.
+                             block, the compliance floor, \`blockedTools\` and
+                             the server's tool policy all refuse it, and a
+                             confirm-tier tool asks [y/N] on the terminal.
+                             --args, --args-stdin, --json.
     trust                    Approve this project's .yaw-mcp/bundles.json so
                              yaw-mcp loads it. A project file is usually
                              committed to the repo and every server in it is
@@ -421,6 +462,15 @@ if (subcommand === "compliance") {
                              yaw-mcp first saw them (a warning, nothing is
                              blocked); \`trust tools --accept <ns>|--all\`
                              accepts the change.
+    policy show [<ns>]       Show each server's effective tool policy -- the
+                             blocked tools, allow-list, read-only mode and
+                             confirm tier -- with the scope and file every
+                             rule comes from. --json for JSON.
+    policy set <ns> <rule>   Edit it: \`read-only [on|off]\`, \`allow <tool..>\`,
+                             \`block <tool..>\` or \`confirm on|off\`. --scope
+                             global|project|local picks the config.json
+                             (global by default), --remove takes tools back
+                             off a list. Restart your MCP client afterwards.
     try <slug>               Wire a one-off trial of a catalog MCP server
                              directly into your AI client (bypassing yaw-mcp).
                              No account needed; expires after --ttl (default
@@ -433,6 +483,15 @@ if (subcommand === "compliance") {
                              locked, and cross-session call counts. Writes
                              nothing and makes no network call, so a GUI can
                              poll it. \`--json\` is the machine-readable form.
+    logs                     Show the tool calls yaw-mcp proxied, newest last,
+                             from the local call ledger: server, tool, outcome,
+                             duration and result size, plus policy refusals
+                             and server loads and unloads. Argument values and
+                             results are never recorded. --server, --tool,
+                             --errors, --since, --limit, --json, --follow.
+    stats                    Summarize that ledger per server: calls, error
+                             rate, p50/p95 latency and the most-used tools.
+                             --since <dur> (default 7d), --json.
     doctor                   Diagnose setup: config, clients, learning,
                              upgrade, flaky-namespace reliability rollup.
     bundles [list|match]     Browse curated multi-server bundles. \`list\` shows
@@ -598,6 +657,16 @@ if (subcommand === "compliance") {
                                session sees them changed; review with
                                \`yaw-mcp trust tools\` (default: on).
     YAW_MCP_PRUNE_RESPONSES       Set to \`0\` to disable response pruning.
+    YAW_MCP_CALL_LEDGER           Set to \`0\` to stop recording tool calls in
+                               the local call ledger (~/.yaw-mcp/calls.jsonl),
+                               the file \`yaw-mcp logs\` and \`yaw-mcp stats\`
+                               read. A line holds metadata only -- server,
+                               tool, outcome, duration, result size, client
+                               name -- never argument values or results, and
+                               the file stays on this machine (default: on).
+    YAW_MCP_EXEC_CONCURRENCY      Calls a mcp_connect_exec \`{parallel}\` or
+                               \`forEach\` step may run at once (default 4;
+                               can only LOWER the built-in cap).
     YAW_MCP_MAX_RESULT_BYTES      Hard ceiling on ONE proxied tool result; over it
                                the reply is CUT and says so (default 100000,
                                \`0\` disables).
@@ -691,7 +760,8 @@ if (subcommand === "compliance") {
                                lists. Default: such candidates are skipped
                                with a warning.
     YAW_MCP_DISABLE_PERSISTENCE   Disable cross-session state (learning, pack
-                               history, doctor's registry cache).
+                               history, doctor's registry cache, the call
+                               ledger).
     YAW_MCP_FOUNDRY               Set to \`1\` to OPT IN to harvesting dispatch
                                traces to ~/.yaw-mcp/foundry.jsonl for routing
                                evals (default: off). Only a redacted, SORTED
@@ -877,8 +947,10 @@ if (subcommand === "compliance") {
     2. <project>/.yaw-mcp/config.json         project-shared (checked in)
     3. ~/.yaw-mcp/config.json                 user-global default
   \`servers\`: the first project file setting it, narrowing the global list.
-  \`blocked\`, \`blockedTools\`: the union of all files. A broken file stops
-  every server; \`yaw-mcp doctor\` names it.
+  \`blocked\`, \`blockedTools\`: the union of all files. \`toolPolicy\`,
+  \`confirmDestructive\`, \`confirmTools\`: every file's restrictions apply
+  (\`yaw-mcp policy show\`). A broken file stops every server;
+  \`yaw-mcp doctor\` names it.
 
   yaw-mcp reads these config.json files ONCE, at startup. Restart the MCP
   client (or kill yaw-mcp; the client will respawn it) after editing one.

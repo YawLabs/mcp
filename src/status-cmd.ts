@@ -90,6 +90,9 @@ export type StatusGradeSource = "audit" | "catalog";
 
 export interface StatusServer {
   namespace: string;
+  /** Which file the server came from. Present only when `config.extends` is
+   *  set -- otherwise every server is from `config.path`. Additive. */
+  source?: "project" | "user";
   /** Straight out of bundles.json, so UNTRUSTED for display purposes. JSON
    *  consumers get it verbatim (JSON.stringify escapes control bytes into
    *  \u form); the text renderer runs it through displaySafe. */
@@ -157,6 +160,12 @@ export interface StatusPayload {
     /** Which scope won. A project-local file (approved via `yaw-mcp trust`)
      *  beats the user-global one outright. */
     scope: "project" | "user" | null;
+    /** Present (always "user") only when the project file that won says
+     *  `"extends": "user"`: the servers are that file's layered over the
+     *  user-global one, and each server carries a `source`. Additive. */
+    extends?: "user";
+    /** With `extends`: the user-global bundles.json merged in. Additive. */
+    userPath?: string;
     readable: boolean;
     /** Load diagnostics verbatim from loadLocalBundles: an ignored untrusted
      *  project file, a schema version from the future, a dropped entry. Also
@@ -419,8 +428,10 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
     // the catalog claimed at add time. A miss leaves the config value
     // standing rather than blanking it.
     const grade = cached ? cached.grade : (s.complianceGrade ?? null);
+    const source = loaded.sources?.[s.namespace];
     return {
       namespace: s.namespace,
+      ...(source !== undefined ? { source } : {}),
       name: s.name,
       // isRemoteEntry, not s.type: it is the shared predicate for which map
       // carries the credentials, and reading the wrong one below would either
@@ -452,6 +463,7 @@ export async function collectStatus(opts: StatusCommandOptions = {}): Promise<St
       // disagree about which file is the user-global one. A project file is
       // any OTHER path.
       scope: loaded.path === null ? null : isUserGlobalBundlesPath(loaded.path, home) ? "user" : "project",
+      ...(loaded.extends ? { extends: loaded.extends, userPath: loaded.userPath } : {}),
       readable,
       warnings: loaded.warnings,
     },
@@ -510,6 +522,14 @@ export async function runStatus(opts: StatusCommandOptions = {}): Promise<Status
     print(`config:   none yet -- add a server with \`yaw-mcp add <slug>\``);
   } else {
     print(`config:   ${payload.config.path} (${payload.config.scope})${payload.config.readable ? "" : " UNREADABLE"}`);
+    if (payload.config.extends) {
+      // A layered load: say so, name the second file, and how many servers
+      // each one supplied.
+      const mine = payload.servers.filter((s) => s.source === "user").length;
+      print(
+        `          extends ${payload.config.userPath} (user): ${payload.servers.length - mine} from the project file, ${mine} inherited`,
+      );
+    }
   }
   const graded = payload.servers.filter((s) => s.grade !== null).length;
   print(`servers:  ${payload.serverCount} total, ${payload.activeCount} active, ${graded} graded`);

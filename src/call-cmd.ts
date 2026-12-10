@@ -20,7 +20,9 @@
 // command with its resolved env, exactly as an activation does, so it clears
 // the SAME gates: the server has to be enabled, allowed by the project profile
 // and at or above YAW_MCP_MIN_COMPLIANCE, and the tool must not be on the
-// `blockedTools` deny list. Skipping any of them would make every deny in the
+// `blockedTools` deny list, must clear the server's `toolPolicy` (allow-list,
+// read-only) and, in the confirm tier, is run only after a yes typed on the
+// terminal (tool-policy.ts). Skipping any of them would make every deny in the
 // user's config a suggestion -- the model would be refused and a two-word
 // shell command would not. The decision lives in spawn-gate.ts precisely so
 // the broker and this command cannot drift apart on it.
@@ -57,10 +59,11 @@
 //      that could not be loaded, the connect failed, the transport errored --
 //      or the tool answered with isError
 //   2  usage error, or a policy gate refused. Every gate but one answers
-//      before anything is spawned; the exception is a `blockedTools` deny
-//      that only matches once the server's real tool list is known (a tool
-//      whose own name embeds the namespace), which refuses after the connect
-//      and before the tool is called
+//      before anything is spawned; the exceptions are a `blockedTools` deny
+//      (or an allow-list miss) that only shows once the server's real tool
+//      list is known (a tool whose own name embeds the namespace), and the
+//      tiers that read the tool's annotations (read-only, confirm). Those
+//      refuse after the connect and before the tool is called
 
 import { homedir } from "node:os";
 import { loadYawMcpConfig, toProfile } from "./config-loader.js";
@@ -69,6 +72,7 @@ import { type GradesCache, readGradesCache } from "./grades-cache.js";
 import { loadLocalBundles } from "./local-bundles.js";
 import { createStreamWriter } from "./logger.js";
 import { findTool, formatToolNotFound, normalizeToolName } from "./read-tool.js";
+import { askYesNo, isInteractivePrompt } from "./readline-question.js";
 import {
   blockedToolsSource,
   complianceRefusalReason,
@@ -78,6 +82,7 @@ import {
   resolveMinCompliance,
   spawnGateVerdict,
 } from "./spawn-gate.js";
+import { confirmOffHint, confirmWhy, toolRefusalReason, toolVerdict } from "./tool-policy.js";
 import { TransientConnectError, withTransientUpstream } from "./transient-upstream.js";
 import { displaySafe } from "./trust-cmd.js";
 import type { UpstreamConnection, UpstreamServerConfig } from "./types.js";
@@ -121,7 +126,10 @@ Exit codes:
   project profile blocks and one below YAW_MCP_MIN_COMPLIANCE are refused before
   the server is spawned, and a tool on the \`blockedTools\` deny list is refused
   before it is called (also before the spawn, unless the deny only matches the
-  tool's name as the server itself lists it).`;
+  tool's name as the server itself lists it). A server's \`toolPolicy\` applies
+  too: a tool off its allow-list, or a write tool on a read-only server, is
+  refused, and a tool in the confirm tier asks [y/N] on the terminal first --
+  with no terminal to ask on it is refused. See \`yaw-mcp policy show\`.`;
 
 /** Default bound on the single tools/call this command makes, under the same
  *  operator knob the proxy's calls use (MCP_CALL_TIMEOUT, the SDK's 60s). The
@@ -163,6 +171,13 @@ export interface CallCommandOptions {
   stdin?: NodeJS.ReadableStream;
   /** Test seam: replaces the transient connect. */
   connect?: ConnectSeam;
+  /** The confirm tier's question (a tool that asks before it runs). `isTTY`
+   *  forces whether it may be asked, `promptAnswer` is a canned answer, `io`
+   *  replaces the streams it is asked on (stdin / STDERR by default). None is
+   *  reachable from the command line. */
+  isTTY?: boolean;
+  promptAnswer?: string;
+  io?: { stdin?: NodeJS.ReadableStream; stdout?: NodeJS.WritableStream };
 }
 
 export interface CallCommandResult {
@@ -511,6 +526,20 @@ async function callOnce(
     );
   }
 
+  // The allow-list, also before the spawn, on the same two readings. It holds
+  // BARE tool names, so it is the one other tier that needs no tool list --
+  // but only when NEITHER reading is on it: if one is, the real list decides
+  // which the argument meant, and the post-connect check below is the
+  // authority. Read-only and the confirm tier need the tool's annotations and
+  // are always decided there.
+  const bareReadings = [...new Set([strippedName, toolArg])];
+  if (bareReadings.every((n) => toolVerdict(toolPolicy, namespace, n, "unknown").kind === "not-allowed")) {
+    return fail(
+      2,
+      `yaw-mcp call: ${displaySafe(toolRefusalReason(profile, namespace, strippedName, { kind: "not-allowed" }))} Nothing was started.`,
+    );
+  }
+
   const connect: ConnectSeam = opts.connect ?? ((config, use) => withTransientUpstream(config, use));
 
   // `graded`, not `server`: the config that CLEARED the gate is the config
@@ -548,6 +577,40 @@ async function callOnce(
             blockedToolsSource(profile),
           )}.`,
         );
+      }
+      // The other tiers, against the LIVE definition: the allow-list by the
+      // tool's real name, read-only and the confirm tier by the annotations
+      // the server just sent. Same decision as the broker's call gate
+      // (tool-policy.ts); what differs is how the confirm tier asks.
+      const verdict = toolVerdict(toolPolicy, namespace, tool.name, tool.annotations);
+      if (verdict.kind === "not-allowed" || verdict.kind === "read-only") {
+        return fail(2, `yaw-mcp call: ${displaySafe(toolRefusalReason(profile, namespace, tool.name, verdict))}`);
+      }
+      if (verdict.kind === "confirm") {
+        // Asked on the terminal, question on STDERR: stdout is the result and
+        // may be a pipe. No flag answers for the user -- a `--yes` would be
+        // typed by exactly the script or agent this tier exists to stop -- so
+        // with no terminal (or with stdin carrying the arguments) the call is
+        // refused, naming the setting that turns the question off.
+        const io = { stdin: opts.io?.stdin ?? process.stdin, stdout: opts.io?.stdout ?? process.stderr };
+        const wire = displaySafe(tool.namespacedName);
+        const canAsk =
+          !opts.argsStdin && isInteractivePrompt({ isTTY: opts.isTTY, promptAnswer: opts.promptAnswer, io });
+        if (!canAsk) {
+          return fail(
+            2,
+            `yaw-mcp call: tool "${wire}" requires confirmation (${confirmWhy(verdict.why)}) and there is no terminal to ask on${opts.argsStdin ? " (stdin is carrying the arguments)" : ""}, so it was not called. ${displaySafe(confirmOffHint(profile, namespace, tool.name, verdict.why))}`,
+          );
+        }
+        const shown = JSON.stringify(parsedArgs.value);
+        const preview = displaySafe(shown.length > 300 ? `${shown.slice(0, 300)}... (truncated)` : shown);
+        const answer = await askYesNo(
+          { promptAnswer: opts.promptAnswer, io },
+          `Run ${wire} on "${displaySafe(namespace)}"? yaw-mcp asks first because ${confirmWhy(verdict.why)}.\n  arguments: ${preview}\nRun it? [y/N] `,
+        );
+        if (answer !== "y" && answer !== "yes") {
+          return fail(2, `yaw-mcp call: tool "${wire}" was not confirmed, so it was not called.`);
+        }
       }
 
       let result: { content?: unknown; isError?: unknown; structuredContent?: unknown };

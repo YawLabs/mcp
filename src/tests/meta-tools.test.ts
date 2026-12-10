@@ -41,9 +41,17 @@ describe("meta-tool wire size (tools/list before any activation)", () => {
   // with no deferred loading it is inlined into every request, so a
   // sentence added to one "for clarity" is a per-turn tax nothing else
   // would flag. Raise a ceiling only with a measurement in the commit.
-  const GATEWAY_WIRE_CEILING = 12_000;
-  const LITE_WIRE_CEILING = 4_800;
-  const EXEC_WIRE_CEILING = 2_900;
+  //
+  // Raised on 2026-12-09 for exec v2: pick / forEach / parallel / dryRun add
+  // four schema properties to exec, and the fan-out line one sentence. exec
+  // wire 2,806 -> 3,352, gateway 11,590 -> 12,437, lite 4,567 -> 5,230; the
+  // exec DESCRIPTION (the part paid per tools/list and per inlined request)
+  // went 1,493 -> 1,451 by tightening the prose around the new clauses, so it
+  // is under its old ceiling. The wire ceilings move to cover the new surface,
+  // the description ceilings do not.
+  const GATEWAY_WIRE_CEILING = 12_600;
+  const LITE_WIRE_CEILING = 5_300;
+  const EXEC_WIRE_CEILING = 3_400;
   const EXEC_DESCRIPTION_CEILING = 1_500;
   const DESCRIPTION_TOTAL_CEILING = 5_600;
   // Raised 600 -> 850 on 2026-11-03 (521 -> 836 chars). The added text is the
