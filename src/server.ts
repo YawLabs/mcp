@@ -60,11 +60,23 @@ import { detectMissingCredentials } from "./credentials.js";
 import { formatRelativeAge, scanShellHistoryForShadows } from "./doctor-cmd.js";
 import { classifyError } from "./error-category.js";
 import {
+  checkRefAgainstSchema,
   collectRefDeps,
-  type ExecStepInput,
+  collectRefs,
+  type ExecEntry,
+  FOREACH_INDEX,
+  FOREACH_ITEM,
+  flattenExec,
   isRefNode,
+  MAX_EXEC_CALLS,
+  MAX_EXEC_FANOUT,
+  parseRef,
+  projectPick,
   RefError,
   resolveArgs,
+  resolveExecConcurrency,
+  resolveRef,
+  runPool,
   stepBindingKey,
   validateExecRefs,
   validateExecRequest,
@@ -10375,10 +10387,19 @@ export class ConnectServer {
       };
     }
 
-    const steps = (args.steps as ExecStepInput[]).map((s) => ({
-      id: typeof s.id === "string" ? s.id : undefined,
-      tool: s.tool,
-      args: (s.args ?? {}) as Record<string, unknown>,
+    // One entry per CALL SITE, in declared order: a `parallel` group is
+    // flattened to its children (which carry `group`). `id` is always the
+    // binding key here -- the explicit id, else the top-level index -- so every
+    // stepBindingKey(step, i) below yields the right key whatever `i` is; with
+    // no group the two indices are the same number anyway.
+    const entries = args.steps as ExecEntry[];
+    const steps = flattenExec(entries).map((c) => ({
+      id: c.key,
+      tool: c.step.tool,
+      args: (c.step.args ?? {}) as Record<string, unknown>,
+      pick: c.step.pick,
+      forEach: c.step.forEach,
+      group: c.group,
     }));
     const explicitReturn = typeof args.return === "string" ? args.return : undefined;
 
@@ -10490,11 +10511,27 @@ export class ConnectServer {
           isError: true,
         };
       }
+      // The server-policy half of handleToolCall's gate (toolRouteRefusal),
+      // for a CONNECTED route: a server a reload has since blocked refuses
+      // every call, and used to do so only when its step was reached. A
+      // deferred route is left to the spawn-gate pass below, which says the
+      // same thing in the words activation uses.
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        const route = this.toolRoutes.get(step.tool);
+        if (!route || route.deferred) continue;
+        const serverRefusal = this.toolRouteRefusal(step.tool);
+        if (!serverRefusal) continue;
+        return {
+          content: [{ type: "text", text: `exec: step "${stepBindingKey(step, i)}": ${serverRefusal} No step ran.` }],
+          isError: true,
+        };
+      }
       return null;
     };
     const nameRefusal = preflightStepNames();
     if (nameRefusal) return nameRefusal;
-    const refCheck = validateExecRefs(steps);
+    const refCheck = validateExecRefs(entries);
     if (!refCheck.ok) {
       // Same plain-text shape as the validateExecRequest refusal above: this
       // is preflight, so there is no failedStep to attribute and no partial
@@ -10669,6 +10706,80 @@ export class ConnectServer {
       };
     }
 
+    // Sixth, and the only one about a ref's SHAPE: a `<id>[structured]` ref
+    // whose path the producer's outputSchema proves absent. Only a CONNECTED
+    // producer advertises a schema, and only provable absence refuses
+    // (checkRefAgainstSchema); everything else is "unverified" and left to
+    // run time. A forEach producer binds an array of outputs the schema does
+    // not describe, and `$item` is a value, not a tool result, so both are
+    // unverified too. The verdicts double as the dry-run plan's `refs`.
+    const producers = new Map(steps.map((s, i) => [stepBindingKey(s, i), s]));
+    const refChecks = new Map<string, Array<{ ref: string; check: "ok" | "unverified" }>>();
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      const key = stepBindingKey(step, i);
+      const checks: Array<{ ref: string; check: "ok" | "unverified" }> = [];
+      for (const raw of collectRefs({ forEach: step.forEach, args: step.args })) {
+        const parsed = parseRef(raw);
+        const producer = parsed && typeof parsed.tokens[0] === "string" ? producers.get(parsed.tokens[0]) : undefined;
+        const route = producer && !producer.forEach ? this.toolRoutes.get(producer.tool) : undefined;
+        const tool =
+          parsed?.view === "structured" && route && !route.deferred
+            ? this.connections.get(route.namespace)?.tools.find((t) => t.name === route.originalName)
+            : undefined;
+        const verdict = tool?.outputSchema
+          ? checkRefAgainstSchema(tool.outputSchema, parsed?.tokens.slice(1) ?? [], parsed?.dotText.slice(1))
+          : ({ check: "unverified" } as const);
+        if (verdict.check === "missing") {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `exec: step "${key}": $ref "${raw}": "${verdict.segment}" is not in "${producer?.tool}"'s output schema; no step ran.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        checks.push({ ref: raw, check: verdict.check });
+      }
+      refChecks.set(key, checks);
+    }
+
+    // `dryRun: true` stops here: every refusal above is the one a real run
+    // gives, because it IS the real run's preflight, and nothing below this
+    // line has happened -- no call, no activation, no pin, no learning.
+    // "unrouted" is not a refusal, for the reason the spawn-gate pass gives:
+    // an earlier step can load the server that carries the tool.
+    if (args.dryRun === true) {
+      const plan = steps.map((step, i) => {
+        const route = this.toolRoutes.get(step.tool);
+        return {
+          step: stepBindingKey(step, i),
+          tool: step.tool,
+          ...(route ? { server: route.namespace } : {}),
+          state: !route ? "unrouted" : route.deferred ? "deferred" : "loaded",
+          ...(step.group !== undefined ? { group: step.group } : {}),
+          ...(step.forEach ? { forEach: step.forEach.$ref } : {}),
+          ...(step.pick ? { pick: step.pick } : {}),
+          refs: refChecks.get(stepBindingKey(step, i)) ?? [],
+        };
+      });
+      const body = {
+        ok: true,
+        dryRun: true,
+        plan,
+        // `static` counts the calls known now; each forEach adds up to
+        // MAX_EXEC_FANOUT more, decided when its array resolves.
+        calls: {
+          static: steps.filter((s) => !s.forEach).length,
+          forEach: steps.filter((s) => s.forEach).length,
+          max: MAX_EXEC_CALLS,
+        },
+      };
+      return { content: [{ type: "text", text: JSON.stringify(body, null, 2) }] };
+    }
+
     // The confirm tier, asked ONCE for the whole pipeline and before step 0:
     // a question raised between two steps could only be refused after the
     // earlier ones had already run. Every step whose need is knowable now is
@@ -10764,64 +10875,78 @@ export class ConnectServer {
       if (ns) pinNamespace(ns);
     }
 
-    for (let i = 0; i < steps.length; i++) {
-      const step = steps[i];
-      const key = stepBindingKey(step, i);
-      stepKeys.push(key);
+    // Third view, read only by `<id>[structured]` refs and `[structured]`
+    // pick paths: each step's structuredContent, verbatim. Never echoed whole.
+    const structured: Record<string, unknown> = {};
+    // Upstream calls dispatched so far, fan-out included (MAX_EXEC_CALLS).
+    let callsMade = 0;
+    const concurrency = resolveExecConcurrency(process.env.YAW_MCP_EXEC_CONCURRENCY);
+    type Step = (typeof steps)[number];
+    type CallOutcome =
+      | { ok: true; payload: unknown; echo: unknown; structured: unknown }
+      | { ok: false; error: string };
 
+    // The one failure reply of a pipeline that has started. `extra` is only
+    // ever the fan-out detail (`alsoFailed`, `fanout`), appended after the
+    // four keys every failure has always carried.
+    const failure = async (key: string, error: string, extra: Record<string, unknown> = {}) => {
+      await settleIdleTracking();
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ ok: false, failedStep: key, error, partial: echoed, ...extra }, null, 2),
+          },
+        ],
+        isError: true as const,
+      };
+    };
+    // What the reply carries for one output: the pruned/capped copy, or with
+    // `pick` the chosen fields of the FULL output. The pick reads the full
+    // output so a field the cap cut is still reachable, which is also why a
+    // pick that comes out larger than the cap falls back to the capped copy:
+    // projection is for sending less, never a way around the ceiling.
+    const echoOf = (step: Step, outcome: CallOutcome & { ok: true }): unknown => {
+      if (!step.pick) return outcome.echo;
+      const picked = projectPick(outcome.payload, step.pick, outcome.structured);
+      const cap = resolveMaxResultBytes();
+      return cap > 0 && serializedBytes(picked) > cap ? outcome.echo : picked;
+    };
+
+    // Resolve one call's args. `scope` is the bindings map, plus `$item` /
+    // `$index` for a forEach call.
+    const resolveStepArgs = (
+      step: Step,
+      key: string,
+      scope: Record<string, unknown>,
+    ): { ok: true; args: Record<string, unknown> } | { ok: false; error: string } => {
       // Resolve $ref markers against the running bindings map BEFORE the
       // tool call goes out, so the upstream sees a concrete args object.
-      let resolvedArgs: Record<string, unknown>;
       try {
-        const resolved = resolveArgs(step.args, bindings);
+        const resolved = resolveArgs(step.args, scope, structured);
         // validateExecRequest already ensured step.args is an object,
         // and resolveArgs only produces non-object values when the ENTIRE
         // args is itself a $ref node — which is legal (a step can take
         // its full args from a prior step) but must still be an object.
         if (resolved === null || typeof resolved !== "object" || Array.isArray(resolved)) {
-          await settleIdleTracking();
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    ok: false,
-                    failedStep: key,
-                    error: `step "${key}": resolved args are not an object (${typeof resolved})`,
-                    partial: echoed,
-                  },
-                  null,
-                  2,
-                ),
-              },
-            ],
-            isError: true,
-          };
+          return { ok: false, error: `step "${key}": resolved args are not an object (${typeof resolved})` };
         }
-        resolvedArgs = resolved as Record<string, unknown>;
+        return { ok: true, args: resolved as Record<string, unknown> };
       } catch (err) {
         const msg = err instanceof RefError ? err.message : err instanceof Error ? err.message : String(err);
-        await settleIdleTracking();
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  ok: false,
-                  failedStep: key,
-                  error: `step "${key}": ${msg}`,
-                  partial: echoed,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-          isError: true,
-        };
+        return { ok: false, error: `step "${key}": ${msg}` };
       }
+    };
+
+    // One upstream call, with its learning booked. Every call exec makes goes
+    // through here, sequential or fanned out. A throw from handleToolCall
+    // propagates; the caller settles idle tracking before rethrowing.
+    const dispatchCall = async (
+      step: Step,
+      key: string,
+      resolvedArgs: Record<string, unknown>,
+    ): Promise<CallOutcome> => {
+      callsMade++;
 
       // Dispatch through the same handleToolCall path that normal
       // tool-calls use. This reuses the auto-reconnect, deferred-route,
@@ -10899,7 +11024,11 @@ export class ConnectServer {
           // instead of full-blaming this server. Other errors are this
           // server's own failure (0.0).
           const inputShaped = errText.includes("[code=-32602]") || classifyError(errText) === "validation_error";
-          const deps = collectRefDeps(step.args);
+          // A forEach call's `$item` came from the step's forEach source, so
+          // that producer stands in for it.
+          const deps = step.forEach
+            ? collectRefDeps([step.args, step.forEach]).filter((d) => d !== FOREACH_ITEM && d !== FOREACH_INDEX)
+            : collectRefDeps(step.args);
           if (inputShaped && deps.length > 0) {
             // The consumer failed and was never booked, so record its half
             // credit as a fresh dispatch. Each producer, however, ALREADY
@@ -10923,25 +11052,7 @@ export class ConnectServer {
           // the pre-failure numbers for the server that just failed.
           this.invalidateDiscoverCache();
         }
-        await settleIdleTracking();
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  ok: false,
-                  failedStep: key,
-                  error: errText,
-                  partial: echoed,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-          isError: true,
-        };
+        return { ok: false, error: errText };
       }
 
       if (stepNs) {
@@ -10954,8 +11065,178 @@ export class ConnectServer {
         // failure branch above and the proxy path's own invalidation).
         this.invalidateDiscoverCache();
       }
-      bindings[key] = ConnectServer.parseStepPayload({ content: stepResult.stepContent ?? stepResult.content });
-      echoed[key] = ConnectServer.parseStepPayload(stepResult);
+      return {
+        ok: true,
+        payload: ConnectServer.parseStepPayload({ content: stepResult.stepContent ?? stepResult.content }),
+        echo: ConnectServer.parseStepPayload(stepResult),
+        // Rides the result object at runtime (see the prune pass in
+        // handleToolCall); kept verbatim, whatever its shape.
+        structured: (stepResult as { structuredContent?: unknown }).structuredContent,
+      };
+    };
+
+    // A pool result that is not a completed call: the reason, in the words the
+    // failure reply uses. `threw` never reaches here (it is rethrown).
+    const CANCELLED = "exec: cancelled before this call ran";
+    const runCalls = async (tasks: Array<() => Promise<CallOutcome>>) => {
+      const results = await runPool(
+        tasks,
+        concurrency,
+        (r) => !r.ok,
+        () => signal?.aborted === true,
+      );
+      const thrown = results.find((r) => r.state === "threw");
+      if (thrown?.state === "threw") {
+        // Every ordinary exit from this method settles idle tracking (and
+        // with it releases the pins). An unexpected throw must not be the
+        // one path that leaves them held for the rest of the session, which
+        // would make the reaper skip these namespaces forever. The pool has
+        // already let the calls in flight beside it settle.
+        await settleIdleTracking();
+        throw thrown.error;
+      }
+      return results.map((r) => (r.state === "done" ? r.value : null));
+    };
+
+    for (let i = 0; i < steps.length; ) {
+      const step = steps[i];
+      const key = stepBindingKey(step, i);
+
+      if (step.group !== undefined) {
+        // A `parallel` group: every child's args are resolved before any child
+        // is called, so a bad ref costs no call; the children then run
+        // together and bind in DECLARED order, whatever order they finish in.
+        const members: Array<{ step: Step; key: string }> = [];
+        for (; i < steps.length && steps[i].group === step.group; i++) {
+          members.push({ step: steps[i], key: stepBindingKey(steps[i], i) });
+        }
+        const resolved = members.map((m) => resolveStepArgs(m.step, m.key, bindings));
+        for (let m = 0; m < members.length; m++) {
+          const r = resolved[m];
+          if (!r.ok) return failure(members[m].key, r.error);
+        }
+        if (callsMade + members.length > MAX_EXEC_CALLS) {
+          return failure(key, `step "${key}": the group would pass the ${MAX_EXEC_CALLS}-call limit of one exec`);
+        }
+        const outcomes = await runCalls(
+          members.map(
+            (m, n) => () => dispatchCall(m.step, m.key, (resolved[n] as { args: Record<string, unknown> }).args),
+          ),
+        );
+        const failed: Array<{ step: string; error: string }> = [];
+        const notRun: string[] = [];
+        for (let m = 0; m < members.length; m++) {
+          const outcome = outcomes[m];
+          const member = members[m];
+          if (outcome?.ok) {
+            // Completed siblings of a failed child stay in `partial`: their
+            // side effects happened.
+            stepKeys.push(member.key);
+            bindings[member.key] = outcome.payload;
+            if (outcome.structured !== undefined) structured[member.key] = outcome.structured;
+            echoed[member.key] = echoOf(member.step, outcome);
+          } else if (outcome) {
+            failed.push({ step: member.key, error: outcome.error });
+          } else {
+            notRun.push(member.key);
+          }
+        }
+        if (failed.length > 0 || notRun.length > 0) {
+          // `failedStep` is the first failed child as declared. `notRun` names
+          // the children never launched -- after that failure, or after a
+          // cancel -- so the reply accounts for every child of the group.
+          return failure(failed[0]?.step ?? notRun[0], failed[0]?.error ?? CANCELLED, {
+            ...(failed.length > 1 ? { alsoFailed: failed.slice(1) } : {}),
+            ...(notRun.length > 0 ? { notRun } : {}),
+          });
+        }
+        continue;
+      }
+      i++;
+
+      if (step.forEach) {
+        // One call per element of the array the forEach ref names. Everything
+        // that can be decided before the first call is: the array, the caps,
+        // and every item's args -- so a ref that fails on item 5 costs none
+        // of items 0 to 4.
+        const ref = step.forEach.$ref;
+        let items: unknown;
+        try {
+          items = resolveRef(ref, bindings, structured);
+        } catch (err) {
+          return failure(key, `step "${key}": ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (!Array.isArray(items)) {
+          return failure(
+            key,
+            `step "${key}": forEach $ref "${ref}" is not an array (${items === null ? "null" : typeof items})`,
+          );
+        }
+        if (items.length > MAX_EXEC_FANOUT) {
+          return failure(
+            key,
+            `step "${key}": forEach over ${items.length} ${items.length === 1 ? "item" : "items"}; max is ${MAX_EXEC_FANOUT}. No call of this step ran.`,
+          );
+        }
+        if (callsMade + items.length > MAX_EXEC_CALLS) {
+          return failure(
+            key,
+            `step "${key}": forEach over ${items.length} ${items.length === 1 ? "item" : "items"} would pass the ${MAX_EXEC_CALLS}-call limit of one exec. No call of this step ran.`,
+          );
+        }
+        const resolved = items.map((item, n) =>
+          resolveStepArgs(step, key, { ...bindings, [FOREACH_ITEM]: item, [FOREACH_INDEX]: n }),
+        );
+        const bad = resolved.findIndex((r) => !r.ok);
+        if (bad !== -1) {
+          return failure(key, `${(resolved[bad] as { error: string }).error} (item ${bad}). No call of this step ran.`);
+        }
+        const outcomes = await runCalls(
+          resolved.map((r) => () => dispatchCall(step, key, (r as { args: Record<string, unknown> }).args)),
+        );
+        if (outcomes.some((o) => !o?.ok)) {
+          // The step did not complete, so it is absent from `partial`; the
+          // items that DID complete are reported under `fanout`, because their
+          // side effects happened and a blind re-run would repeat them.
+          const done: Record<string, unknown> = {};
+          const failedItems: number[] = [];
+          const notRun: number[] = [];
+          outcomes.forEach((o, n) => {
+            if (o === null) notRun.push(n);
+            else if (o.ok) done[String(n)] = echoOf(step, o);
+            else failedItems.push(n);
+          });
+          const first = outcomes.find((o) => o !== null && !o.ok) as { error: string } | undefined;
+          return failure(key, first ? first.error : CANCELLED, {
+            fanout: { step: key, total: items.length, done, failed: failedItems, notRun },
+          });
+        }
+        const completed = outcomes as Array<CallOutcome & { ok: true }>;
+        stepKeys.push(key);
+        bindings[key] = completed.map((o) => o.payload);
+        // Per-item structuredContent, index-aligned; bound only when some
+        // item sent one, so `[structured]` on a text-only step still says so.
+        if (completed.some((o) => o.structured !== undefined)) structured[key] = completed.map((o) => o.structured);
+        echoed[key] = completed.map((o) => echoOf(step, o));
+        continue;
+      }
+
+      stepKeys.push(key);
+      const resolved = resolveStepArgs(step, key, bindings);
+      if (!resolved.ok) return failure(key, resolved.error);
+      let outcome: CallOutcome;
+      try {
+        outcome = await dispatchCall(step, key, resolved.args);
+      } catch (err) {
+        // Same guarantee as runCalls gives the fan-out paths: a throw must
+        // not leave the pins held.
+        await settleIdleTracking();
+        throw err;
+      }
+      if (!outcome.ok) return failure(key, outcome.error);
+      bindings[key] = outcome.payload;
+      if (outcome.structured !== undefined) structured[key] = outcome.structured;
+      echoed[key] = echoOf(step, outcome);
     }
 
     const returnKey = explicitReturn ?? stepKeys[stepKeys.length - 1];

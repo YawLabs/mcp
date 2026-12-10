@@ -456,6 +456,19 @@ describe("confirm tier on the 2025 protocol (pushed elicitation)", () => {
       expect(elicit).not.toHaveBeenCalled();
       expect(callTool).not.toHaveBeenCalled();
     });
+
+    it("dryRun asks nothing and calls nothing, even for a confirm-tier step", async () => {
+      // dryRun returns before the pipeline's confirm prompt: a "show me the
+      // plan" call must not raise a question, and must not run a step. Guards
+      // the ordering of the dry-run return against the confirm gate.
+      const { priv, callTool } = loaded(policy);
+      const elicit = answering(priv, "accept");
+      const result = await priv.handleExec({ steps, dryRun: true });
+      expect(elicit).not.toHaveBeenCalled();
+      expect(callTool).not.toHaveBeenCalled();
+      expect(result.isError).toBeFalsy();
+      expect(JSON.parse(textOf(result)).dryRun).toBe(true);
+    });
   });
 });
 

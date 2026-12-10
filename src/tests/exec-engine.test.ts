@@ -470,7 +470,7 @@ describe("exec-engine: validateExecRequest", () => {
     // argument silently dropped.
     const r = validateExecRequest({ steps: [{ tool: "gh_create_issue", arguments: { title: "x" } }] });
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.message).toContain('step 0: unknown key "arguments" (allowed: id, tool, args)');
+    if (!r.ok) expect(r.message).toContain('step 0: unknown key "arguments" (allowed: id, tool, args, pick, forEach)');
   });
 
   it("still accepts the exact allowed key set", () => {
