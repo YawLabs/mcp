@@ -4,6 +4,8 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+## 1.2.8
+
 **Added -- a local call ledger, and `yaw-mcp logs` / `yaw-mcp stats`**
 
 Every tool yaw-mcp proxies is now recorded, locally and on by default, in an append-only NDJSON file at `~/.yaw-mcp/calls.jsonl` (rotated at 5 MiB, the previous file kept as `.1`). A line holds metadata only -- when, which server and which tool, whether it was a direct call or an `mcp_connect_exec` step, the outcome, the duration and the result size -- never an argument value and never a result, so nothing you send or receive is written down. `yaw-mcp logs` reads it newest-last with `--server`, `--tool`, `--errors`, `--since 30s|15m|2h|7d`, `--limit` and `--follow`, and `yaw-mcp stats` reports per-server and per-tool counts, error rates and latencies for a window. Refusals are recorded too, naming the policy tier that refused (see the tool-policy note below), so `logs --errors` says which rule to change. The ledger is off with `YAW_MCP_CALL_LEDGER=0` (and under `YAW_MCP_DISABLE_PERSISTENCE=1`, which forbids the write); what is already recorded stays readable either way.
