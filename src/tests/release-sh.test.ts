@@ -150,12 +150,28 @@ function newTmp(prefix: string): string {
  * "defaults to 600 s" case would then read the operator's value and fail the
  * gate of the very re-run it prescribed. Cases that set it pass it explicitly
  * through runBash's env, which still overrides.
+ *
+ * GITHUB_TOKEN and MCP_REGISTRY_TOKEN go for the same reason, and they bite
+ * harder. release.sh's step-5 registry credential is resolved from exactly
+ * these two variables (mcp_registry_gh_token), so a release host -- where the
+ * release itself needs one of them exported -- is the NORMAL place to have one
+ * set, and that run is the one that gates the release. Two ways it goes wrong:
+ * the "resolves to nothing when gh errors or is absent" case passes `{}` and
+ * expects an empty environment, which an inherited token makes impossible, so
+ * the case fails and step 1 aborts the release; and the "prefers ... then gh"
+ * case would read the operator's real credential where it means to assert the
+ * gh stub's output. Measured 2026-12-11: with MCP_REGISTRY_TOKEN exported,
+ * both cases in that describe failed with the operator's own ghp_ token as the
+ * received value. Cases that want a token still set one explicitly through
+ * runBash's env, which overrides.
  */
 function baseEnv(): NodeJS.ProcessEnv {
   return Object.fromEntries(
     Object.entries(process.env).filter(
       ([k]) =>
         !k.toUpperCase().startsWith("GIT_") &&
+        k !== "GITHUB_TOKEN" &&
+        k !== "MCP_REGISTRY_TOKEN" &&
         k !== "NPM_PROPAGATION_TIMEOUT" &&
         k !== "MCP_PUBLISH_TIMEOUT_S" &&
         k !== "MCP_PUBLISH_KILL_AFTER_S",
