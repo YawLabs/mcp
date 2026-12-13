@@ -22,20 +22,21 @@
 // trade. Nothing breaks without running it; resolution falls back to the cache
 // exactly as before.
 //
-// Why npm and not `oam install`, which sounds like the obvious tool here:
+// Why npm and not `oam install`, which sounds like the obvious tool here
+// (measured against oam 0.24.0, the MIN_OAM_VERSION floor):
 //
-//   * It is frozen-lockfile only ("the default and only mode for MVP"), so it
-//     reproduces an existing lockfile and cannot acquire `@latest` into an
-//     empty directory. Something has to create the lockfile first.
-//   * Its `--precompile` buys nothing for this workload. It pre-compiles
-//     TypeScript found in installed packages, and MCP servers ship compiled
-//     JavaScript to npm -- measured across every sidecar in the default
-//     bundle, the count of runnable .ts files is zero and the precompile
-//     cache comes back empty.
-//   * Running it OVER an npm-installed tree is worse than useless: it skips
-//     lifecycle scripts unless the package is trusted (`oam trust add`), so a
-//     server that needs a postinstall -- puppeteer downloading a browser --
-//     silently loses it and fails at spawn rather than at install.
+//   * Lifecycle scripts run only for a package in oam's trust list
+//     (`oam trust add`); everything else is skipped with an OAM-PKG0007
+//     warning, so a server that needs a postinstall -- puppeteer downloading
+//     a browser -- silently loses it and fails at spawn rather than at
+//     install. This is still the blocker.
+//   * (No longer a blocker, for the record: through oam 0.23.x `oam install`
+//     was frozen-lockfile only and could not acquire `@latest` into an empty
+//     directory; 0.24.0 made plain `oam install` resolve and write the
+//     lockfile, npm-style. And `--precompile` buys nothing here either way --
+//     it pre-compiles TypeScript found in installed packages, and MCP servers
+//     ship compiled JavaScript to npm -- measured across every sidecar in the
+//     default bundle, the count of runnable .ts files is zero.)
 //
 // So npm does the install, and this file does not chain `oam install` after
 // it. That is a deliberate decision with the measurement behind it, not an

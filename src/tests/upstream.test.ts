@@ -4461,7 +4461,9 @@ describe("connectToUpstream activation failure categories", () => {
     _sdkBehavior.clientConnect = () => {
       _sdkBehavior.stderrEmitter?.emit(
         "data",
-        Buffer.from("error[OAM-RT-OOM]: JavaScript heap out of memory -- reached the 4096 MB cap (default 4 GiB)"),
+        Buffer.from(
+          "error[OAM-RT-OOM]: JavaScript heap out of memory -- reached the 8192 MB cap (default 8 GiB (node defaults to 4 GiB))",
+        ),
       );
       return Promise.reject(new Error("connection closed"));
     };

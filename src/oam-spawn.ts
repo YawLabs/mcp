@@ -296,7 +296,7 @@ export function npxSpecIndex(args: readonly string[]): number {
  * floor that is too high costs a fallback, while one that is too low hosts
  * production sidecars on a build the check never ran on.
  */
-export const MIN_OAM_VERSION = "0.23.1";
+export const MIN_OAM_VERSION = "0.24.0";
 
 /** The oam installer one-liners, as oamjs.org publishes them. Both install the
  *  current release, which always satisfies MIN_OAM_VERSION. */
@@ -430,8 +430,10 @@ export function oamBuildTreeFix(os: InstallOS, viaOamBin = false): string {
  * Recognize oam's heap-cap death in a child's stderr, and say what fixes it.
  *
  * oam caps the V8 heap -- at OAM_MAX_HEAP_MB when that is a positive number;
- * otherwise at 4 GiB, or at 75% of a Linux cgroup memory limit when that
- * figure lands between 128 MiB and 4 GiB -- and turns what node renders as an
+ * otherwise at 8 GiB (node defaults to 4 GiB; the default moved 4 GiB ->
+ * 8 GiB in oam 0.24.0, first release inside the MIN_OAM_VERSION floor), or at
+ * 75% of a Linux cgroup memory limit when that figure lands between 128 MiB
+ * and 8 GiB -- and turns what node renders as an
  * ungraceful "Ineffective mark-compacts near heap limit" abort into a
  * deterministic exit 134 with `error[OAM-RT-OOM]` on stderr, stdout left clean
  * so the protocol channel is not corrupted on the way out. That is a BETTER
@@ -444,9 +446,11 @@ export function oamBuildTreeFix(os: InstallOS, viaOamBin = false): string {
  * non-numeric value does NOT remove it: from oam 0.18.0 (#223, inside the
  * MIN_OAM_VERSION floor) such a value is ignored with one stderr warning per
  * process (`oam: warning: OAM_MAX_HEAP_MB="0" is not a positive whole number
- * of megabytes; ignoring it and keeping the 4096 MB heap cap`, measured), and
- * a cap hit still exits 134 with `error[OAM-RT-OOM]`, so this hint fires for
- * it too. An empty or whitespace-only value reads as unset, with no warning.
+ * of megabytes; ignoring it and keeping the 8192 MB heap cap`, re-measured on
+ * 0.24.0 -- the number tracks the default, so 0.23.1 and earlier said 4096),
+ * and a cap hit still exits 134 with `error[OAM-RT-OOM]`, so this hint fires
+ * for it too. An empty or whitespace-only value reads as unset, with no
+ * warning.
  * (Below 0.18.0 such a value removed the cap and the child died of a raw V8
  * abort with no banner; the floor gates that oam out.)
  *
@@ -1423,11 +1427,11 @@ async function probeOamUncached(run: (bin: string) => Promise<string>, generatio
         minVersion: MIN_OAM_VERSION,
         // The floor is a released oam (the last one verify:oam-floor passed
         // on), so below-min always means out of date, and oam updates itself
-        // in place. oam 0.20.0+ refuses `self-update` for a binary inside
-        // node_modules, but oam is never published to npm, so no installer
-        // puts one there: only a hand-pointed OAM_BIN could, and that is not
-        // a case this remedy (or its copies in doctor, install, upgrade and
-        // verify-oam-floor) needs to special-case.
+        // in place. oam is not published to npm, so no installer puts a copy
+        // anywhere a package manager would own -- and 0.24.0 removed even the
+        // old node_modules-tree refusal -- so the one remedy below needs no
+        // special-casing (nor do its copies in doctor, install, upgrade and
+        // verify-oam-floor).
         updateWith: "oam self-update",
         // ...but updating alone changes nothing here. A non-timeout verdict
         // like this one is cached for the process lifetime and only cleared by

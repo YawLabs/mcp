@@ -3473,8 +3473,8 @@ function renderOamRuntimeSection(opts: {
     print(`  binary:  installed (v${probe.version}) -- below min ${MIN_OAM_VERSION}; IGNORED, servers run on node`);
     // The floor is a released oam (the last one verify:oam-floor passed on),
     // so "below min" is always "out of date" rather than "wrong build" -- and
-    // oam updates itself in place (oam is never on npm, so no installer leaves
-    // a node_modules copy that refuses to; see the updateWith note in
+    // oam updates itself in place (oam is not on npm, and 0.24.0 removed the
+    // old node_modules-tree self-update refusal; see the updateWith note in
     // oam-spawn.ts). Naming the one command that fixes it beats
     // re-running an installer that has to be looked up.
     //

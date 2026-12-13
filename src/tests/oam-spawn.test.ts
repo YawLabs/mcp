@@ -3838,7 +3838,7 @@ describe("MIN_OAM_VERSION freshness floor", () => {
   /** The ratchet. ONE literal, and the title is built from it, so the two
    *  cannot say different numbers -- the title used to name 0.13.0 while the
    *  body asserted 0.13.1. */
-  const FLOOR = "0.23.1";
+  const FLOOR = "0.24.0";
 
   it(`is at least ${FLOOR} (bump this literal when you bump the floor)`, () => {
     // POLICY (see the constant's doc): the floor is the last oam release the
@@ -4219,7 +4219,8 @@ describe("oamInstallAdvice", () => {
 
 describe("oamHeapOomHint", () => {
   it("recognizes oam's heap-cap death and names the lever that fixes it", () => {
-    const banner = "error[OAM-RT-OOM]: JavaScript heap out of memory -- reached the 4096 MB cap (default 4 GiB)";
+    const banner =
+      "error[OAM-RT-OOM]: JavaScript heap out of memory -- reached the 8192 MB cap (default 8 GiB (node defaults to 4 GiB))";
     const hint = oamHeapOomHint(banner);
     expect(hint).not.toBeNull();
     expect(hint).toContain("OAM_MAX_HEAP_MB");

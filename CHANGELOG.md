@@ -4,6 +4,14 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Changed -- the oam floor moves to 0.24.0**
+
+`npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.24.0 through `oam run` on 2026-12-13 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.23.1. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.
+
+**Changed -- oam 0.24.0 notes**
+
+With the floor at 0.24.0, the docs and comments say what that oam does: the engine's default V8 heap cap is 8 GiB (4 GiB before this release, node's own default), so the cgroup band -- 75% of a container memory limit -- now applies from 128 MiB up to 8 GiB, and the OOM banner's default label reads `default 8 GiB (node defaults to 4 GiB)`; the invalid-`OAM_MAX_HEAP_MB` warning names the default cap it kept (8192 MB on this floor, measured). oam 0.24.0 also removed `oam self-update`'s refusal to replace a binary inside a node_modules tree, so the below-min remedy notes no longer hedge around it, and the `sidecars` decision note is re-measured: plain `oam install` now resolves and writes the lockfile (through 0.23.x it was frozen-lockfile only), while the lifecycle-script trust gate -- skipped scripts with an OAM-PKG0007 warning unless the package is trusted -- is still what keeps sidecar installs on npm.
+
 ## 1.2.8
 
 **Added -- a local call ledger, and `yaw-mcp logs` / `yaw-mcp stats`**

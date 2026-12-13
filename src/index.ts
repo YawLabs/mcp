@@ -795,11 +795,13 @@ if (subcommand === "compliance") {
                                somewhere PATH does not reach. Default: \`oam\`
                                (\`oam.exe\` on Windows).
     OAM_MAX_HEAP_MB               Read by oam, not by yaw-mcp: raises the V8
-                               heap cap oam applies to a hosted server (4 GiB
-                               by default; can be lower inside a memory-limited
-                               Linux container). Set it in that server's \`env\`
-                               in bundles.json when a hosted sidecar dies with a
-                               heap out-of-memory error, or give that server
+                               heap cap oam applies to a hosted server (8 GiB
+                               by default on the oam floor this build requires,
+                               4 GiB before oam 0.24.0; can be lower inside a
+                               memory-limited Linux container). Set it in that
+                               server's \`env\` in bundles.json when a hosted
+                               sidecar dies with a heap out-of-memory error, or
+                               give that server
                                \`"runtime": "node"\`. oam also honors node's
                                own \`NODE_OPTIONS=--max-old-space-size=<mb>\`
                                in that \`env\`, or the flag on a \`node\`
