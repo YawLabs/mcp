@@ -296,7 +296,7 @@ export function npxSpecIndex(args: readonly string[]): number {
  * floor that is too high costs a fallback, while one that is too low hosts
  * production sidecars on a build the check never ran on.
  */
-export const MIN_OAM_VERSION = "0.24.0";
+export const MIN_OAM_VERSION = "0.25.0";
 
 /** The oam installer one-liners, as oamjs.org publishes them. Both install the
  *  current release, which always satisfies MIN_OAM_VERSION. */
@@ -431,7 +431,7 @@ export function oamBuildTreeFix(os: InstallOS, viaOamBin = false): string {
  *
  * oam caps the V8 heap -- at OAM_MAX_HEAP_MB when that is a positive number;
  * otherwise at 8 GiB (node defaults to 4 GiB; the default moved 4 GiB ->
- * 8 GiB in oam 0.24.0, first release inside the MIN_OAM_VERSION floor), or at
+ * 8 GiB in oam 0.24.0, now below the MIN_OAM_VERSION floor), or at
  * 75% of a Linux cgroup memory limit when that figure lands between 128 MiB
  * and 8 GiB -- and turns what node renders as an
  * ungraceful "Ineffective mark-compacts near heap limit" abort into a
@@ -447,7 +447,8 @@ export function oamBuildTreeFix(os: InstallOS, viaOamBin = false): string {
  * MIN_OAM_VERSION floor) such a value is ignored with one stderr warning per
  * process (`oam: warning: OAM_MAX_HEAP_MB="0" is not a positive whole number
  * of megabytes; ignoring it and keeping the 8192 MB heap cap`, re-measured on
- * 0.24.0 -- the number tracks the default, so 0.23.1 and earlier said 4096),
+ * 0.24.0 and again on 0.25.0 -- the number tracks the default, so 0.23.1 and
+ * earlier said 4096),
  * and a cap hit still exits 134 with `error[OAM-RT-OOM]`, so this hint fires
  * for it too. An empty or whitespace-only value reads as unset, with no
  * warning.
@@ -1688,12 +1689,14 @@ const HEAP_MB = POSITIVE_INT;
  * oam 0.19.5 (then the floor) on 2026-11-09; re-measured against 0.22.0 (then
  * the floor, its Node-26-target work having reworked both execArgv and the
  * flag tables) on 2026-11-28, with the local node at v26.13.1 -- the parity
- * target oam 0.22.0 pins -- and re-run on 0.23.0 and again on 0.23.1 (the
- * floor since 2026-12-03), where every flag behaved the same. The flag tables
- * have not moved since the 2026-11-28 measurement: `crates/oam_cli/src` is
- * byte-identical across v0.23.0 and v0.23.1, and the v0.22.0 -> v0.23.0 diff
- * in it touches only `oam install`/`oam trust` project-root resolution
- * (measured 2026-12-03). On every oam at or above the floor the
+ * target oam 0.22.0 pins -- and re-run on 0.23.0 and again on 0.23.1, where
+ * every flag behaved the same. The flag tables have not moved since the
+ * 2026-11-28 measurement: the `crates/oam_cli/src/main.rs` slice holding
+ * `NODE_STYLE_FLAGS`, `SPACED_VALUE_FLAGS` and
+ * `lift_node_flags_after_subcommand` is byte-identical from v0.22.0 through
+ * v0.25.0 (measured 2026-12-15), and every hunk of the v0.24.0 -> v0.25.0
+ * diff in that file starts at line 2803, after the whole `oam run` front
+ * end. On every oam at or above the floor the
  * oam-runtime-contract test confirms each one is accepted and kept in
  * execArgv. oam accepts more (its NODE_STYLE_FLAGS,
  * crates/oam_cli/src/main.rs); this list is the subset whose behavior matched
@@ -1896,9 +1899,8 @@ export function describeNodeFlagRefusal(flag: string, why: NodeFlagRefusal): str
  * without `=`: oam's own clap options (--check, --record, --replay) and the
  * node-style flags oam lifts with a spaced value
  * (lift_node_flags_after_subcommand and SPACED_VALUE_FLAGS in
- * crates/oam_cli/src/main.rs, unchanged from tag v0.22.0 through v0.23.1 --
- * that file is byte-identical across v0.23.0 and v0.23.1, and the v0.22.0 ->
- * v0.23.0 diff leaves both tables alone, measured 2026-12-03; --title joined
+ * crates/oam_cli/src/main.rs, one unchanged slice from tag v0.22.0 through
+ * v0.25.0, measured 2026-12-15; --title joined
  * the spaced set in 0.22.0). A parser looking for the entry in an `oam [flags] run [flags]
  * <entry>` argv has to skip the value too, or `run --check warn x.ts` reads
  * `warn` as the entry. One asymmetry, measured on 0.22.0 (2026-11-28):
@@ -2378,7 +2380,10 @@ function npmrcValue(raw: string): string {
  *  no machine, readdirSync threw, and every npx sidecar quietly stayed on npx.
  *  Mirrored exactly, escapes included: `\${VAR}` is a literal `${VAR}` (an odd
  *  run of backslashes escapes), and a name the environment does not carry is
- *  left as written rather than replaced with "" -- which is what npm does too.
+ *  left as written rather than replaced with "" -- which is what npm does too,
+ *  unless the reference is written `${VAR?}`: npm's `?` modifier blanks an
+ *  unset NAME to "", and the `?` is a modifier, not part of the name (see
+ *  expandNpmrcEnv).
  *  Expanded BEFORE the `~/` step below, in npm's order.
  *
  *  `~/` is expanded, because npm expands it for path-typed config fields
@@ -2410,15 +2415,27 @@ function npmrcCache(file: string): string | null {
   return last;
 }
 
-/** npm's envReplace, verbatim in behaviour: `${NAME}` becomes the environment's
- *  value for NAME; an odd number of backslashes ahead of it escapes (half of
- *  them survive, the reference stays literal); an even number is halved and
- *  the reference expands; an unset NAME is left as the literal `${NAME}`. */
+/** npm's envReplace, verbatim in behaviour: npm 11's
+ *  `@npmcli/config/lib/env-replace.js`, whose regex is
+ *  `(?<!\\)(\\*)\$\{([^${}?]+)(\?)?\}`. `${NAME}` becomes the environment's
+ *  value for NAME; `${NAME?}` becomes that value too, but an unset NAME
+ *  blanks to the empty string instead of staying literal; without the `?` an
+ *  unset NAME is left as the literal `${NAME}`; an odd number of backslashes
+ *  ahead of it escapes (half of them survive, the reference stays literal);
+ *  an even number is halved and the reference expands.
+ *
+ *  The `?` modifier and the `([^${}?]+)` name class are what a probe against
+ *  the installed npm 11.21.3 showed the earlier regex got wrong: it put `?`
+ *  in the name class, so `${XDG_CACHE_HOME?}` stayed literal where npm
+ *  expands it or blanks it. oam 0.25.0 records its own expand() as an exact
+ *  port of the same npm 11 file, verified against the real npm module by
+ *  fuzz (YawLabs/oam#537). */
 function expandNpmrcEnv(value: string, env: NodeJS.ProcessEnv = process.env): string {
-  return value.replace(/(\\*)\$\{([^${}]+)\}/g, (orig, esc: string, name: string) => {
+  return value.replace(/(?<!\\)(\\*)\$\{([^${}?]+)(\?)?\}/g, (orig, esc: string, name: string, modifier?: string) => {
     if (esc.length % 2 === 1) return orig.slice((esc.length + 1) / 2);
-    const val = env[name];
-    return esc.slice(esc.length / 2) + (val === undefined ? `\${${name}}` : val);
+    const fallback = modifier === "?" ? "" : `\${${name}}`;
+    const val = env[name] !== undefined ? env[name] : fallback;
+    return esc.slice(esc.length / 2) + val;
   });
 }
 

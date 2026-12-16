@@ -2632,6 +2632,91 @@ describe("npmCacheDir", () => {
     }
   });
 
+  it("blanks an unset ${VAR?}, expands a set one, and keeps ? out of the name, as npm 11 does", () => {
+    // npm's `?` modifier (env-replace.js's `([^${}?]+)(\?)?`): `${NAME?}` is
+    // the value when set and "" when unset, and `${NAME?}` is NOT a name that
+    // contains `?`. The earlier regex put `?` in the name class, so a
+    // `${YAW_MCP_TEST_NPMRC_CACHE?}` value stayed literal here and named a
+    // directory npm never creates -- probed against the installed npm 11.
+    delete process.env.YAW_MCP_TEST_NPMRC_UNSET;
+    const dir = join(tmpdir(), "cache-ENVREFQ");
+    process.env.YAW_MCP_TEST_NPMRC_CACHE = dir;
+    const set = brokerWithNpmrc("${YAW_MCP_TEST_NPMRC_CACHE?}");
+    const setInPath = brokerWithNpmrc("${YAW_MCP_TEST_NPMRC_CACHE?}/npm");
+    const unset = brokerWithNpmrc("${YAW_MCP_TEST_NPMRC_UNSET?}/npm");
+    try {
+      expect(npmCacheDir(set.url)).toBe(dir);
+      expect(npmCacheDir(setInPath.url)).toBe(`${dir}/npm`);
+      expect(npmCacheDir(unset.url)).toBe("/npm");
+    } finally {
+      delete process.env.YAW_MCP_TEST_NPMRC_CACHE;
+      set.cleanup();
+      setInPath.cleanup();
+      unset.cleanup();
+    }
+  });
+
+  it("halves an even run of backslashes and still expands the reference, as npm does", () => {
+    // env-replace.js: k backslashes before `${` leave k/2 backslashes and
+    // expand the reference; an odd k is the escape (tested above). The
+    // single-quoted fixture keeps the two backslashes literal through
+    // npmrcValue's quoting rule, so expandNpmrcEnv sees `\\${VAR}` and must
+    // emit `\` plus the value -- half the backslashes, still expanded.
+    const dir = join(tmpdir(), "cache-ENVREF-EVEN");
+    process.env.YAW_MCP_TEST_NPMRC_CACHE = dir;
+    const even = brokerWithNpmrc("'\\\\${YAW_MCP_TEST_NPMRC_CACHE}'");
+    try {
+      expect(npmCacheDir(even.url)).toBe(`\\${dir}`);
+    } finally {
+      delete process.env.YAW_MCP_TEST_NPMRC_CACHE;
+      even.cleanup();
+    }
+  });
+
+  it("expands a variable that is set but empty to the empty string, not to its literal name", () => {
+    // env[name] !== undefined is the rule: a variable PRESENT with "" is the
+    // value, where an unset one stays literal. A truthiness check on env[name]
+    // would leave `${VAR}` in the path for a variable the environment defines
+    // as empty.
+    process.env.YAW_MCP_TEST_NPMRC_EMPTY = "";
+    const a = brokerWithNpmrc("a${YAW_MCP_TEST_NPMRC_EMPTY}b");
+    try {
+      expect(npmCacheDir(a.url)).toBe("ab");
+    } finally {
+      delete process.env.YAW_MCP_TEST_NPMRC_EMPTY;
+      a.cleanup();
+    }
+  });
+
+  it("skips a cache= line that expands to nothing, so it cannot erase a real one above it", () => {
+    // `${VAR?}` can blank to "": npmrcCache skips an empty value rather than
+    // latching it as the last key. Latched, last-key-wins would shadow the
+    // real setting on the line above and the resolver would fall through to
+    // the default cache (or null) -- every npx sidecar quietly back on npx.
+    const dir = join(tmpdir(), "cache-ENVREF-REAL");
+    delete process.env.YAW_MCP_TEST_NPMRC_UNSET;
+    const a = brokerWithNpmrc(`${dir}\ncache=\${YAW_MCP_TEST_NPMRC_UNSET?}`);
+    try {
+      expect(npmCacheDir(a.url)).toBe(dir);
+    } finally {
+      a.cleanup();
+    }
+  });
+
+  it("leaves an escaped ${VAR?} literal, as npm does", () => {
+    // The escape branch and the `?` modifier together: one backslash before
+    // `${` is consumed and the whole `${...?}` stays as written (the earlier
+    // `${VAR?}` test covers the unescaped modifier).
+    process.env.YAW_MCP_TEST_NPMRC_CACHE = join(tmpdir(), "cache-ENVREF-ESC");
+    const a = brokerWithNpmrc("\\${YAW_MCP_TEST_NPMRC_CACHE?}");
+    try {
+      expect(npmCacheDir(a.url)).toBe("${YAW_MCP_TEST_NPMRC_CACHE?}");
+    } finally {
+      delete process.env.YAW_MCP_TEST_NPMRC_CACHE;
+      a.cleanup();
+    }
+  });
+
   // Every case below yields a cache dir that does not exist if it is decoded
   // wrong, after which readdirSync throws, npmCacheNpxNodeModules returns [],
   // and every npx sidecar quietly stays on npx -- indistinguishable from "no
@@ -3838,7 +3923,7 @@ describe("MIN_OAM_VERSION freshness floor", () => {
   /** The ratchet. ONE literal, and the title is built from it, so the two
    *  cannot say different numbers -- the title used to name 0.13.0 while the
    *  body asserted 0.13.1. */
-  const FLOOR = "0.24.0";
+  const FLOOR = "0.25.0";
 
   it(`is at least ${FLOOR} (bump this literal when you bump the floor)`, () => {
     // POLICY (see the constant's doc): the floor is the last oam release the

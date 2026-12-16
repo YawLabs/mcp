@@ -796,7 +796,8 @@ if (subcommand === "compliance") {
                                (\`oam.exe\` on Windows).
     OAM_MAX_HEAP_MB               Read by oam, not by yaw-mcp: raises the V8
                                heap cap oam applies to a hosted server (8 GiB
-                               by default on the oam floor this build requires,
+                               by default on oam 0.24.0 and later -- the oam
+                               floor this build requires is 0.25.0 -- and
                                4 GiB before oam 0.24.0; can be lower inside a
                                memory-limited Linux container). Set it in that
                                server's \`env\` in bundles.json when a hosted

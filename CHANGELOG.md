@@ -4,6 +4,14 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Changed -- the oam floor moves to 0.25.0**
+
+`npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.25.0 through `oam run` on 2026-12-15 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.24.0. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.
+
+**Changed -- oam 0.25.0 notes**
+
+oam 0.25.0 is a package-manager release: its changes are in the `oam_pkg` crate behind `oam add` / `oam install` / `oam update` / `oam remove`, `.npmrc` handling and the registry client (a strict project `.npmrc` now fails the command with `OAM-PKG0025` instead of falling back to the public registry -- measured live; a transitive spec it cannot resolve warns `OAM-PKG0024` and is left out of the lockfile; `Retry-After` honoured; several resolver and lockfile fixes), plus the `oam_explain` catalogue for the new codes. Nothing yaw-mcp calls changed: `crates/oam_cli/src/main.rs` is byte-identical to 0.24.0 through line 2802 -- the `oam run` front end, the node-flag tables and the subcommand dispatch -- and the 14 hunks after it touch only the package commands (`make_lockfile_current`, `install`/`add`/`update`, `write_lockfile_from_tree`); `oam trust`'s body and `oam self-update` (its own file) are unchanged, and the flag-table slice is one unchanged blob from v0.22.0 through v0.25.0. The 2026-12-15 real-oam contract run passes on 0.25.0. The engine's 8 GiB heap default is unchanged and the invalid-`OAM_MAX_HEAP_MB` warning was re-measured on 0.25.0 (still `8192 MB`); the lifecycle-script trust gate is re-measured too (`oam install` on esbuild@0.25.0 still prints the `OAM-PKG0007` skip warning and skips the postinstall), so `yaw-mcp sidecars install` stays on npm. Separately, yaw-mcp's own `.npmrc` `${VAR}` reader (used to find npm's `_npx` cache -- npm's parser, not oam's) disagreed with real npm 11.21.3 on npm's `${VAR?}` modifier, which the earlier regex read as part of the name; it now matches npm 11's `env-replace.js` exactly, measured against the installed copy.
+
 ## 1.2.9
 
 **Changed -- the oam floor moves to 0.24.0**
