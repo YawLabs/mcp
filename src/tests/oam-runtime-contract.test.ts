@@ -577,7 +577,9 @@ describe.skipIf(OAM === null)(`oam undici shim contract (oam ${probe.version ?? 
     const anchor = nodePath.join(process.cwd(), "package.json");
     const probePath = writeProbeIn(dir, "abort-mid-body.mjs", PROBE);
     const parse = (r: Run, label: string): Report => {
-      expect(r.code, `${label} stderr: ${r.stderr}`).toBe(0);
+      // stdout carries the probe's own report (the watchdog's `phase: "hung"`
+      // line included), so print both streams rather than an empty stderr.
+      expect(r.code, `${label} exit ${r.code}, stdout: ${r.stdout}, stderr: ${r.stderr}`).toBe(0);
       // writeProbeIn appends its own execArgv report line after the probe's,
       // so pick the report by its shape rather than by position.
       const reports: Report[] = [];
@@ -592,10 +594,13 @@ describe.skipIf(OAM === null)(`oam undici shim contract (oam ${probe.version ?? 
       return reports[0] as Report;
     };
     const report = await withTrickleServer(async (url) => {
-      const env = (mode: "oam" | "node"): NodeJS.ProcessEnv => ({
-        ...process.env,
-        PROBE_CONFIG: JSON.stringify({ url, mode, anchor }),
-      });
+      // Same as runBoth: no NODE_OPTIONS, so an outer knob (e.g. one oam
+      // refuses at startup, exit 9) cannot fail a case about the abort signal.
+      const env = (mode: "oam" | "node"): NodeJS.ProcessEnv => {
+        const e: NodeJS.ProcessEnv = { ...process.env, PROBE_CONFIG: JSON.stringify({ url, mode, anchor }) };
+        delete e.NODE_OPTIONS;
+        return e;
+      };
       const [oamRun, nodeRun] = await Promise.all([
         runOam(["run", probePath], env("oam")),
         runNode([probePath], env("node")),

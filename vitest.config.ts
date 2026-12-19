@@ -44,6 +44,10 @@ const TIMING_SENSITIVE = [
   // Spawns the real powershell.exe (DPAPI) against vault-remember.ts's store
   // deadline; in the parallel run the process start alone overran it.
   "src/tests/vault-remember-dpapi.test.ts",
+  // Spawns real oam and node children; the undici abort case asserts headers
+  // arrive and the rejection follows the abort inside 3 s budgets, which only
+  // mean something measured on an idle box.
+  "src/tests/oam-runtime-contract.test.ts",
 ];
 
 // Worker cap on Windows, the cap typed's root vitest.config.ts applies there
