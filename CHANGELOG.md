@@ -4,6 +4,14 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Changed -- the oam floor moves to 0.26.0**
+
+`npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.26.0 through `oam run` on 2026-12-18 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.25.0. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.
+
+**Changed -- oam 0.26.0 notes**
+
+oam 0.26.0 is a runtime-only release: outside the bench/conformance tooling (`xtask/`) its code diff from 0.25.0 touches two crates under `crates/` and nothing yaw-mcp calls -- `crates/oam_cli/src/main.rs` is byte-identical between v0.25.0 and v0.26.0, so the `oam run` front end, the node-flag tables, `oam trust` and `oam self-update` are unchanged, and the flag-table slice stays one unchanged blob from v0.22.0 through v0.26.0 (measured 2026-12-18). The real-oam contract run passes on 0.26.0, and grows a 27th case: `undici.request(url, { signal })` (oam's shim) aborts a body read mid-stream with the exact abort reason, as node's undici does -- pinned because yaw-mcp's uv download puts its 20-minute wall-clock bound on that signal. What 0.26.0 changes is under the broker's sidecars: on Windows arm64, `crypto.createHash('sha1'|'sha256'|'sha384'|'sha512')` routes through ring's BoringSSL ARMv8 assembly instead of RustCrypto's soft backend (measured here, Windows arm64: SHA-256 of 640 MB in 410 ms on 0.26.0, 1627 ms on 0.25.0, 1653 ms on node; digests match node byte-for-byte), and the HTTP/1 pool's fresh-connection gate (`FRESH_GATE`) shrank from 1 ms to 250 us (the wait has been a yield to the reactor, not a timer, since 0.23.0; 0.26.0 only shrank the window -- measured here: 200 sequential keep-alive loopback fetches 0.45 ms/req on 0.26.0, 1.183 ms/req on 0.25.0, 0.215 ms/req on node). Both are transparent to yaw-mcp: no workaround or behavior in yaw-mcp was gated on either, so nothing is retired, and the floor moves for the runtime fixes. The engine's 8 GiB heap default and the invalid-`OAM_MAX_HEAP_MB` warning are unchanged (re-measured on 0.26.0: still `8192 MB`); `oam install` on esbuild@0.25.0 still prints the `OAM-PKG0007` skip warning and skips the postinstall, so `yaw-mcp sidecars install` stays on npm.
+
 ## 1.2.10
 
 **Changed -- the oam floor moves to 0.25.0**

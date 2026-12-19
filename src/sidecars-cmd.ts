@@ -23,7 +23,7 @@
 // exactly as before.
 //
 // Why npm and not `oam install`, which sounds like the obvious tool here
-// (re-measured against oam 0.25.0, the MIN_OAM_VERSION floor: `oam install`
+// (re-measured against oam 0.26.0, the MIN_OAM_VERSION floor: `oam install`
 // on a package with a postinstall -- esbuild@0.25.0 -- still prints
 // `warning[OAM-PKG0007]: esbuild@0.25.0 has lifecycle script(s) (postinstall)
 // -- skipped; run 'oam trust add esbuild' to allow` and installs it with the
@@ -37,10 +37,13 @@
 //   * (No longer a blocker, for the record: through oam 0.23.x `oam install`
 //     was frozen-lockfile only and could not acquire `@latest` into an empty
 //     directory; 0.24.0 made plain `oam install` resolve and write the
-//     lockfile, npm-style. 0.25.0 adds nothing here for sidecars: its changes
-//     are the package manager's resolver, lockfile, `.npmrc` and registry
-//     client, none of which yaw-mcp calls -- `oam run`, `oam trust` and
-//     `oam self-update` are unchanged from 0.24.0. And `--precompile` buys
+//     lockfile, npm-style. 0.25.0 and 0.26.0 add nothing here for sidecars:
+//     0.25.0's changes are the package manager's resolver, lockfile, `.npmrc`
+//     and registry client, none of which yaw-mcp calls, and 0.26.0's are
+//     runtime-only (ring-backed SHA on Windows arm64, a 250 us HTTP pool
+//     fresh gate) -- `crates/oam_cli/src/main.rs` is byte-identical from
+//     0.25.0 to 0.26.0, so `oam run`, `oam trust` and `oam self-update` are
+//     unchanged from 0.24.0. And `--precompile` buys
 //     nothing here either way -- it pre-compiles TypeScript found in
 //     installed packages, and MCP servers ship compiled JavaScript to npm --
 //     measured across every sidecar in the default bundle, the count of
