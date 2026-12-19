@@ -20,6 +20,7 @@
 // for its test gate, so a release cannot ship with these contracts unmeasured.
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -103,6 +104,45 @@ function runOam(args: string[], env: NodeJS.ProcessEnv): Promise<Run> {
     child.on("error", reject);
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
+}
+
+/** The LOCAL node, because `runOam` pins its first argument to the oam
+ *  binary and the claims below are about the PAIR -- a reason goes
+ *  stale when either side moves. Callers pass the stripped env they
+ *  build for the oam side: without it the control would inherit the
+ *  live NODE_OPTIONS (measured: with NODE_OPTIONS=--no-warnings set, the
+ *  --pending-deprecation control prints no DEP0111 and the case
+ *  false-fails), and an outer knob must not decide a case that is about
+ *  another flag. */
+function runNode(args: string[], env: NodeJS.ProcessEnv): Promise<Run> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (d: string) => {
+      stdout += d;
+    });
+    child.stderr.setEncoding("utf8").on("data", (d: string) => {
+      stderr += d;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+/** One probe shape for every case: write any caller-supplied statements,
+ *  then print execArgv as the LAST stdout line, so every case can parse
+ *  stdout and read stderr for what the runtime itself printed (a deprecation
+ *  warning, a refusal). stdout stays the report channel, as it is for a
+ *  hosted sidecar. Module-level, taking its directory, so the describes that
+ *  each own a temp dir can share it. */
+function writeProbeIn(dir: string, name: string, statements = ""): string {
+  const p = nodePath.join(dir, name);
+  writeFileSync(
+    p,
+    [statements, "process.stdout.write(JSON.stringify({ execArgv: process.execArgv }) + '\\n');"].join("\n"),
+  );
+  return p;
 }
 
 describe.skipIf(OAM === null)(`oam runtime contracts (oam ${probe.version ?? "absent"})`, () => {
@@ -308,42 +348,9 @@ describe.skipIf(OAM === null)(`oam exclusion re-measurement (oam ${probe.version
     rmSync(dir, { recursive: true, force: true });
   });
 
-  /** One probe shape for every case: run any caller-supplied statements, then
-   *  print execArgv as the ONLY stdout line, so every case can parse stdout
-   *  and read stderr for what the runtime itself printed (a deprecation
-   *  warning, a refusal). stdout stays the report channel, as it is for a
-   *  hosted sidecar. */
+  /** Bound to this describe's temp dir; see writeProbeIn for the shape. */
   function writeProbe(name: string, statements = ""): string {
-    const p = nodePath.join(dir, name);
-    writeFileSync(
-      p,
-      [statements, "process.stdout.write(JSON.stringify({ execArgv: process.execArgv }) + '\\n');"].join("\n"),
-    );
-    return p;
-  }
-
-  /** The LOCAL node, because `runOam` pins its first argument to the oam
-   *  binary and the exclusion claims are about the PAIR -- a reason goes
-   *  stale when either side moves. Takes the same stripped env runBoth
-   *  builds for the oam side: without it the control would inherit the
-   *  live NODE_OPTIONS (measured: with NODE_OPTIONS=--no-warnings set, the
-   *  --pending-deprecation control prints no DEP0111 and the case
-   *  false-fails), and an outer knob must not decide a case that is about
-   *  another flag. */
-  function runNode(args: string[], env: NodeJS.ProcessEnv): Promise<Run> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.setEncoding("utf8").on("data", (d: string) => {
-        stdout += d;
-      });
-      child.stderr.setEncoding("utf8").on("data", (d: string) => {
-        stderr += d;
-      });
-      child.on("error", reject);
-      child.on("close", (code) => resolve({ code, stdout, stderr }));
-    });
+    return writeProbeIn(dir, name, statements);
   }
 
   /** The flag on OAM the way the rewrite would carry it (after `run`, `=`
@@ -439,4 +446,188 @@ describe.skipIf(OAM === null)(`oam exclusion re-measurement (oam ${probe.version
       expect(nodeSeen.execArgv).toContain("--process-timeout=30s");
     },
   );
+});
+
+describe.skipIf(OAM === null)(`oam undici shim contract (oam ${probe.version ?? "absent"})`, () => {
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(nodePath.join(tmpdir(), "yaw-oam-undici-"));
+  });
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A URL that serves headers at once and then trickles a chunk every 200 ms
+   *  forever, so a body read never finishes on its own. Each test gets its own
+   *  server and closes it in a finally: the connection is still open when the
+   *  probe aborts, so closeAllConnections() is what lets close() return rather
+   *  than wait for a keep-alive socket that would outlive the case. */
+  async function withTrickleServer<T>(fn: (url: string) => Promise<T>): Promise<T> {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.write("x");
+      const iv = setInterval(() => res.write("x"), 200);
+      res.on("close", () => clearInterval(iv));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    const port = typeof address === "object" && address !== null ? address.port : 0;
+    try {
+      return await fn(`http://127.0.0.1:${port}/blob`);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  /** The probe both halves run, configured through PROBE_CONFIG so the same
+   *  file is measured on both runtimes. It mirrors fetchWithRedirects' body
+   *  read in uv-bootstrap.ts: undici's request() with idle timers far above
+   *  the abort and an AbortSignal, an abort fired ~400 ms in -- after headers,
+   *  while the body is still streaming -- carrying one Error as its reason,
+   *  then `await res.body.arrayBuffer()` and a JSON report of what the
+   *  rejection was. It exits on its own after the report (measured: the leak
+   *  of the abandoned connection does not hold either runtime open). */
+  const PROBE = [
+    "const CONFIG = JSON.parse(process.env.PROBE_CONFIG);",
+    "const ABORT_AFTER_MS = 400;",
+    "const REASON = new Error('deadline');",
+    "const { request } = CONFIG.mode === 'oam'",
+    "  ? await import('undici')",
+    "  : await (async () => {",
+    "      const { createRequire } = await import('node:module');",
+    "      const { pathToFileURL } = await import('node:url');",
+    "      return import(pathToFileURL(createRequire(CONFIG.anchor).resolve('undici')).href);",
+    "    })();",
+    "const controller = new AbortController();",
+    "const t0 = performance.now();",
+    "const res = await request(CONFIG.url, {",
+    "  method: 'GET',",
+    "  headersTimeout: 30000,",
+    "  bodyTimeout: 30000,",
+    "  signal: controller.signal,",
+    "});",
+    "const headersAt = performance.now() - t0;",
+    // Armed only once headers are in, so the abort is guaranteed to land
+    // mid-body whatever the launcher's startup time was.
+    "let settled = false;",
+    "let settledAtAbort = null;",
+    "let abortedAt = 0;",
+    "const timer = setTimeout(() => {",
+    "  settledAtAbort = settled;",
+    "  abortedAt = performance.now() - t0;",
+    "  controller.abort(REASON);",
+    "}, ABORT_AFTER_MS);",
+    // A signal-ignoring runtime would leave the read pending forever, out to
+    // the 30 s bodyTimeout and past this case's own timeout, with the child
+    // still running. The watchdog makes that failure crisp and bounded.
+    "const watchdog = setTimeout(() => {",
+    "  process.stdout.write(JSON.stringify({ headersAt, settledAtAbort, outcome: { phase: 'hung' } }) + '\\n');",
+    "  process.exit(3);",
+    "}, 8000);",
+    "let outcome;",
+    "try {",
+    "  const buf = await res.body.arrayBuffer();",
+    "  settled = true;",
+    "  outcome = { phase: 'body-resolved', bytes: buf.byteLength };",
+    "} catch (e) {",
+    "  settled = true;",
+    "  outcome = {",
+    "    phase: 'body-rejected',",
+    "    name: e?.name ?? null,",
+    "    message: e?.message ?? null,",
+    "    sameReason: e === REASON,",
+    "    sinceAbortMs: abortedAt === 0 ? null : performance.now() - t0 - abortedAt,",
+    "  };",
+    "}",
+    "clearTimeout(timer);",
+    "clearTimeout(watchdog);",
+    "process.stdout.write(JSON.stringify({ headersAt, settledAtAbort, outcome }) + '\\n');",
+  ].join("\n");
+
+  interface Report {
+    headersAt: number;
+    settledAtAbort: boolean | null;
+    outcome: {
+      phase: string;
+      name?: string | null;
+      message?: string | null;
+      sameReason?: boolean;
+      sinceAbortMs?: number | null;
+      bytes?: number;
+    };
+  }
+
+  it("undici.request(url, { signal }) aborts a body read mid-stream with the abort reason, as oam's shim and as node", async () => {
+    // What this rests on: at or above MIN_OAM_VERSION (0.26.0 here) oam's
+    // `undici` module resolves to its own shim, and yaw-mcp's uv download
+    // (src/uv-bootstrap.ts fetchWithRedirects) depends on that shim honoring
+    // the AbortSignal exactly as node's undici does -- the signal is the
+    // 20-minute wall-clock bound on the whole download, and the abort reason
+    // is what its catch clauses key on to report a clear timeout. The shim
+    // ignored the idle timers and dropped the reason before oam 0.18.0; this
+    // pins the CURRENT behavior of the timers' wall-clock companion: an abort
+    // fired after headers, while the body is still trickling, must reject the
+    // pending read promptly with the SAME Error object. Both halves run the
+    // same probe: oam imports `undici` as the broker does (that is the module
+    // under contract; under oam a bare import resolves to the shim even with
+    // no undici installed), while node resolves the real undici package from
+    // this repo's node_modules -- the node control, asserting the property is
+    // node's own behavior rather than something the shim invented.
+    const anchor = nodePath.join(process.cwd(), "package.json");
+    const probePath = writeProbeIn(dir, "abort-mid-body.mjs", PROBE);
+    const parse = (r: Run, label: string): Report => {
+      // stdout carries the probe's own report (the watchdog's `phase: "hung"`
+      // line included), so print both streams rather than an empty stderr.
+      expect(r.code, `${label} exit ${r.code}, stdout: ${r.stdout}, stderr: ${r.stderr}`).toBe(0);
+      // writeProbeIn appends its own execArgv report line after the probe's,
+      // so pick the report by its shape rather than by position.
+      const reports: Report[] = [];
+      for (const line of r.stdout.split("\n")) {
+        if (!line.trim().startsWith("{")) continue;
+        try {
+          const parsed = JSON.parse(line) as Partial<Report>;
+          if (parsed.outcome !== undefined) reports.push(parsed as Report);
+        } catch {}
+      }
+      expect(reports.length, `${label} report lines in stdout:\n${r.stdout}`).toBe(1);
+      return reports[0] as Report;
+    };
+    const report = await withTrickleServer(async (url) => {
+      // Same as runBoth: no NODE_OPTIONS, so an outer knob (e.g. one oam
+      // refuses at startup, exit 9) cannot fail a case about the abort signal.
+      const env = (mode: "oam" | "node"): NodeJS.ProcessEnv => {
+        const e: NodeJS.ProcessEnv = { ...process.env, PROBE_CONFIG: JSON.stringify({ url, mode, anchor }) };
+        delete e.NODE_OPTIONS;
+        return e;
+      };
+      const [oamRun, nodeRun] = await Promise.all([
+        runOam(["run", probePath], env("oam")),
+        runNode([probePath], env("node")),
+      ]);
+      return { oamRun, nodeRun };
+    });
+    for (const [label, run] of [
+      ["oam", report.oamRun],
+      ["node", report.nodeRun],
+    ] as const) {
+      const seen = parse(run, label);
+      // The abort landed after headers and before the body settled, so the
+      // assertion below is about a mid-stream abort, not a pre-headers timeout
+      // or a body that finished on its own.
+      expect(seen.headersAt, `${label} headers`).toBeLessThan(3000);
+      expect(seen.settledAtAbort, `${label} settled at abort`).toBe(false);
+      expect(seen.outcome.phase, `${label} outcome`).toBe("body-rejected");
+      // The reason is surfaced verbatim: same object, its message, its name.
+      expect(seen.outcome.sameReason, `${label} sameReason`).toBe(true);
+      expect(seen.outcome.message, `${label} message`).toBe("deadline");
+      expect(seen.outcome.name, `${label} name`).toBe("Error");
+      // Promptly: the rejection follows the abort by milliseconds, not by the
+      // 30 s idle timers (measured ~2-8 ms on both runtimes). A regression
+      // that ignores the signal rejects only when a timer fires -- 30 s out,
+      // well past this bound and past the case's own timeout.
+      expect(seen.outcome.sinceAbortMs, `${label} sinceAbortMs`).not.toBeNull();
+      expect(seen.outcome.sinceAbortMs as number, `${label} sinceAbortMs`).toBeLessThan(3000);
+    }
+  });
 });

@@ -296,7 +296,7 @@ export function npxSpecIndex(args: readonly string[]): number {
  * floor that is too high costs a fallback, while one that is too low hosts
  * production sidecars on a build the check never ran on.
  */
-export const MIN_OAM_VERSION = "0.25.0";
+export const MIN_OAM_VERSION = "0.26.0";
 
 /** The oam installer one-liners, as oamjs.org publishes them. Both install the
  *  current release, which always satisfies MIN_OAM_VERSION. */
@@ -447,8 +447,8 @@ export function oamBuildTreeFix(os: InstallOS, viaOamBin = false): string {
  * MIN_OAM_VERSION floor) such a value is ignored with one stderr warning per
  * process (`oam: warning: OAM_MAX_HEAP_MB="0" is not a positive whole number
  * of megabytes; ignoring it and keeping the 8192 MB heap cap`, re-measured on
- * 0.24.0 and again on 0.25.0 -- the number tracks the default, so 0.23.1 and
- * earlier said 4096),
+ * 0.24.0, again on 0.25.0 and again on 0.26.0 -- the number tracks the
+ * default, so 0.23.1 and earlier said 4096),
  * and a cap hit still exits 134 with `error[OAM-RT-OOM]`, so this hint fires
  * for it too. An empty or whitespace-only value reads as unset, with no
  * warning.
@@ -1694,9 +1694,9 @@ const HEAP_MB = POSITIVE_INT;
  * 2026-11-28 measurement: the `crates/oam_cli/src/main.rs` slice holding
  * `NODE_STYLE_FLAGS`, `SPACED_VALUE_FLAGS` and
  * `lift_node_flags_after_subcommand` is byte-identical from v0.22.0 through
- * v0.25.0 (measured 2026-12-15), and every hunk of the v0.24.0 -> v0.25.0
- * diff in that file starts at line 2803, after the whole `oam run` front
- * end. On every oam at or above the floor the
+ * v0.26.0 (measured 2026-12-18), and `crates/oam_cli/src/main.rs` is
+ * byte-identical between v0.25.0 and v0.26.0, so the whole `oam run` front
+ * end is unchanged. On every oam at or above the floor the
  * oam-runtime-contract test confirms each one is accepted and kept in
  * execArgv. oam accepts more (its NODE_STYLE_FLAGS,
  * crates/oam_cli/src/main.rs); this list is the subset whose behavior matched
@@ -1900,7 +1900,7 @@ export function describeNodeFlagRefusal(flag: string, why: NodeFlagRefusal): str
  * node-style flags oam lifts with a spaced value
  * (lift_node_flags_after_subcommand and SPACED_VALUE_FLAGS in
  * crates/oam_cli/src/main.rs, one unchanged slice from tag v0.22.0 through
- * v0.25.0, measured 2026-12-15; --title joined
+ * v0.26.0, measured 2026-12-18; --title joined
  * the spaced set in 0.22.0). A parser looking for the entry in an `oam [flags] run [flags]
  * <entry>` argv has to skip the value too, or `run --check warn x.ts` reads
  * `warn` as the entry. One asymmetry, measured on 0.22.0 (2026-11-28):
