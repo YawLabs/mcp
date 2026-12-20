@@ -1008,14 +1008,18 @@ describe("nodeLaunchKind", () => {
 
 // The oam->node downgrade respawn's Windows workaround: a bare `npx` spawned
 // while the broker runs on oam goes through cross-spawn's cmd.exe detour with
-// windowsVerbatimArguments, which oam's child_process runtime IGNORES
-// (measured 3/3 garbage under oam, clean under node) -- the double-escaped
-// line becomes the program name ("is not recognized as an internal or
-// external command"). Running the same launch as `node npx-cli.js ...` skips
-// the detour (node.exe is a real .exe) and the bug never engages. These pin
-// the rewrite's FOUR gates: win32, npx, broker-not-node, and a completable
-// rewrite -- everything else must come back byte-identical so no other
-// server's spawn changes.
+// windowsVerbatimArguments, which oam's child_process runtime IGNORED through
+// 0.26.0 (measured 3/3 garbage under oam, clean under node) -- the
+// double-escaped line becomes the program name ("is not recognized as an
+// internal or external command"). Running the same launch as
+// `node npx-cli.js ...` skips the detour (node.exe is a real .exe) and the bug
+// never engages. oam 0.27.0 honors windowsVerbatimArguments on non-shell
+// Windows spawns, so the rewrite now no-ops when the host oam's version
+// (process.versions.oam) is 0.27.0 or later; an older host keeps it (the floor
+// gates sidecars, not the oam the broker itself runs on). These pin the
+// rewrite's FIVE gates: win32, npx, broker-not-node, host oam < 0.27.0, and a
+// completable rewrite -- everything else must come back byte-identical so no
+// other server's spawn changes.
 describe("npxUnderNode", () => {
   // Fixture shape: a REAL temp dir laid out like a Windows node install --
   // node.exe on a PATH entry, and the npx-cli.js candidate beside it
@@ -1077,6 +1081,50 @@ describe("npxUnderNode", () => {
       expect(
         npxUnderNode("npx.cmd", npxArgs, { platform: "win32", execPath: oamExec, env: fx.env, exists }).command,
       ).toBe(winNormalize(fx.nodeBin, "win32"));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("leaves the launch untouched when the host oam honors windowsVerbatimArguments (0.27.0+)", () => {
+    // oam 0.27.0 fixed the spawn bug the rewrite exists for; a broker hosted
+    // on 0.27.0 or later needs nothing here.
+    const fx = nodeInstall();
+    const exists = (p: string) => p === winNormalize(fx.cli, "win32");
+    try {
+      for (const hostVersion of ["0.27.0", "0.27.1", "0.28.0", "1.0.0"]) {
+        expect(
+          npxUnderNode("npx", npxArgs, { platform: "win32", execPath: oamExec, env: fx.env, exists, hostVersion }),
+        ).toEqual({ command: "npx", args: npxArgs });
+      }
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("keeps the rewrite for an older host oam (0.26.0 and below), a prerelease, or no readable version", () => {
+    // The floor gates sidecars, not the oam the broker itself runs on: an
+    // old pinned host (yaw-mcp upgraded, `oam self-update` not run) still has
+    // the bug, so the workaround stays. The safe direction for an unknown
+    // host is the pre-fix shape.
+    const fx = nodeInstall();
+    const exists = (p: string) => p === winNormalize(fx.cli, "win32");
+    const rewritten = {
+      command: winNormalize(fx.nodeBin, "win32"),
+      args: [winNormalize(fx.cli, "win32"), ...npxArgs],
+    };
+    try {
+      for (const hostVersion of ["0.26.0", "0.22.0", "0.27.0-rc.1", "not-a-version", "", undefined]) {
+        expect(
+          npxUnderNode("npx", npxArgs, {
+            platform: "win32",
+            execPath: oamExec,
+            env: fx.env,
+            exists,
+            ...(hostVersion === undefined ? {} : { hostVersion }),
+          }),
+        ).toEqual(rewritten);
+      }
     } finally {
       fx.cleanup();
     }
@@ -1187,9 +1235,18 @@ describe("npxUnderNode", () => {
     const realEnv = process.env;
     const platformDesc = Object.getOwnPropertyDescriptor(process, "platform");
     const execPathDesc = Object.getOwnPropertyDescriptor(process, "execPath");
+    const versionsDesc = Object.getOwnPropertyDescriptor(process, "versions");
     try {
       Object.defineProperty(process, "platform", { value: "win32", configurable: true, writable: true });
       Object.defineProperty(process, "execPath", { value: oamExec, configurable: true, writable: true });
+      // The host oam the broker runs on: an OLD one (0.26.0), the shape the
+      // rewrite exists for. process.versions.oam is read in production and is
+      // part of the "every opt defaulted" shape the memo engages on.
+      Object.defineProperty(process, "versions", {
+        value: { ...process.versions, oam: "0.26.0" },
+        configurable: true,
+        writable: true,
+      });
       // PATHEXT lowercase so resolveBinAbsolute appends the same ".exe" the
       // fixture file is named with and returns it VERBATIM (nodeInstall's
       // comment): a real ".EXE" would come back as `node.EXE` and miss the
@@ -1206,6 +1263,7 @@ describe("npxUnderNode", () => {
       process.env = realEnv;
       if (platformDesc) Object.defineProperty(process, "platform", platformDesc);
       if (execPathDesc) Object.defineProperty(process, "execPath", execPathDesc);
+      if (versionsDesc) Object.defineProperty(process, "versions", versionsDesc);
     }
   }
 
@@ -1398,9 +1456,15 @@ describe("npxUnderNode", () => {
       const realEnv = process.env;
       const platformDesc = Object.getOwnPropertyDescriptor(process, "platform");
       const execPathDesc = Object.getOwnPropertyDescriptor(process, "execPath");
+      const versionsDesc = Object.getOwnPropertyDescriptor(process, "versions");
       try {
         Object.defineProperty(process, "platform", { value: "win32", configurable: true, writable: true });
         Object.defineProperty(process, "execPath", { value: oamExec, configurable: true, writable: true });
+        Object.defineProperty(process, "versions", {
+          value: { ...process.versions, oam: "0.26.0" },
+          configurable: true,
+          writable: true,
+        });
         const env = {
           ...realEnv,
           Path: dirname(fx.nodeBin),
@@ -1416,6 +1480,7 @@ describe("npxUnderNode", () => {
         process.env = realEnv;
         if (platformDesc) Object.defineProperty(process, "platform", platformDesc);
         if (execPathDesc) Object.defineProperty(process, "execPath", execPathDesc);
+        if (versionsDesc) Object.defineProperty(process, "versions", versionsDesc);
       }
     } finally {
       fx.cleanup();
@@ -1541,8 +1606,11 @@ describe("rewriteForOam", () => {
     });
   });
 
-  it("stays on node when the first arg is a node flag oam refuses", () => {
-    // oam 0.19.5 rejects --enable-source-maps as an unexpected argument.
+  it("stays on node when the first arg is a node flag whose effect differs on oam", () => {
+    // oam 0.27.0 accepts --enable-source-maps and reflects it in execArgv, but
+    // switches nothing (a plain JS file's source map is never applied); node
+    // remaps stack frames with it. Measured 2026-12-20 on oam 0.27.0 vs node
+    // 26.15.1, so the launch stays on node (OAM_NODE_FLAG_EXCLUSIONS).
     expect(rewriteForOam("node", ["--enable-source-maps", "/srv/index.js"], oam)).toEqual({
       command: "node",
       args: ["--enable-source-maps", "/srv/index.js"],
@@ -1568,9 +1636,11 @@ describe("rewriteForOam", () => {
       "--throw-deprecation",
       "--trace-uncaught",
       "--expose-gc",
+      "--pending-deprecation",
       "--title=sidecar",
       "--env-file=.env",
       "--env-file-if-exists=.env",
+      "--process-timeout=30s",
     ];
     it("lists exactly the allowlist, so adding an unverified flag fails here", () => {
       // An addition must land in `hostable` or this fails; only a removal was
@@ -1626,12 +1696,10 @@ describe("rewriteForOam", () => {
       // unexamined because nothing re-read the reason).
       expect([...OAM_NODE_FLAG_EXCLUSIONS.keys()].sort()).toEqual([
         "--enable-source-maps",
-        "--pending-deprecation",
-        "--process-timeout",
+        "--report-on-process-timeout",
       ]);
-      expect(OAM_NODE_FLAG_EXCLUSIONS.get("--enable-source-maps")).toEqual({ reason: "refused-by-oam" });
-      expect(OAM_NODE_FLAG_EXCLUSIONS.get("--pending-deprecation")).toEqual({ reason: "effect-diverges" });
-      expect(OAM_NODE_FLAG_EXCLUSIONS.get("--process-timeout")).toEqual({ reason: "execArgv-dropped" });
+      expect(OAM_NODE_FLAG_EXCLUSIONS.get("--enable-source-maps")).toEqual({ reason: "effect-diverges" });
+      expect(OAM_NODE_FLAG_EXCLUSIONS.get("--report-on-process-timeout")).toEqual({ reason: "refused-by-oam" });
     });
 
     it("never excludes a flag the allowlist hosts", () => {
@@ -1680,7 +1748,17 @@ describe("rewriteForOam", () => {
     const refused: Array<{ what: string; args: string[] }> = [
       { what: "a flag off the allowlist", args: ["--require=./hook.js", "/srv/index.js"] },
       { what: "--inspect", args: ["--inspect", "/srv/index.js"] },
-      { what: "--pending-deprecation (diverges: no DEP0111 on oam)", args: ["--pending-deprecation", "/srv/index.js"] },
+      {
+        what: "--enable-source-maps (diverges: switches nothing on oam)",
+        args: ["--enable-source-maps", "/srv/index.js"],
+      },
+      { what: "--report-on-process-timeout (oam refuses it)", args: ["--report-on-process-timeout", "/srv/index.js"] },
+      // --process-timeout values: above node's ceiling (oam accepts as a silent
+      // no-timeout), a leading zero, or missing a unit all stay on node.
+      { what: "a process timeout above node's ceiling", args: ["--process-timeout=9223372036855ms", "/srv/index.js"] },
+      { what: "a process timeout with a leading zero", args: ["--process-timeout=01s", "/srv/index.js"] },
+      { what: "a process timeout with no unit", args: ["--process-timeout=30", "/srv/index.js"] },
+      { what: "a process timeout with an empty value", args: ["--process-timeout=", "/srv/index.js"] },
       { what: "a short flag", args: ["-r", "./hook.js", "/srv/index.js"] },
       { what: "a value flag given spaced", args: ["--max-old-space-size", "4096", "/srv/index.js"] },
       { what: "a value flag with a non-numeric size", args: ["--max-old-space-size=abc", "/srv/index.js"] },
@@ -3923,7 +4001,7 @@ describe("MIN_OAM_VERSION freshness floor", () => {
   /** The ratchet. ONE literal, and the title is built from it, so the two
    *  cannot say different numbers -- the title used to name 0.13.0 while the
    *  body asserted 0.13.1. */
-  const FLOOR = "0.26.0";
+  const FLOOR = "0.27.0";
 
   it(`is at least ${FLOOR} (bump this literal when you bump the floor)`, () => {
     // POLICY (see the constant's doc): the floor is the last oam release the

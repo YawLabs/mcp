@@ -53,6 +53,7 @@ const hostable = [
   "--throw-deprecation",
   "--trace-uncaught",
   "--expose-gc",
+  "--pending-deprecation",
   "--title=sidecar",
   // The env-file entries name a FILE. Both runtimes resolve a relative
   // value against the spawn's cwd (measured identical on node 26.13.1 and
@@ -61,6 +62,7 @@ const hostable = [
   // wrote. --title takes any non-empty value.
   "--env-file=<env>",
   "--env-file-if-exists=<env>",
+  "--process-timeout=30s",
 ];
 
 describe("oam runtime contract coverage (never skipped)", () => {
@@ -379,71 +381,124 @@ describe.skipIf(OAM === null)(`oam exclusion re-measurement (oam ${probe.version
   // fails here with the flag named, instead of leaving the exclusion silently
   // stale the way --title's was (it survived three floor raises unexamined).
 
-  it("--enable-source-maps: oam refuses it without running the entry, node runs it", async () => {
-    const probe = writeProbe("esm.mjs");
+  it("--enable-source-maps: both accept and reflect it, but only node remaps a plain JS file's declared source map", async () => {
+    // The reason is "effect-diverges" on oam 0.27.0 (measured 2026-12-20):
+    // oam accepts the flag and reflects it in execArgv as spelled, but it
+    // switches nothing -- the transpiled-TS remap is always on, and a plain
+    // JS file's inline `sourceMappingURL` is never applied. node remaps the
+    // stack frame through it. A sidecar launched on node with the flag would
+    // silently lose mapped traces on oam, so the rewrite keeps it on node.
+    // An inline map that maps line 1 of the generated file to original.js.
+    const INLINE_MAP =
+      "//# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbIm9yaWdpbmFsLmpzIl0sIm5hbWVzIjpbXSwibWFwcGluZ3MiOiJBQUFBIn0=";
+    const probe = writeProbe(
+      "esm-map.js",
+      [
+        "function boom() { throw new Error('boomsm'); }",
+        "let stack = '';",
+        "try { boom(); } catch (e) { stack = String(e.stack); }",
+        "process.stdout.write(JSON.stringify({ hasOriginal: stack.includes('original.js') }) + '\\n');",
+        INLINE_MAP,
+      ].join("\n"),
+    );
     const { oam, node } = await runBoth("--enable-source-maps", probe);
-    // The reason is "refused-by-oam": a non-zero exit and the entry's report
-    // line ABSENT from stdout -- the entry never ran. The sentinel, not
-    // stdout === "", is the property that matters: a refusal must not
-    // half-run a sidecar's entry, while an oam notice printed to stdout on
-    // some other platform would be fine. (Same shape as the execArgv-drop
-    // case's not.toContain("ran"), line ~195.)
-    expect(oam.code, `oam stderr: ${oam.stderr}`).not.toBe(0);
+    expect(oam.code, `oam stderr: ${oam.stderr}`).toBe(0);
+    expect(node.code, `node stderr: ${node.stderr}`).toBe(0);
+    const reportOf = (r: Run): { hasOriginal: boolean } => {
+      const line = r.stdout.split("\n").find((l) => l.includes('"hasOriginal"'));
+      expect(line, `no report line in: ${r.stdout}`).toBeDefined();
+      return JSON.parse(line as string) as { hasOriginal: boolean };
+    };
+    const lastJson = (r: Run): { execArgv: string[] } =>
+      JSON.parse(
+        r.stdout
+          .split("\n")
+          .filter((l) => l.trim().startsWith("{"))
+          .pop() as string,
+      ) as { execArgv: string[] };
+    // Both accept and retain the flag as spelled.
+    expect(lastJson(oam).execArgv).toContain("--enable-source-maps");
+    expect(lastJson(node).execArgv).toContain("--enable-source-maps");
+    // node remaps through the declared map; oam does not.
+    expect(reportOf(node).hasOriginal, `node stdout: ${node.stdout}`).toBe(true);
+    expect(reportOf(oam).hasOriginal, `oam stdout: ${oam.stdout}`).toBe(false);
+  });
+
+  it("--report-on-process-timeout: oam refuses it without running the entry", async () => {
+    // The reason is "refused-by-oam" on oam 0.27.0 (measured 2026-12-20): with
+    // --process-timeout=30s it exits 9 "not supported: oam does not write
+    // diagnostic reports". Alone, both exit 9 "must be used with
+    // --process-timeout" (not the divergence this pins). The node half needs
+    // node 26 (the flag does not exist below it) and is the separate gated
+    // case below, so the oam-side reason is re-measured on every runner.
+    const probe = writeProbe("rp.mjs");
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+    const oam = await runOam(["run", "--process-timeout=30s", "--report-on-process-timeout", probe], env);
+    expect(oam.code, `oam stderr: ${oam.stderr}`).toBe(9);
+    expect(oam.stderr).toContain("not supported");
+    // The entry never ran: a refusal must not half-run a sidecar's entry.
     expect(oam.stdout).not.toContain("execArgv");
-    // The node control keeps the case honest: if node ever refuses the flag
-    // too, it no longer belongs to a node launch and the reason needs
-    // re-wording -- fail loudly here rather than let the pair drift.
-    expect(node.code, `node stderr: ${node.stderr}`).toBe(0);
-    JSON.parse(node.stdout);
-  });
-
-  it("--pending-deprecation: both run the entry, node emits DEP0111 and oam does not", async () => {
-    const probe = writeProbe("pd.mjs", "try { process.binding('util'); } catch {}");
-    const { oam, node } = await runBoth("--pending-deprecation", probe);
-    expect(oam.code, `oam stderr: ${oam.stderr}`).toBe(0);
-    expect(node.code, `node stderr: ${node.stderr}`).toBe(0);
-    JSON.parse(oam.stdout);
-    JSON.parse(node.stdout);
-    // The reason is "effect-diverges": node's flag turns process.binding()
-    // into a printed DEP0111; oam's copy does not. A floor raise that makes
-    // oam emit it (or node drop it) converges the effects and voids the
-    // reason -- the flag then needs a fresh by-hand measurement before it
-    // could move to the allowlist.
-    expect(node.stderr).toContain("DEP0111");
-    expect(oam.stderr).not.toContain("DEP0111");
-  });
-
-  it("--process-timeout: oam enforces it but leaves it out of execArgv", async () => {
-    // The oam half of the claim is node-independent -- the exclusion's whole
-    // reason lives here, and the suite's engines floor is node 20, so this
-    // case must NOT be gated on the local node's version: gated, a node-20
-    // runner silently stops re-measuring the exclusion (the gap the
-    // coverage pass found).
-    const probe = writeProbe("pt.mjs");
-    const { oam } = await runBoth("--process-timeout=30s", probe);
-    // oam accepts and runs the entry (the watchdog itself is oam's behavior;
-    // this case is only about the reflection).
-    expect(oam.code, `oam stderr: ${oam.stderr}`).toBe(0);
-    const oamSeen = JSON.parse(oam.stdout) as { execArgv: string[] };
-    // The reason is "execArgv-dropped": oam runs the launch but the flag is
-    // absent from execArgv, where node puts what it parsed. Stale when oam
-    // starts reflecting it -- then the flag belongs on the allowlist, after
-    // its effect is verified by hand.
-    expect(oamSeen.execArgv).not.toContain("--process-timeout=30s");
   });
 
   it.skipIf(NODE_MAJOR < 26)(
-    "--process-timeout: node 26 reflects it in execArgv (the divergence's other half)",
+    "--report-on-process-timeout: node 26 runs the entry (the divergence's other half)",
     async () => {
-      // The node half needs node 26 -- the flag does not exist below it, and
-      // an older node's parse-time refusal is a launcher the claim is not
-      // about. Split from the oam half above so only THIS case is skipped on
-      // a node-20 runner, never the exclusion's own re-measurement.
-      const probe = writeProbe("pt-node.mjs");
-      const { node } = await runBoth("--process-timeout=30s", probe);
+      const probe = writeProbe("rp-node.mjs");
+      const env = { ...process.env };
+      delete env.NODE_OPTIONS;
+      const node = await runNode(["--process-timeout=30s", "--report-on-process-timeout", probe], env);
       expect(node.code, `node stderr: ${node.stderr}`).toBe(0);
-      const nodeSeen = JSON.parse(node.stdout) as { execArgv: string[] };
-      expect(nodeSeen.execArgv).toContain("--process-timeout=30s");
+      JSON.parse(node.stdout);
+    },
+  );
+
+  it("--pending-deprecation: both emit node's DEP0111 once for process.binding(), as node does", async () => {
+    // Promoted onto the allowlist on oam 0.27.0 (measured 2026-12-20): oam now
+    // wraps process.binding() with node's once-per-process [DEP0111], matching
+    // node's text, code, type and exit code. The trace-deprecation stack omits
+    // node's internal frames on oam, as --trace-deprecation already tolerates.
+    const probe = writeProbe(
+      "pd.mjs",
+      "for (let i = 0; i < 3; i++) { try { process.binding('util'); } catch {} }\n" +
+        "process.stdout.write(JSON.stringify({ bindingName: process.binding.name }) + '\\n');",
+    );
+    const { oam, node } = await runBoth("--pending-deprecation", probe);
+    expect(oam.code, `oam stderr: ${oam.stderr}`).toBe(0);
+    expect(node.code, `node stderr: ${node.stderr}`).toBe(0);
+    const count = (s: string, needle: string): number => s.split(needle).length - 1;
+    const warning = "[DEP0111] DeprecationWarning: process.binding() is deprecated. Please use public APIs instead.";
+    expect(count(node.stderr, warning), `node stderr: ${node.stderr}`).toBe(1);
+    expect(count(oam.stderr, warning), `oam stderr: ${oam.stderr}`).toBe(1);
+  });
+
+  it("--process-timeout: oam kills the process at the deadline with exit 124", async () => {
+    // Promoted onto the allowlist on oam 0.27.0 (measured 2026-12-20): oam
+    // enforces the deadline from process start on a watchdog thread, exits 124
+    // without running beforeExit/exit, and reflects the flag in execArgv and
+    // into a fork() child. The stderr wording differs (oam says "after
+    // 1000ms" where node echoes "1s" and adds its event-loop report lines):
+    // wording only. The node half is the gated case below.
+    const probe = writeProbe("pt.mjs", "setTimeout(() => { process.stdout.write('still alive\\n'); }, 5000);");
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+    const oam = await runOam(["run", "--process-timeout=1s", probe], env);
+    expect(oam.code, `oam exit, stderr: ${oam.stderr}`).toBe(124);
+    expect(oam.stderr).toContain("Process timed out after");
+    expect(oam.stderr).toContain("--process-timeout");
+    expect(oam.stdout).not.toContain("still alive");
+  });
+
+  it.skipIf(NODE_MAJOR < 26)(
+    "--process-timeout: node 26 kills the process at the deadline with exit 124 (the control)",
+    async () => {
+      const probe = writeProbe("pt-node.mjs", "setTimeout(() => { process.stdout.write('still alive\\n'); }, 5000);");
+      const env = { ...process.env };
+      delete env.NODE_OPTIONS;
+      const node = await runNode(["--process-timeout=1s", probe], env);
+      expect(node.code, `node exit, stderr: ${node.stderr}`).toBe(124);
+      expect(node.stderr).toContain("Process timed out after");
+      expect(node.stdout).not.toContain("still alive");
     },
   );
 });
@@ -559,7 +614,7 @@ describe.skipIf(OAM === null)(`oam undici shim contract (oam ${probe.version ?? 
   }
 
   it("undici.request(url, { signal }) aborts a body read mid-stream with the abort reason, as oam's shim and as node", async () => {
-    // What this rests on: at or above MIN_OAM_VERSION (0.26.0 here) oam's
+    // What this rests on: at or above MIN_OAM_VERSION (0.27.0 here) oam's
     // `undici` module resolves to its own shim, and yaw-mcp's uv download
     // (src/uv-bootstrap.ts fetchWithRedirects) depends on that shim honoring
     // the AbortSignal exactly as node's undici does -- the signal is the

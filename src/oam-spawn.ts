@@ -10,7 +10,7 @@
 //   * oam isn't installed (no `oam` on PATH / OAM_BIN)        -> Node
 //   * the command isn't Node-based (uv/uvx/docker/python/...) -> unchanged
 //   * a node flag ahead of the entry is off the allowlist     -> Node
-//     or spaced (--enable-source-maps, --inspect,
+//     or spaced (--report-on-process-timeout, --inspect,
 //     `--max-old-space-size 4096`: see scanNodeLaunchFlags);
 //     allowlisted flags (--max-old-space-size=4096, ...) ride
 //     onto `oam run` instead, ahead of the entry
@@ -296,7 +296,7 @@ export function npxSpecIndex(args: readonly string[]): number {
  * floor that is too high costs a fallback, while one that is too low hosts
  * production sidecars on a build the check never ran on.
  */
-export const MIN_OAM_VERSION = "0.26.0";
+export const MIN_OAM_VERSION = "0.27.0";
 
 /** The oam installer one-liners, as oamjs.org publishes them. Both install the
  *  current release, which always satisfies MIN_OAM_VERSION. */
@@ -447,8 +447,8 @@ export function oamBuildTreeFix(os: InstallOS, viaOamBin = false): string {
  * MIN_OAM_VERSION floor) such a value is ignored with one stderr warning per
  * process (`oam: warning: OAM_MAX_HEAP_MB="0" is not a positive whole number
  * of megabytes; ignoring it and keeping the 8192 MB heap cap`, re-measured on
- * 0.24.0, again on 0.25.0 and again on 0.26.0 -- the number tracks the
- * default, so 0.23.1 and earlier said 4096),
+ * 0.24.0, again on 0.25.0, again on 0.26.0 and again on 0.27.0 -- the number
+ * tracks the default, so 0.23.1 and earlier said 4096),
  * and a cap hit still exits 134 with `error[OAM-RT-OOM]`, so this hint fires
  * for it too. An empty or whitespace-only value reads as unset, with no
  * warning.
@@ -1689,14 +1689,15 @@ const HEAP_MB = POSITIVE_INT;
  * oam 0.19.5 (then the floor) on 2026-11-09; re-measured against 0.22.0 (then
  * the floor, its Node-26-target work having reworked both execArgv and the
  * flag tables) on 2026-11-28, with the local node at v26.13.1 -- the parity
- * target oam 0.22.0 pins -- and re-run on 0.23.0 and again on 0.23.1, where
- * every flag behaved the same. The flag tables have not moved since the
- * 2026-11-28 measurement: the `crates/oam_cli/src/main.rs` slice holding
- * `NODE_STYLE_FLAGS`, `SPACED_VALUE_FLAGS` and
- * `lift_node_flags_after_subcommand` is byte-identical from v0.22.0 through
- * v0.26.0 (measured 2026-12-18), and `crates/oam_cli/src/main.rs` is
- * byte-identical between v0.25.0 and v0.26.0, so the whole `oam run` front
- * end is unchanged. On every oam at or above the floor the
+ * target oam 0.22.0 pins -- re-run on 0.23.0 and again on 0.23.1, where every
+ * flag behaved the same, and re-measured on 0.27.0 (then the floor) on
+ * 2026-12-20 with the local node at v26.15.1. The flag tables DID move in
+ * 0.27.0: `NODE_STYLE_FLAGS` in `crates/oam_cli/src/main.rs` gained
+ * `--enable-source-maps` / `--no-enable-source-maps` and `SPACED_VALUE_FLAGS`
+ * gained `--process-timeout` (the slice holding them was one unchanged blob
+ * from v0.22.0 through v0.26.0), and `process.execArgv` now lists the node
+ * flags in argv order and as spelled rather than in a fixed bucket order.
+ * On every oam at or above the floor the
  * oam-runtime-contract test confirms each one is accepted and kept in
  * execArgv. oam accepts more (its NODE_STYLE_FLAGS,
  * crates/oam_cli/src/main.rs); this list is the subset whose behavior matched
@@ -1713,6 +1714,19 @@ const HEAP_MB = POSITIVE_INT;
  *   --trace-uncaught                       both print "Thrown at:" on an
  *                                          uncaught throw
  *   --expose-gc                            globalThis.gc is callable on both
+ *   --pending-deprecation                  both emit node's once-per-process
+ *                                          [DEP0111] for process.binding()
+ *                                          (0.27.0, measured; earlier oam
+ *                                          emitted nothing). The internalBinding
+ *                                          ('util') typechecker wrappers warn
+ *                                          DEP0103 under --expose-internals on
+ *                                          both, and DEP0005 (new Buffer) is at
+ *                                          parity; one residual diff: DEP0104
+ *                                          (process.env non-primitive) fires
+ *                                          per assignment on oam where node
+ *                                          warns once -- stderr repeat count
+ *                                          only, and the `=` form oam refuses
+ *                                          is already kept on node
  *
  * Value flags (the `--flag=value` form only, value checked):
  *   --max-old-space-size=N    the heap cap, N >= 1 (see HEAP_MB). oam sets it
@@ -1735,22 +1749,38 @@ const HEAP_MB = POSITIVE_INT;
  *                             (oam prints its notice on stderr)
  *   --env-file-if-exists=PATH same, and a missing file is a stderr notice and
  *                             exit 0 on both
+ *   --process-timeout=DUR     DUR is a positive whole number + ms|s|m|h (the
+ *                             regex is conservative: it rejects values above
+ *                             node's ceiling of 9223372036854 ms, which oam
+ *                             accepts as a silent no-timeout). From 0.27.0
+ *                             both enforce the deadline from process start,
+ *                             exit 124 without running beforeExit/exit, keep
+ *                             it in execArgv as spelled (argv order, `=30s`
+ *                             one token and `30s` two), inherit it into a
+ *                             fork() child, and refuse it in NODE_OPTIONS
+ *                             with the same exit 9. At the deadline oam's
+ *                             stderr says `after 1000ms` where node echoes
+ *                             `1s` and adds its event-loop report lines --
+ *                             wording only, the same tolerance as
+ *                             --trace-deprecation's missing internal frames.
+ *                             `--report-on-process-timeout` stays off (oam
+ *                             refuses it, see the exclusions)
  *
  * Left off, and why (each measured on 0.22.0 unless noted) -- the
  * individually-reasoned ones are OAM_NODE_FLAG_EXCLUSIONS below, which the
  * real-oam contract test re-measures on every run:
- *   --pending-deprecation      process.binding() emits DEP0111 on node, not
- *                              on oam
- *   --enable-source-maps       oam refuses it (an unexpected argument)
+ *   --enable-source-maps       accepted and reflected on oam 0.27.0, but it
+ *                              switches nothing: the transpiled-TS remap is
+ *                              always on and a plain JS file's declared source
+ *                              map is never applied, where node with the flag
+ *                              remaps stack frames and getCallSites({sourceMap})
+ *                              and reports process.sourceMapsEnabled (measured
+ *                              2026-12-20)
+ *   --report-on-process-timeout  oam exits 9 "not supported: oam does not
+ *                              write diagnostic reports" where node runs
+ *                              (0.27.0, measured)
  *   --inspect*                 a debugger port is not a sidecar launch; also
  *                              an oam run option, not a node-style flag
- *   --process-timeout=<n><ms|s|m|h>   oam 0.22.0 accepts and enforces it, but
- *                              leaves it out of process.execArgv where node 26
- *                              reflects it (node ["--process-timeout=30s"],
- *                              oam [], measured) -- a server that forks a
- *                              worker with its own execArgv would lose the
- *                              deadline; node refuses it in NODE_OPTIONS too,
- *                              as oam does
  *   --permission, --allow-*, --expose-internals, --allow-natives-syntax,
  *   --experimental-vm-modules, --insecure-http-parser, and everything else
  *                              not verified here (not run)
@@ -1767,13 +1797,22 @@ export const OAM_HOSTABLE_NODE_BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   "--throw-deprecation",
   "--trace-uncaught",
   "--expose-gc",
+  "--pending-deprecation",
 ]);
+
+/** A `--process-timeout` value: a positive whole number and a unit, no
+ *  leading zero. Conservative against node's own ceiling (count * scale <=
+ *  9223372036854 ms, i.e. uint64 nanoseconds): every match here is accepted
+ *  by both runtimes and times out under both, while anything above it (which
+ *  oam accepts as a silent no-timeout) stays on node. */
+const PROCESS_TIMEOUT = /^(?:[1-9]\d{0,11}ms|[1-9]\d{0,8}s|[1-9]\d{0,7}m|[1-9]\d{0,5}h)$/;
 
 export const OAM_HOSTABLE_NODE_VALUE_FLAGS: ReadonlyMap<string, RegExp> = new Map([
   ["--max-old-space-size", HEAP_MB],
   ["--max-http-header-size", POSITIVE_INT],
   ["--dns-result-order", /^(?:verbatim|ipv4first|ipv6first)$/],
   ["--disable-warning", /^[A-Za-z0-9_]+$/],
+  ["--process-timeout", PROCESS_TIMEOUT],
   // Excluded since the 0.19.5-era measurement, which found oam dropping
   // these from execArgv; re-measured 2026-11-28 against oam 0.22.0 beside
   // node 26.13.1, all three take effect and stay in execArgv in the = form
@@ -1812,9 +1851,12 @@ export const OAM_HOSTABLE_NODE_VALUE_FLAGS: ReadonlyMap<string, RegExp> = new Ma
  *                           own contract: what it parsed goes back there).
  *                           Stale when oam starts retaining it.
  *   effect-diverges         both runtimes accept and retain the flag, but
- *                           its effect differs (--pending-deprecation: node
- *                           emits DEP0111 for process.binding(), oam does
- *                           not). Stale when the effects converge.
+ *                           its effect differs (--enable-source-maps: oam
+ *                           0.27.0 accepts it and reflects it in execArgv,
+ *                           but switches nothing -- a plain JS file's source
+ *                           map is never applied, where node remaps stack
+ *                           frames and getCallSites({sourceMap:true})).
+ *                           Stale when the effects converge.
  *
  * What is deliberately NOT here: --inspect* (a debugger port is not a
  * sidecar launch -- policy, not measurement) and the catch-all ("not
@@ -1827,9 +1869,8 @@ export const OAM_NODE_FLAG_EXCLUSIONS: ReadonlyMap<
   string,
   { reason: "refused-by-oam" | "execArgv-dropped" | "effect-diverges" }
 > = new Map([
-  ["--enable-source-maps", { reason: "refused-by-oam" }],
-  ["--pending-deprecation", { reason: "effect-diverges" }],
-  ["--process-timeout", { reason: "execArgv-dropped" }],
+  ["--enable-source-maps", { reason: "effect-diverges" }],
+  ["--report-on-process-timeout", { reason: "refused-by-oam" }],
 ]);
 
 /** Why {@link scanNodeLaunchFlags} kept a node launch on node:
@@ -1899,9 +1940,10 @@ export function describeNodeFlagRefusal(flag: string, why: NodeFlagRefusal): str
  * without `=`: oam's own clap options (--check, --record, --replay) and the
  * node-style flags oam lifts with a spaced value
  * (lift_node_flags_after_subcommand and SPACED_VALUE_FLAGS in
- * crates/oam_cli/src/main.rs, one unchanged slice from tag v0.22.0 through
+ * crates/oam_cli/src/main.rs, one unchanged blob from tag v0.22.0 through
  * v0.26.0, measured 2026-12-18; --title joined
- * the spaced set in 0.22.0). A parser looking for the entry in an `oam [flags] run [flags]
+ * the spaced set in 0.22.0 and --process-timeout in 0.27.0, measured
+ * 2026-12-20). A parser looking for the entry in an `oam [flags] run [flags]
  * <entry>` argv has to skip the value too, or `run --check warn x.ts` reads
  * `warn` as the entry. One asymmetry, measured on 0.22.0 (2026-11-28):
  * oam's spaced_value_may_start_with_dash names three flags, but only
@@ -1929,6 +1971,7 @@ export const OAM_SPACED_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "--allow-fs-read",
   "--allow-fs-write",
   "--title",
+  "--process-timeout",
 ]);
 
 /**
@@ -1979,8 +2022,9 @@ export function rewriteForOam(
   if (kind === "node") {
     // Leading node runtime flags ride along when every one of them is on the
     // verified allowlist (scanNodeLaunchFlags); any other flag -- one oam
-    // refuses (--enable-source-maps), one that behaves differently there, or
-    // a value flag given spaced -- keeps the launch on node, because the rest
+    // refuses (--report-on-process-timeout), one whose effect differs there
+    // (--enable-source-maps), or a value flag given spaced -- keeps the launch
+    // on node, because the rest
     // of the argv cannot be split into flags and entry with confidence.
     const scan = scanNodeLaunchFlags(args);
     if (scan.kind === "no-entry") return { command, args };
@@ -3174,6 +3218,20 @@ function npxMemoKey(env: NodeJS.ProcessEnv): string {
   return JSON.stringify([path, pathext]);
 }
 
+/** The host oam version at which `windowsVerbatimArguments` on Windows
+ *  non-shell spawns is honored (the rewrite's premise is gone from it on). */
+const WINDOWS_VERBATIM_FIXED_IN_OAM = "0.27.0";
+
+/** True when the host oam is at or above WINDOWS_VERBATIM_FIXED_IN_OAM. An
+ *  absent or unparseable version is NOT known to be fixed, so the rewrite
+ *  stays (the safe direction: the pre-fix shape). */
+function hostHonorsWindowsVerbatim(hostVersion: unknown): boolean {
+  if (typeof hostVersion !== "string" || hostVersion.length === 0) return false;
+  const parsed = parseSemver(hostVersion);
+  if (parsed === null) return false;
+  return compareSemver(parsed, parseSemver(WINDOWS_VERBATIM_FIXED_IN_OAM) as Semver) >= 0;
+}
+
 /**
  * Rewrite an `npx` launch to `node npx-cli.js ...` when -- and ONLY when
  * -- the broker process itself is not running on node and the host is Windows.
@@ -3213,6 +3271,19 @@ function npxMemoKey(env: NodeJS.ProcessEnv): string {
  * every PATHEXT extension, and a `node.cmd`/`node.bat` shim earlier on PATH
  * would come back as the command -- the very cmd.exe detour this avoids.
  *
+ * Since oam 0.27.0 the spawn bug is fixed: oam honors
+ * `windowsVerbatimArguments` on non-shell Windows spawns, and the cross-spawn
+ * shape works as on node (measured 2026-12-20: `cmd /d /s /c "echo hi"` with
+ * the flag echoes `hi` and exits 0 on 0.27.0, garbage exit 1 on 0.26.0). The
+ * floor does NOT cover the oam the BROKER itself runs on -- install pins an
+ * absolute oam path and only `oam self-update` moves it (see
+ * internal-secret-env.ts, auto-upgrade.ts) -- so the rewrite stays, gated on
+ * the host's `process.versions.oam`: a broker hosted on 0.27.0 or later
+ * leaves the launch alone; a broker on an older (or unparseable, or absent)
+ * host keeps the workaround. WINDOWS_VERBATIM_FIXED_IN_OAM is deliberately its
+ * own literal rather than MIN_OAM_VERSION: a later floor bump must not
+ * re-open this gate for a host that predates 0.27.0.
+ *
  * KNOWN LIMITATIONS. (1) The node comes from the CHILD's PATH when the caller
  * supplies one (upstream.ts passes the merged spawn env) and from the broker's
  * process.env otherwise; the memo is keyed by that PATH, so servers that
@@ -3235,12 +3306,15 @@ export function npxUnderNode(
     execPath?: string;
     env?: NodeJS.ProcessEnv;
     exists?: (p: string) => boolean;
+    /** The host oam's version (`process.versions.oam`); omitted -> read it. */
+    hostVersion?: string;
   } = {},
 ): { command: string; args: string[] } {
-  // The three gates below are the expected no-op for nearly every launch
+  // The four gates below are the expected no-op for nearly every launch
   // (every launch off Windows, every non-npx launch, every launch under a
-  // node broker), and this runs on every local resolve: they return without
-  // logging, so a debug log is not one "nothing happened" line per connect.
+  // node broker or an oam 0.27.0+ host), and this runs on every local
+  // resolve: they return without logging, so a debug log is not one "nothing
+  // happened" line per connect.
   const platform = opts.platform ?? process.platform;
   if (platform !== "win32") return { command, args };
   // A BARE npx name only (#230): nodeLaunchKind is a basename match, so an
@@ -3251,15 +3325,22 @@ export function npxUnderNode(
   if (nodeLaunchKind(command) !== "npx" || /[\\/]/.test(command)) return { command, args };
   const execPath = opts.execPath ?? process.execPath;
   if (nodeLaunchKind(execPath) === "node") return { command, args };
+  // oam 0.27.0 fixed the bug this rewrite exists for: a broker hosted on it
+  // needs nothing here. An older host (or one with no readable version) keeps
+  // the workaround -- the floor gates sidecars, not the host the broker runs on.
+  const hostVersion = "hostVersion" in opts ? opts.hostVersion : (process.versions as Record<string, unknown>).oam;
+  if (hostHonorsWindowsVerbatim(hostVersion)) return { command, args };
   const env = opts.env ?? process.env;
   const fileExists = opts.exists ?? existsSync;
-  // The memo engages when the production caller's shape holds: platform and
-  // execPath defaulted and a REAL exists. env is NOT part of that guard -- it
-  // is the memo's KEY (#230): upstream.ts always passes the child's merged env,
-  // and a test that passes an env still resolves through the same keyed map.
-  // An injected platform/execPath/exists -- the rest of the test shape --
-  // resolves fresh in both directions and can never read or poison the memo.
-  const defaulted = opts.platform === undefined && opts.execPath === undefined && opts.exists === undefined;
+  // The memo engages when the production caller's shape holds: platform,
+  // execPath and hostVersion defaulted and a REAL exists. env is NOT part of
+  // that guard -- it is the memo's KEY (#230): upstream.ts always passes the
+  // child's merged env, and a test that passes an env still resolves through
+  // the same keyed map. An injected platform/execPath/exists/hostVersion --
+  // the rest of the test shape -- resolves fresh in both directions and can
+  // never read or poison the memo.
+  const defaulted =
+    opts.platform === undefined && opts.execPath === undefined && opts.exists === undefined && !("hostVersion" in opts);
   const memoKey = npxMemoKey(env);
   // Revalidate a memo hit: its npx-cli.js gone means the node install moved or
   // was removed under the broker -- drop it and resolve fresh. Read (and

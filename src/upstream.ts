@@ -2404,31 +2404,35 @@ async function connectToUpstreamOnce(
           resolved = managed;
         }
       }
-      // WINDOWS + NON-NODE BROKER + a launch still named `npx`: run it as
-      // `node npx-cli.js ...` instead. The rewrite runs on EVERY resolve of an
-      // npx launch under a non-node broker, not only the respawn; the
+      // WINDOWS + BROKER ON AN OLD oam + a launch still named `npx`: run it
+      // as `node npx-cli.js ...` instead. The rewrite runs on EVERY resolve of
+      // an npx launch under a non-node broker, not only the respawn; the
       // oam->node downgrade respawn -- suppressRewrites restores the ORIGINAL
       // bare npx command while the broker process itself is still oam -- is
       // the case that motivated it, and the one measured broken there: the
       // MCP SDK's cross-spawn wraps the bare npx in `cmd /d /s /c "npx ^"-y^"
       // ..."` with windowsVerbatimArguments, oam's child_process runtime
-      // IGNORES that flag (measured 3/3 garbage under oam, clean under node),
-      // and the double-escaped whole line becomes the program name ("is not
-      // recognized as an internal or external command" with carets). node.exe
-      // is a real .exe, which cross-spawn spawns directly with no cmd.exe
-      // detour, so the ignore-verbatim bug never engages.
+      // IGNORED that flag through 0.26.0 (measured 3/3 garbage under oam,
+      // clean under node), and the double-escaped whole line becomes the
+      // program name ("is not recognized as an internal or external command"
+      // with carets). node.exe is a real .exe, which cross-spawn spawns
+      // directly with no cmd.exe detour, so the ignore-verbatim bug never
+      // engages.
       //
-      // WORKAROUND, not a feature: DROP this when oam's spawn honors
-      // windowsVerbatimArguments -- the comment above names the bug to remove
-      // it for. It is a no-op off Windows, under a node-hosted broker, and for
-      // Every non-npx launch (uv/uvx/docker/python, oam, managed node), so no
-      // other server's spawn changes. The CHILD's merged env is passed (#230):
-      // the node the rewrite resolves must be the one npx itself would have
-      // found on the env the spawn actually receives, and a server env that
-      // overrides PATH selects its own node here the same way. npxUnderNode
-      // returns the launch unchanged whenever it cannot complete the rewrite
-      // (no node.exe on that PATH, no npx-cli.js beside it), so the failure
-      // mode is exactly the pre-rewrite one.
+      // oam 0.27.0 honors windowsVerbatimArguments on non-shell Windows
+      // spawns, so npxUnderNode now no-ops when the HOST oam's version
+      // (process.versions.oam) is 0.27.0 or later -- the floor gates sidecars,
+      // not the oam the broker itself runs on, so a broker hosted on an older
+      // pinned oam keeps the rewrite. It is also a no-op off Windows, under a
+      // node-hosted broker, and for every non-npx launch (uv/uvx/docker/
+      // python, oam, managed node), so no other server's spawn changes. The
+      // CHILD's merged env is passed (#230): the node the rewrite resolves
+      // must be the one npx itself would have found on the env the spawn
+      // actually receives, and a server env that overrides PATH selects its
+      // own node here the same way. npxUnderNode returns the launch unchanged
+      // whenever it cannot complete the rewrite (no node.exe on that PATH, no
+      // npx-cli.js beside it), so the failure mode is exactly the pre-rewrite
+      // one.
       resolved = npxUnderNode(resolved.command, resolved.args, { env: mergeChildEnv(parentEnv, serverEnv) });
     } catch (err) {
       if (err instanceof ActivationError) throw err;
