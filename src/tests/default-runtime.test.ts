@@ -622,6 +622,13 @@ describe("describeServerRuntime", () => {
       {
         what: "node whose first arg is a node flag oam refuses",
         command: "node",
+        args: ["--report-on-process-timeout", "server.js"],
+        code: "node-flag-entry",
+        says: "--report-on-process-timeout",
+      },
+      {
+        what: "node whose first arg is a node flag whose effect differs on oam",
+        command: "node",
         args: ["--enable-source-maps", "server.js"],
         code: "node-flag-entry",
         says: "--enable-source-maps",
@@ -703,6 +710,11 @@ describe("describeServerRuntime", () => {
       // oam (since 0.19.5) takes node flags after `run`; the allowlisted
       // ones ride along, so doctor must report oam for them.
       { what: "node with a heap-size flag", command: "node", args: ["--max-old-space-size=4096", "server.js"] },
+      {
+        what: "node with --pending-deprecation and --process-timeout (0.27.0 allowlist)",
+        command: "node",
+        args: ["--pending-deprecation", "--process-timeout=30s", "server.js"],
+      },
       {
         what: "node with several allowlisted flags and a TypeScript entry",
         command: "node",

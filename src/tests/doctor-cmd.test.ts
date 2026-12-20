@@ -3822,6 +3822,15 @@ describe("oamRunEntryPath", () => {
     expect(oamRunEntryPath("oam", ["run", "--title=My Server", "/b/index.js"])).toBe("/b/index.js");
   });
 
+  it("skips the spaced --process-timeout value -- the 0.27.0 addition to the spaced set", () => {
+    // --process-timeout joined oam's SPACED_VALUE_FLAGS in 0.27.0 (measured:
+    // `oam run --process-timeout 30s app.mjs` runs; 0.26.0 refused it). Without
+    // the mirror entry doctor read `30s` as the entry file.
+    expect(oamRunEntryPath("oam", ["run", "--process-timeout", "30s", "/b/index.js"])).toBe("/b/index.js");
+    expect(oamRunEntryPath("oam", ["--process-timeout", "30s", "run", "/b/index.js"])).toBe("/b/index.js");
+    expect(oamRunEntryPath("oam", ["run", "--process-timeout=30s", "/b/index.js"])).toBe("/b/index.js");
+  });
+
   it("returns null for shapes that carry no readable `run` entry", () => {
     // Not oam at all.
     expect(oamRunEntryPath("npx", ["-y", "@yawlabs/mcp@latest"])).toBeNull();

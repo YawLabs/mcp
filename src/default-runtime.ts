@@ -440,7 +440,8 @@ function describeLaunchShape(
   if (kind === "node") {
     // `node` with nothing to run, or with a leading node FLAG the rewrite
     // will not carry onto `oam run` (off the verified allowlist, like
-    // --enable-source-maps or --inspect, or a value flag given spaced). The
+    // --report-on-process-timeout or --inspect, a flag whose effect differs
+    // (--enable-source-maps), or a value flag given spaced). The
     // SAME scan rewriteForOam runs, so an allowlisted flag such as
     // --max-old-space-size=4096 reports oam here exactly when the spawn hosts
     // it there.
