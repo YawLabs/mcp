@@ -313,6 +313,13 @@ async function followLedger(
       if (old !== null && sameFile && old.size > offset) consume(await readRange(rotated, offset, old.size));
       offset = 0;
       carry = Buffer.alloc(0);
+      // The file was ABSENT at this poll -- the rotation's rename and re-create
+      // straddled it, so the size read was 0 and the branch fired on `size <
+      // offset` with no new inode to take. Forget the drained generation's
+      // inode: the re-created file's inode would otherwise read as a SECOND
+      // replacement on the next poll and re-drain the rotated file from byte 0,
+      // re-emitting every event it holds.
+      if (current === null) ino = 0;
     }
     if (current !== null) ino = current.ino;
     if (size > offset) {

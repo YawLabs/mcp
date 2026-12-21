@@ -367,6 +367,109 @@ describe("runLogs / runStats", () => {
         expect(await done).toEqual({ exitCode: 0 });
       });
 
+      it("does not re-emit events when a rotation leaves a gap between the rename and the re-create", async () => {
+        // A poll that lands in the gap reads no file (size 0) and must treat
+        // the old generation as drained. It used to keep the old inode, so the
+        // re-created file looked like a second replacement and the rotated file
+        // was drained from byte 0 again -- every earlier event printed twice.
+        write([event({ tool: "before" })]);
+        const stop = new AbortController();
+        const done = logs({ follow: true, json: true, signal: stop.signal, pollMs: 5 });
+        await vi.waitFor(() => expect(tools()).toEqual(["before"]));
+        append(event({ tool: "live-1" }));
+        await vi.waitFor(() => expect(tools()).toEqual(["before", "live-1"]));
+
+        renameSync(file, `${file}.1`);
+        // Long enough for several polls to see the file absent.
+        await new Promise((r) => setTimeout(r, 60));
+        writeFileSync(file, `${JSON.stringify(event({ tool: "after-rotation" }))}\n`);
+        await vi.waitFor(() => expect(tools()).toEqual(["before", "live-1", "after-rotation"]));
+        // Give a wrong implementation time to print the old generation again
+        // before asserting the exact, duplicate-free list.
+        await new Promise((r) => setTimeout(r, 60));
+        expect(tools()).toEqual(["before", "live-1", "after-rotation"]);
+        stop.abort();
+        expect(await done).toEqual({ exitCode: 0 });
+      });
+
+      it("restarts from the top after a same-inode truncation, without a rotation", async () => {
+        // `size < offset` fires with no renamed generation present: the file
+        // was rewritten shorter in place (an editor, a manual clear, a Windows
+        // replace). The reader must treat it as a fresh generation and print
+        // the new content, not hang at the old offset.
+        write([event({ tool: "before" })]);
+        const stop = new AbortController();
+        const done = logs({ follow: true, json: true, signal: stop.signal, pollMs: 5 });
+        await vi.waitFor(() => expect(tools()).toEqual(["before"]));
+        // In-place truncate (same inode): the new line is strictly shorter
+        // than the old one, so only the `size < offset` arm can see it.
+        writeFileSync(file, `${JSON.stringify(event({ tool: "x" }))}\n`);
+        await vi.waitFor(() => expect(tools()).toEqual(["before", "x"]));
+        stop.abort();
+        expect(await done).toEqual({ exitCode: 0 });
+      });
+
+      it("does not drain a stale .1 whose inode is not the file being followed", async () => {
+        // A leftover rotated generation from an earlier rotation sits beside the
+        // ledger. Deleting and re-creating the live file must NOT replay the
+        // stale .1's tail: its inode differs from the file this follow was
+        // reading, so it is some other generation, not the one that just
+        // rotated. The .1 is made LARGER than the live file so a missing
+        // sameFile guard would visibly drain it.
+        const stale = Array.from({ length: 5 }, (_, i) => event({ tool: `old-${i}` }));
+        write(stale, `${file}.1`);
+        write([event({ tool: "before" })]);
+        const stop = new AbortController();
+        const done = logs({ follow: true, json: true, signal: stop.signal, pollMs: 5 });
+        await vi.waitFor(() => expect(tools()).toEqual([...stale.map((e) => e.tool), "before"]));
+        // Delete and re-create the live file (a different inode than "before").
+        rmSync(file);
+        write([event({ tool: "fresh" })]);
+        await vi.waitFor(() => expect(tools()).toEqual([...stale.map((e) => e.tool), "before", "fresh"]));
+        // Give a wrong implementation time to replay the stale .1.
+        await new Promise((r) => setTimeout(r, 60));
+        expect(tools()).toEqual([...stale.map((e) => e.tool), "before", "fresh"]);
+        stop.abort();
+        expect(await done).toEqual({ exitCode: 0 });
+      });
+
+      it("removes its SIGINT listener when the follow ends without an explicit signal", async () => {
+        // The default Ctrl-C path: no `signal` is handed in, so runLogs installs
+        // `process.once("SIGINT")` and must remove it in the finally, or a
+        // later Ctrl-C in the same process is absorbed by a dead listener.
+        write([event({ tool: "before" })]);
+        const before = process.listeners("SIGINT");
+        const done = logs({ follow: true, json: true, pollMs: 60_000 });
+        await vi.waitFor(() => expect(tools()).toEqual(["before"]));
+        const added = process.listeners("SIGINT").filter((l) => !before.includes(l));
+        expect(added).toHaveLength(1);
+        // Fire the listener directly rather than process.emit, which would hit
+        // every other SIGINT listener in the test process.
+        (added[0] as (sig: NodeJS.Signals) => void)("SIGINT");
+        expect(await done).toEqual({ exitCode: 0 });
+        expect(process.listeners("SIGINT")).toEqual(before);
+      });
+
+      it("starts from the live offset when the followed file vanishes and returns shorter", async () => {
+        // Follow began on a present file (startOffset > 0), the file then
+        // disappeared for a poll, and a re-created file arrives SHORTER than
+        // startOffset. The fresh file must be read from the top exactly once,
+        // not skipped or doubled. (The inode differs, so this is not the
+        // `current === null` inode clear's test -- the gap test above is.)
+        write([event({ tool: "before" }), event({ tool: "second" })]);
+        const stop = new AbortController();
+        const done = logs({ follow: true, json: true, signal: stop.signal, pollMs: 5 });
+        await vi.waitFor(() => expect(tools()).toEqual(["before", "second"]));
+        rmSync(file);
+        await new Promise((r) => setTimeout(r, 60));
+        write([event({ tool: "tiny" })]);
+        await vi.waitFor(() => expect(tools()).toEqual(["before", "second", "tiny"]));
+        await new Promise((r) => setTimeout(r, 60));
+        expect(tools()).toEqual(["before", "second", "tiny"]);
+        stop.abort();
+        expect(await done).toEqual({ exitCode: 0 });
+      });
+
       it("picks up events written to the old file just before it rotated", async () => {
         write([event({ tool: "before" })]);
         const stop = new AbortController();
