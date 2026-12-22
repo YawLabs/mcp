@@ -4,6 +4,8 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+## 1.2.12
+
 **Fixed -- `yaw-mcp logs --follow` no longer re-emits events after a rotation that leaves a gap**
 
 `followLedger` polls the ledger file and treats a replaced or shorter file as a rotation. When a poll landed in the window where the file was absent -- a slow `rename`/re-create cycle, or just a loaded box -- it reset the read offset to 0 but kept the drained generation's inode, so the next poll saw the re-created file as a second rotation and drained the rotated `.1` file from byte 0 again, printing every earlier event twice. The inode is now cleared when the poll sees no file, and a regression test pins the gap case (it fails deterministically with the fix line removed; before the fix, the original rotation case failed once in a contended 15-run standalone sample on 2026-12-21, a load-dependent flake not reproducible on demand on an idle box). This was the one failure in the 2026-12-21 full-suite run; the other 10034 tests passed.
