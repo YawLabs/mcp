@@ -296,7 +296,7 @@ export function npxSpecIndex(args: readonly string[]): number {
  * floor that is too high costs a fallback, while one that is too low hosts
  * production sidecars on a build the check never ran on.
  */
-export const MIN_OAM_VERSION = "0.27.0";
+export const MIN_OAM_VERSION = "0.28.0";
 
 /** The oam installer one-liners, as oamjs.org publishes them. Both install the
  *  current release, which always satisfies MIN_OAM_VERSION. */
@@ -447,8 +447,8 @@ export function oamBuildTreeFix(os: InstallOS, viaOamBin = false): string {
  * MIN_OAM_VERSION floor) such a value is ignored with one stderr warning per
  * process (`oam: warning: OAM_MAX_HEAP_MB="0" is not a positive whole number
  * of megabytes; ignoring it and keeping the 8192 MB heap cap`, re-measured on
- * 0.24.0, again on 0.25.0, again on 0.26.0 and again on 0.27.0 -- the number
- * tracks the default, so 0.23.1 and earlier said 4096),
+ * 0.24.0, again on 0.25.0, again on 0.26.0, again on 0.27.0 and again on
+ * 0.28.0 -- the number tracks the default, so 0.23.1 and earlier said 4096),
  * and a cap hit still exits 134 with `error[OAM-RT-OOM]`, so this hint fires
  * for it too. An empty or whitespace-only value reads as unset, with no
  * warning.
@@ -1697,6 +1697,14 @@ const HEAP_MB = POSITIVE_INT;
  * gained `--process-timeout` (the slice holding them was one unchanged blob
  * from v0.22.0 through v0.26.0), and `process.execArgv` now lists the node
  * flags in argv order and as spelled rather than in a fixed bucket order.
+ * Re-measured on 0.28.0 (then the floor) on 2026-12-21 with the local node
+ * at v26.15.1: the flag tables did not move -- `NODE_STYLE_FLAGS` and
+ * `SPACED_VALUE_FLAGS` are byte-identical between tags v0.27.0 and v0.28.0,
+ * and every hostable flag and exclusion behaves the same -- so 0.28.0's
+ * changes are under the runtime (execArgv eval tokens, Hash#update on
+ * detached views, a single read of windowsVerbatimArguments, the newest
+ * code-cache blob kept, `process.kill(self)` skipping the child scan) and
+ * the package manager.
  * On every oam at or above the floor the
  * oam-runtime-contract test confirms each one is accepted and kept in
  * execArgv. oam accepts more (its NODE_STYLE_FLAGS,

@@ -1,4 +1,4 @@
-import { chmodSync, constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -55,6 +55,7 @@ import {
   specConstraint,
   winNormalize,
 } from "../oam-spawn.js";
+import { REPO_ROOT } from "./source-files.js";
 
 // isExecutableFile (oam-spawn.ts) asks the REAL filesystem two questions --
 // statSync for "is this a regular file", accessSync(X_OK) for "would the loader
@@ -4001,7 +4002,7 @@ describe("MIN_OAM_VERSION freshness floor", () => {
   /** The ratchet. ONE literal, and the title is built from it, so the two
    *  cannot say different numbers -- the title used to name 0.13.0 while the
    *  body asserted 0.13.1. */
-  const FLOOR = "0.27.0";
+  const FLOOR = "0.28.0";
 
   it(`is at least ${FLOOR} (bump this literal when you bump the floor)`, () => {
     // POLICY (see the constant's doc): the floor is the last oam release the
@@ -4021,6 +4022,19 @@ describe("MIN_OAM_VERSION freshness floor", () => {
     // verifier, not evidence on its own. The suite itself stays off the
     // network (see the doctor-cmd stance on network in tests).
     expect(compareVersions(MIN_OAM_VERSION, FLOOR)).toBeGreaterThanOrEqual(0);
+  });
+
+  it("names MIN_OAM_VERSION in the README's OAM_MAX_HEAP_MB row (a hand edit each raise)", () => {
+    // verify:oam-floor -- --raise rewrites MIN_OAM_VERSION, the ratchet literal
+    // and the CHANGELOG only; the floor number in the README row (and the
+    // --help text, pinned in index-source-shape.test.ts) is edited by hand on
+    // every raise and is easy to forget. Derive the expectation from the
+    // constant so a forgotten edit fails here instead of shipping a stale
+    // number.
+    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+    const row = readme.split("\n").find((l) => l.startsWith("| `OAM_MAX_HEAP_MB` |"));
+    expect(row, "OAM_MAX_HEAP_MB row not found in README.md").toBeDefined();
+    expect(row).toContain(`floor this build requires is ${MIN_OAM_VERSION} `);
   });
 });
 

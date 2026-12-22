@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { MIN_OAM_VERSION } from "../oam-spawn.js";
 import { SRC_DIR } from "./source-files.js";
 
 // index.ts dispatches at import time, so a test cannot import it and call
@@ -57,6 +58,19 @@ describe("index.ts --help Environment block", () => {
     for (const reader of ["local-add-cmd.ts", "try-cmd.ts", "search-cmd.ts"]) {
       expect(readFileSync(join(SRC_DIR, reader), "utf8"), reader).toContain("env.YAW_MCP_CATALOG_URL");
     }
+  });
+
+  it("names the current oam floor in OAM_MAX_HEAP_MB, matching MIN_OAM_VERSION", () => {
+    // verify:oam-floor -- --raise rewrites MIN_OAM_VERSION and the ratchet
+    // literal only; the floor number in the --help text (and the README row,
+    // checked in oam-spawn.test.ts) is a hand edit each raise used to forget
+    // until someone re-read the prose. Derive from the constant so a raise that
+    // leaves these behind fails here instead of shipping a stale number.
+    const entry = environmentEntry("OAM_MAX_HEAP_MB");
+    // The help wraps the phrase across lines: "... -- the oam\n floor this
+    // build requires is X.Y.Z -- ...".
+    const flat = entry.replace(/\s+/g, " ");
+    expect(flat).toContain(`floor this build requires is ${MIN_OAM_VERSION} `);
   });
 });
 

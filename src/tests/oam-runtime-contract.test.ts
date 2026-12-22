@@ -503,6 +503,54 @@ describe.skipIf(OAM === null)(`oam exclusion re-measurement (oam ${probe.version
   );
 });
 
+describe.skipIf(OAM === null || process.platform !== "win32")(
+  `oam windowsVerbatimArguments contract (oam ${probe.version ?? "absent"})`,
+  () => {
+    let dir: string;
+    beforeAll(() => {
+      dir = mkdtempSync(nodePath.join(tmpdir(), "yaw-oam-verbatim-"));
+    });
+    afterAll(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("honors windowsVerbatimArguments on a non-shell Windows spawn -- the premise npxUnderNode's 0.27.0 gate rests on", async () => {
+      // What this rests on: upstream.ts's npxUnderNode rewrite exists for the
+      // cross-spawn shape (`cmd.exe /d /s /c "\"...\""` with
+      // windowsVerbatimArguments:true), which oam ignored through 0.26.0 (the
+      // whole quoted line became the program name). oam 0.27.0 honors the flag,
+      // and WINDOWS_VERBATIM_FIXED_IN_OAM = "0.27.0" (oam-spawn.ts) is the gate
+      // that leaves bare npx alone on a broker hosted on 0.27.0+. The rewrite
+      // tests mock this; this case measures it against the real runtime.
+      const probe = nodePath.join(dir, "verbatim.cjs");
+      writeFileSync(
+        probe,
+        [
+          'const { spawnSync } = require("node:child_process");',
+          // cross-spawn's exact shape for a bare `npx`: cmd.exe with /d /s /c
+          // and the whole command line in one quoted argument, verbatim.
+          `const r = spawnSync("cmd.exe", ["/d", "/s", "/c", '"echo hi"'], { windowsVerbatimArguments: true, encoding: "utf8" });`,
+          'process.stdout.write(JSON.stringify({ status: r.status, stdout: r.stdout, stderr: r.stderr }) + "\\n");',
+        ].join("\n"),
+      );
+      const env = { ...process.env };
+      delete env.NODE_OPTIONS;
+      const [oamRun, nodeRun] = await Promise.all([runOam(["run", probe], env), runNode([probe], env)]);
+      expect(oamRun.code, `oam stderr: ${oamRun.stderr}`).toBe(0);
+      expect(nodeRun.code, `node stderr: ${nodeRun.stderr}`).toBe(0);
+      const oamSeen = JSON.parse(oamRun.stdout) as { status: number | null; stdout: string };
+      const nodeSeen = JSON.parse(nodeRun.stdout) as { status: number | null; stdout: string };
+      // Both runtimes run the verbatim line as written: `hi`, exit 0. Under
+      // the pre-0.27.0 bug the re-escaped line became the program name and the
+      // status was non-zero with a "not recognized" stderr.
+      expect(nodeSeen.status).toBe(0);
+      expect(nodeSeen.stdout.trim()).toBe("hi");
+      expect(oamSeen.status).toBe(0);
+      expect(oamSeen.stdout.trim()).toBe("hi");
+    });
+  },
+);
+
 describe.skipIf(OAM === null)(`oam undici shim contract (oam ${probe.version ?? "absent"})`, () => {
   let dir: string;
   beforeAll(() => {
@@ -614,7 +662,7 @@ describe.skipIf(OAM === null)(`oam undici shim contract (oam ${probe.version ?? 
   }
 
   it("undici.request(url, { signal }) aborts a body read mid-stream with the abort reason, as oam's shim and as node", async () => {
-    // What this rests on: at or above MIN_OAM_VERSION (0.27.0 here) oam's
+    // What this rests on: at or above MIN_OAM_VERSION (0.28.0 here) oam's
     // `undici` module resolves to its own shim, and yaw-mcp's uv download
     // (src/uv-bootstrap.ts fetchWithRedirects) depends on that shim honoring
     // the AbortSignal exactly as node's undici does -- the signal is the

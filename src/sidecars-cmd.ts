@@ -23,7 +23,7 @@
 // exactly as before.
 //
 // Why npm and not `oam install`, which sounds like the obvious tool here
-// (re-measured against oam 0.27.0, the MIN_OAM_VERSION floor: `oam install`
+// (re-measured against oam 0.28.0, the MIN_OAM_VERSION floor: `oam install`
 // on a package with a postinstall -- esbuild@0.25.0 -- still prints
 // `warning[OAM-PKG0007]: esbuild@0.25.0 has lifecycle script(s) (postinstall)
 // -- skipped; run 'oam trust add esbuild' to allow, or allow it for one
@@ -50,7 +50,13 @@
 //     fresh gate); 0.27.0's are the per-invocation trust options above plus
 //     `oam trust` help text -- `oam self-update` is unchanged, and the
 //     `oam run` front end's flag tables moved (`--enable-source-maps`,
-//     `--process-timeout`). And `--precompile` buys
+//     `--process-timeout`); 0.28.0's are package-manager fixes -- a missing
+//     optional peer is no longer fetched on its own, lockfile entries marked
+//     `extraneous` are skipped and pruned, `OAM_TRUST_FILE` naming a
+//     missing file is now an `OAM-PKG0007` warning instead of silence, and
+//     `package.json` `imports` (`#xxx`) resolve through the caller's
+//     resolver -- with the flag tables and the lifecycle-script gate
+//     unchanged (re-measured above). And `--precompile` buys
 //     nothing here either way -- it pre-compiles TypeScript found in
 //     installed packages, and MCP servers ship compiled JavaScript to npm --
 //     measured across every sidecar in the default bundle, the count of
