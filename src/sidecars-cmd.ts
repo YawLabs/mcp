@@ -23,7 +23,7 @@
 // exactly as before.
 //
 // Why npm and not `oam install`, which sounds like the obvious tool here
-// (re-measured against oam 0.28.0, the MIN_OAM_VERSION floor: `oam install`
+// (re-measured against oam 0.29.0, the MIN_OAM_VERSION floor: `oam install`
 // on a package with a postinstall -- esbuild@0.25.0 -- still prints
 // `warning[OAM-PKG0007]: esbuild@0.25.0 has lifecycle script(s) (postinstall)
 // -- skipped; run 'oam trust add esbuild' to allow, or allow it for one
@@ -56,7 +56,10 @@
 //     missing file is now an `OAM-PKG0007` warning instead of silence, and
 //     `package.json` `imports` (`#xxx`) resolve through the caller's
 //     resolver -- with the flag tables and the lifecycle-script gate
-//     unchanged (re-measured above). And `--precompile` buys
+//     unchanged (re-measured above); 0.29.0 touches only the conformance
+//     harness (xtask's watchdog-probe distinction, #546, and two HTTP/2
+//     GOAWAY conformance cases) with crates/oam_cli/src/main.rs
+//     byte-identical to 0.28.0's, so nothing here moved on 0.29.0 either. And `--precompile` buys
 //     nothing here either way -- it pre-compiles TypeScript found in
 //     installed packages, and MCP servers ship compiled JavaScript to npm --
 //     measured across every sidecar in the default bundle, the count of

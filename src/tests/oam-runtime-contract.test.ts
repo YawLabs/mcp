@@ -662,7 +662,7 @@ describe.skipIf(OAM === null)(`oam undici shim contract (oam ${probe.version ?? 
   }
 
   it("undici.request(url, { signal }) aborts a body read mid-stream with the abort reason, as oam's shim and as node", async () => {
-    // What this rests on: at or above MIN_OAM_VERSION (0.28.0 here) oam's
+    // What this rests on: at or above MIN_OAM_VERSION (0.29.0 here) oam's
     // `undici` module resolves to its own shim, and yaw-mcp's uv download
     // (src/uv-bootstrap.ts fetchWithRedirects) depends on that shim honoring
     // the AbortSignal exactly as node's undici does -- the signal is the

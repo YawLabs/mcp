@@ -4,6 +4,14 @@ All notable changes to `@yawlabs/mcp` (formerly `@yawlabs/mcph`) are documented 
 
 ## Unreleased
 
+**Changed -- the oam floor moves to 0.29.0**
+
+`npm run verify:oam-floor` hosted a stdio `@modelcontextprotocol/server` server on oam v0.29.0 through `oam run` on 2026-12-23 -- both protocol eras, 2025-11-25 (initialize) and 2026-07-28 (server/discover), each through tools/list and tools/call -- and raised `MIN_OAM_VERSION` to it; the floor was 0.28.0. A machine whose oam is older hosts its node/npx sidecars on node instead, and logs a warning naming both versions, `oam self-update` as the fix, and that yaw-mcp needs a restart afterwards.
+
+**Changed -- oam 0.29.0 notes**
+
+oam 0.29.0 adds no node flag and changes no runtime behavior: the v0.28.0..v0.29.0 diff is conformance-harness only -- xtask's watchdog-probe distinction (#546: a descendant-held output pipe no longer reads as a harness timeout) and two HTTP/2 GOAWAY conformance cases, plus Cargo metadata -- with `crates/oam_cli/src/main.rs` and every runtime crate byte-identical between the tags (measured), so the hostable allowlist, both `OAM_NODE_FLAG_EXCLUSIONS` reasons and the real-oam contract suite stand unchanged: 32/32 on 0.29.0. Re-measured on 0.29.0: the invalid-`OAM_MAX_HEAP_MB` warning still says `8192 MB`, and `oam install` on esbuild@0.25.0 still prints the `OAM-PKG0007` postinstall skip warning, so the `yaw-mcp sidecars install` decision stands and npm stays the installer.
+
 ## 1.2.12
 
 **Fixed -- `yaw-mcp logs --follow` no longer re-emits events after a rotation that leaves a gap**
